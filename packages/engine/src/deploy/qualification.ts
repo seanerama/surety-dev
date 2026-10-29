@@ -17,7 +17,10 @@ const sha = (s: string | Buffer): string => createHash('sha256').update(s).diges
 // The adapter's version this engine builds (SEAM.md §322: `local_service`
 // is version 1 in M4), or the harness's `--harness-adapter-version`.
 export const LOCAL_SERVICE_VERSION = '1';
+// The kubernetes adapter (deploy/adapters/kubernetes.ts) is version 1.
+export const KUBERNETES_VERSION = '1';
 export function adapterVersion(adapter: string): string | null {
+  if (adapter === 'kubernetes') return seamAdapterVersion(adapter) ?? KUBERNETES_VERSION;
   if (adapter !== 'local_service') return null;
   return seamAdapterVersion(adapter) ?? LOCAL_SERVICE_VERSION;
 }

@@ -31,7 +31,7 @@ import { resolveInstallation } from '../trust/fixture.js';
 import { join } from 'node:path';
 import { treesForRead } from '../deploy/compatibility-eval.js';
 import type { TreeAnswer } from '../deploy/output-kind.js';
-import { prepareConfig, prepareDeployment, prepareRelayClose, prepareRelayOpen, prepareResolveSecrets, settleDeployment, settleRelayOpen } from '../deploy/commands.js';
+import { connectionCheck, prepareConfig, prepareDeployment, prepareRelayClose, prepareRelayOpen, prepareResolveSecrets, settleDeployment, settleRelayOpen } from '../deploy/commands.js';
 import { homePaths } from '../paths.js';
 import { adapterRead } from '../deploy/adapter-read.js';
 import { withDeclaredLanguage } from '../deploy/host-runtimes.js';
@@ -362,10 +362,11 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         kind: 'prepared',
         name: 'adapter.qualify_answer',
         prepare: async (b) => {
-          onlyFields(b ?? {}, []);
+          // The kubernetes adapter's run names its location (SHAPES.md (kubernetes) §1).
+          const body = onlyFields(b ?? {}, adapter === 'kubernetes' ? ['location', 'kubectl', 'images', 'node_selector', 'resources'] : []);
           const qualifier = runtime().qualifier;
           if (!qualifier) throw new Refusal(503, 'engine_starting', 'The adapter qualification is not available yet.', 'Wait for startup to finish.', { step: state.step });
-          return { run: await qualifier.run(adapter) };
+          return { run: await qualifier.run(adapter, body) };
         },
       };
     }
@@ -483,6 +484,12 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         const environment = decodeSegment(rest[1]!);
         if (environment === null) return null;
         return { kind: 'prepared', name: 'environment.configure', prepare: async (b) => prepareResolveSecrets(runtime(), project, environment, b) };
+      }
+      // SHAPES.md (kubernetes) §4: the connection and permission check, a read.
+      if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'connection-check' && post) {
+        const environment = decodeSegment(rest[1]!);
+        if (environment === null) return null;
+        return { kind: 'direct', handler: async (r) => ({ status: 200, body: await connectionCheck(runtime(), project, environment, await body(r)) }) };
       }
       // D4 §5.2, A.8 (Q7; SEAM.md §317): the operator relay.
       if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'relay' && (post || method === 'DELETE')) {

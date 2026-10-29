@@ -130,6 +130,21 @@ export interface Reconciliation {
   inventory: InventoryEntry[];
   reads: TargetStatus[];
   identity: IdentityRead[];
+  // The kubernetes adapter's (SHAPES.md (kubernetes) §§3, 4): the rollout of
+  // the attempt's generation as read, and the failure class the read found.
+  rollout?: RolloutStatus | null;
+  failure?: { code: string; reason: string } | null;
+}
+
+// A Deployment's rollout as read (SHAPES.md (kubernetes) §3; the console's
+// settled interface, point 4).
+export interface RolloutStatus {
+  phase: 'progressing' | 'available' | 'failed' | 'unknown';
+  observed_generation: number | null;
+  updated_replicas: number | null;
+  available_replicas: number | null;
+  conditions: { type: string; status: string; reason: string | null; message: string | null }[];
+  pod: { phase: string | null; images: { name: string; digest: string | null }[] } | null;
 }
 
 export interface LogTail {

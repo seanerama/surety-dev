@@ -16,6 +16,7 @@ import { ADAPTERS, type ConfigContent } from '../store/transitions/deploy.js';
 import { canonical } from '../store/transitions/common.js';
 import { CONFIG_MODES, STATIC_ENTRY_DEFAULT, STATIC_ROOT_DEFAULT, isPlainRelative } from './static-site.js';
 import { type HostRuntime, languageMismatch } from './host-runtimes.js';
+import { validateKubernetes } from './kubernetes-config.js';
 
 export const SECRET_DIGEST_KEY = 'secret-digest.key';
 
@@ -79,6 +80,8 @@ export function validateConfig(body: unknown): ConfigContent {
   // What M4 does not run (D4 §10 X2, Q4; SEAM.md §261): a build step and
   // persistent state are refused by name, before anything else.
   if (body.build !== undefined) throw invalid('build', 'declares a build step, which M4 does not run (Q4): deploy a project that needs none');
+  // The kubernetes adapter's content (SHAPES.md §2; deploy/kubernetes-config.ts).
+  if (body.adapter === 'kubernetes') return validateKubernetes(body);
   if (body.persistent_state !== undefined && body.persistent_state !== false) throw invalid('persistent_state', 'declares persistent state, which local_service does not keep in M4 (X2)');
   for (const k of Object.keys(body)) if (!FIELDS.includes(k)) throw invalid(k, 'is not a configuration field');
   if (!(ADAPTERS as readonly string[]).includes(body.adapter as string)) throw invalid('adapter', `must be ${ADAPTERS.join(' or ')}`);
@@ -172,14 +175,19 @@ function rootAndEntry(value: unknown, field: 'static' | 'serving'): { root: stri
 
 // The field a reference stands in (for a refusal naming it).
 function fieldOf(content: ConfigContent, ref: string): string {
+  if ((content.location as { kubeconfig?: unknown } | undefined)?.kubeconfig === ref) return 'location.kubeconfig';
   for (const [k, v] of Object.entries(content.secrets ?? {})) if (v === ref) return `secrets.${k}`;
   const i = (content.check_secrets ?? []).indexOf(ref);
   return i >= 0 ? `check_secrets.${i}` : 'secrets';
 }
 
 // Every secret reference a version names, each once.
+// A kubernetes location's kubeconfig reference is one of them (D4 §7): its
+// digest is part of the identity, so a changed kubeconfig is a changed
+// configuration (`secrets_changed`), never a silent redirection.
 export function referencesOf(content: ConfigContent): string[] {
-  return [...new Set([...Object.values(content.secrets ?? {}), ...(content.check_secrets ?? [])])].sort();
+  const kubeconfig = (content.location as { kubeconfig?: unknown } | undefined)?.kubeconfig;
+  return [...new Set([...Object.values(content.secrets ?? {}), ...(content.check_secrets ?? []), ...(typeof kubeconfig === 'string' ? [kubeconfig] : [])])].sort();
 }
 
 // The digests of the held values; an unheld reference is refused (E121

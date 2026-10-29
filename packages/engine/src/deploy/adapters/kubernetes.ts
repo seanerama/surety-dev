@@ -1,0 +1,1221 @@
+// The `kubernetes` adapter (the owner's objective of 2026-10-29; SHAPES.md
+// (kubernetes) §§1–4; D4 §§2, 4–7): one stateless static site, in an
+// explicitly configured namespace of a named location, through the same
+// six calls, capability check, reconcile reads, verification rounds,
+// observation, logs, relay and teardown as local_service.
+//
+// The location (deploy/kubernetes-config.ts): a kubeconfig held as a deploy
+// secret (`deploy/<name>`, D4 §7), a context and a namespace, bound at the
+// configuration's write to the cluster it reached (`location.cluster`: the
+// server, the SHA-256 of its certificate authority, and the UID of the
+// cluster's `kube-system` namespace). Every call re-reads the binding and
+// acts only while it holds (`location_mismatch` otherwise).
+//
+// kubectl (invoke/kubectl.ts): the pinned binary, its SHA-256 checked before
+// use; every invocation `--kubeconfig=<file> --context=<context>
+// --request-timeout=<deadline>` (and `--namespace=<namespace>` where
+// namespaced), the file the held kubeconfig's bytes written 0600 under the
+// engine home's run/ for the call's duration and removed after; the
+// terminal's current context, KUBECONFIG and ~/.kube are never consulted.
+// Output bounded, JSON parsed; a kubectl that exits non-zero, or whose
+// output does not parse, is a read that failed (unknown), never a default.
+// The kubeconfig's credential data is never printed: the binding read asks
+// kubectl for the server and the certificate authority only.
+//
+// What it creates (deploy/kubernetes-objects.ts): a generation's ConfigMap,
+// Deployment and Service, labelled, applied server-side with field manager
+// `surety`. What it deletes: an object of its frozen intent only, by name,
+// after a read shows it carries the environment's and the generation's
+// labels, with a delete whose precondition is that object's UID, so an
+// object made again under the same name in between is never deleted. A
+// same-named object without the labels is left and read `foreign:`. The
+// namespace is never created, changed or deleted (but by the adapter
+// qualification, in a namespace of its own: deploy/kubernetes-qualify.ts).
+//
+// Failure classes (SHAPES.md §4), recorded on the environment
+// (`deploy.cluster_read`) as the reads find them: cluster_unreachable,
+// location_mismatch, forbidden, image_pull_failed, rollout_timeout,
+// port_forward_failed. Signals: only to this adapter's own children, by
+// their handles.
+
+import { type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import { join } from 'node:path';
+
+import { nowMs } from '../../clock.js';
+import { runKubectl, startKubectl, type KubectlResult } from '../../invoke/kubectl.js';
+import { heldSecret } from '../../records/redact.js';
+import { log } from '../../runtime.js';
+import type { DeployDetail } from '../../store/transitions/deploy.js';
+import type {
+  AttemptIntent,
+  DeployCapability,
+  DeploymentAdapter,
+  EffectReceipt,
+  EnvRef,
+  IdentityRead,
+  Instance,
+  InventoryEntry,
+  LogTail,
+  OperationIntent,
+  Reconciliation,
+  RolloutStatus,
+  TargetExpectation,
+  TargetInventory,
+  TargetStatus,
+  TeardownCapability,
+} from '../adapter.js';
+import { AdapterUnavailable } from '../adapter.js';
+import type { ManifestEntry } from '../artifact.js';
+import type { KubernetesContent, KubernetesLocation } from '../kubernetes-config.js';
+import {
+  A_ARTIFACT,
+  IDENTITY_PATH,
+  L_ENV,
+  L_GEN,
+  MANAGED_BY,
+  RESOURCE,
+  apiPath,
+  kubernetesStart,
+  manifestsOf,
+  objectBase,
+  objectsOf,
+  ownObject,
+  parseObject,
+  selectorText,
+  toYaml,
+} from '../kubernetes-objects.js';
+import { adapterVersion } from '../qualification.js';
+import { staticServer } from '../static-site.js';
+import { tarGzOfManifest } from '../tarball.js';
+
+// What the adapter needs of the engine (the Runtime, or a test's stand-in).
+export interface KubeRuntime {
+  readonly home: string;
+  readonly config: { values: { adapter_effect_deadline: number; adapter_read_deadline: number; adapter_output_max_bytes: number } };
+  read<T = unknown>(name: string, args?: unknown): Promise<T>;
+  engine<T = unknown>(name: string, args?: unknown): Promise<T>;
+}
+
+export const FAILURE_CODES = ['cluster_unreachable', 'location_mismatch', 'forbidden', 'image_pull_failed', 'rollout_timeout', 'port_forward_failed'] as const;
+export type FailureCode = (typeof FAILURE_CODES)[number];
+export interface Failure {
+  code: FailureCode;
+  reason: string;
+}
+
+// The metadata of every object of the three kinds in the namespace: kind,
+// name, uid, deletionTimestamp, labels. Never a ConfigMap's data.
+export const META_TEMPLATE = '{range .items[*]}{.kind}{"\\t"}{.metadata.name}{"\\t"}{.metadata.uid}{"\\t"}{.metadata.deletionTimestamp}{"\\t"}{.metadata.labels}{"\\n"}{end}';
+// The binding read of the kubeconfig: the context's cluster server and its
+// certificate authority, nothing of the user's credential.
+export const CLUSTER_TEMPLATE = '{.clusters[0].cluster.server}{"\\n"}{.clusters[0].cluster.certificate-authority-data}{"\\n"}';
+const KINDS: Record<string, 'configmap' | 'deployment' | 'service'> = { ConfigMap: 'configmap', Deployment: 'deployment', Service: 'service' };
+const IMAGE_PULL = ['ErrImagePull', 'ImagePullBackOff', 'InvalidImageName', 'ErrImageNeverPull', 'RegistryUnavailable'];
+
+const sha = (b: Buffer | string): string => createHash('sha256').update(b).digest('hex');
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+// What kubectl's error says of the call: the cluster not reached, a verb
+// refused, an object not found; null for anything else.
+export function failureCodeOf(stderr: string): 'cluster_unreachable' | 'forbidden' | 'not_found' | null {
+  if (/\bforbidden\b/i.test(stderr)) return 'forbidden';
+  if (/Unable to connect to the server|connection refused|no route to host|i\/o timeout|no such host|TLS handshake timeout|context deadline exceeded|Client\.Timeout|dial tcp|connection reset|server is currently unable/i.test(stderr)) return 'cluster_unreachable';
+  if (/\bNotFound\b|\bnot found\b/i.test(stderr)) return 'not_found';
+  return null;
+}
+
+const firstLine = (s: string): string => s.trim().split('\n')[0]?.slice(0, 300) ?? '';
+
+type Call = { ok: true; stdout: string; stderr: string } | { ok: false; failure: 'unavailable' | 'deadline' | 'output_exceeded'; code: FailureCode | 'not_found' | null; detail: string };
+
+interface TargetInfo {
+  environment: string;
+  project: string;
+  adapter: string;
+  current: string | null;
+  running: { config: string; generation: number | null } | null;
+  current_generation: number | null;
+  units: Record<string, string>;
+  configs: Record<string, KubernetesContent>;
+}
+
+export interface Located {
+  config: string | null;
+  content: KubernetesContent;
+  loc: KubernetesLocation;
+  namespace: string;
+  // The adapter qualification's `unreachable` instrument only: the calls of
+  // its own environment pointed at a server that does not answer.
+  server?: string;
+}
+
+export const located = (content: KubernetesContent, config: string | null = null): Located => ({ config, content, loc: content.location, namespace: content.location.namespace });
+
+interface ObjectRead {
+  unit: string;
+  kind: 'configmap' | 'deployment' | 'service';
+  name: string;
+  uid: string;
+  deleting: boolean;
+  labels: Record<string, string> | null;
+}
+
+// A Deployment's rollout read from its JSON and its generation's pods.
+export function rolloutOf(dep: Record<string, unknown> | null, pods: Record<string, unknown>[]): {
+  status: RolloutStatus;
+  failure: Failure | null;
+  pod: { name: string; ready: boolean; instance: Instance | null; images: { name: string; digest: string | null }[] } | null;
+} {
+  const st = isObj(dep?.status) ? (dep!.status as Record<string, unknown>) : {};
+  const num = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) ? v : null);
+  const conditions = (Array.isArray(st.conditions) ? st.conditions : []).filter(isObj).map((c) => ({
+    type: String(c.type ?? ''),
+    status: String(c.status ?? ''),
+    reason: typeof c.reason === 'string' ? c.reason : null,
+    message: typeof c.message === 'string' ? c.message.slice(0, 300) : null,
+  }));
+  const live = pods.filter((p) => isObj(p.metadata) && !(p.metadata as Record<string, unknown>).deletionTimestamp);
+  live.sort((a, b) => String((b.metadata as Record<string, unknown>).creationTimestamp ?? '').localeCompare(String((a.metadata as Record<string, unknown>).creationTimestamp ?? '')));
+  const p = live[0] ?? null;
+  let pod: { name: string; ready: boolean; instance: Instance | null; images: { name: string; digest: string | null }[] } | null = null;
+  let failure: Failure | null = null;
+  if (p !== null) {
+    const ps = isObj(p.status) ? (p.status as Record<string, unknown>) : {};
+    const statuses = [...(Array.isArray(ps.initContainerStatuses) ? ps.initContainerStatuses : []), ...(Array.isArray(ps.containerStatuses) ? ps.containerStatuses : [])].filter(isObj);
+    const images = statuses.map((c) => ({ name: String(c.name ?? ''), digest: /sha256:[0-9a-f]{64}/.exec(String(c.imageID ?? ''))?.[0] ?? null }));
+    const app = (Array.isArray(ps.containerStatuses) ? ps.containerStatuses : []).filter(isObj).find((c) => c.name === 'app');
+    const running = isObj(app?.state) && isObj((app!.state as Record<string, unknown>).running) ? ((app!.state as Record<string, unknown>).running as Record<string, unknown>) : null;
+    const started = running && typeof running.startedAt === 'string' ? Date.parse(running.startedAt) : NaN;
+    const ready = app?.ready === true && running !== null;
+    pod = { name: String((p.metadata as Record<string, unknown>).name ?? ''), ready, instance: Number.isFinite(started) ? { pid: 1, start_time: Math.floor(started / 1000) } : null, images };
+    for (const c of statuses) {
+      const waiting = isObj(c.state) && isObj((c.state as Record<string, unknown>).waiting) ? ((c.state as Record<string, unknown>).waiting as Record<string, unknown>) : null;
+      if (waiting && IMAGE_PULL.includes(String(waiting.reason))) {
+        failure = { code: 'image_pull_failed', reason: `the container ${String(c.name)} cannot pull its image (${String(waiting.reason)}${typeof waiting.message === 'string' ? `: ${waiting.message.slice(0, 200)}` : ''})` };
+        break;
+      }
+    }
+  }
+  const progressing = conditions.find((c) => c.type === 'Progressing');
+  if (failure === null && progressing?.status === 'False' && progressing.reason === 'ProgressDeadlineExceeded') {
+    failure = { code: 'rollout_timeout', reason: `the rollout did not progress within its deadline (ProgressDeadlineExceeded${progressing.message ? `: ${progressing.message}` : ''})` };
+  }
+  const meta = isObj(dep?.metadata) ? (dep!.metadata as Record<string, unknown>) : {};
+  const observed = num(st.observedGeneration);
+  const available =
+    dep !== null &&
+    conditions.some((c) => c.type === 'Available' && c.status === 'True') &&
+    (num(st.availableReplicas) ?? 0) >= 1 &&
+    (num(st.updatedReplicas) ?? 0) >= 1 &&
+    observed !== null &&
+    observed >= (num(meta.generation) ?? 1) &&
+    pod !== null &&
+    pod.ready;
+  const phase: RolloutStatus['phase'] = dep === null ? 'unknown' : failure !== null ? 'failed' : available ? 'available' : 'progressing';
+  return {
+    status: {
+      phase,
+      observed_generation: observed,
+      updated_replicas: num(st.updatedReplicas),
+      available_replicas: num(st.availableReplicas),
+      conditions,
+      pod: pod ? { phase: p && isObj(p.status) ? (String((p.status as Record<string, unknown>).phase ?? '') || null) : null, images: pod.images } : null,
+    },
+    failure,
+    pod,
+  };
+}
+
+export class KubernetesAdapter implements DeploymentAdapter {
+  readonly id = 'kubernetes';
+  get version(): string {
+    return adapterVersion('kubernetes')!;
+  }
+  readonly reach = 'service_link' as const;
+  readonly identityMethod = 'tree_digest';
+  // Polling interval while a rollout is read (shorter in the tests).
+  pollMs = 1000;
+
+  constructor(private readonly rt: KubeRuntime) {}
+
+  private get readMs(): number {
+    return this.rt.config.values.adapter_read_deadline * 1000;
+  }
+  private get effectMs(): number {
+    return this.rt.config.values.adapter_effect_deadline * 1000;
+  }
+  private get outputBytes(): number {
+    return this.rt.config.values.adapter_output_max_bytes;
+  }
+
+  // ---- kubectl --------------------------------------------------------------------------------
+
+  private readonly hashed = new Map<string, string>();
+  // The pinned kubectl: null when it is the configured file, otherwise why not.
+  pinned(k: { path: string; sha256: string }): string | null {
+    let st;
+    try {
+      st = statSync(k.path);
+    } catch {
+      return `kubectl ${k.path} is not a file on this host`;
+    }
+    if (!st.isFile()) return `kubectl ${k.path} is not a file on this host`;
+    const key = `${k.path}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+    let digest = this.hashed.get(key);
+    if (digest === undefined) {
+      try {
+        digest = sha(readFileSync(k.path));
+      } catch {
+        return `kubectl ${k.path} cannot be read`;
+      }
+      this.hashed.set(key, digest);
+    }
+    return digest === k.sha256 ? null : `kubectl ${k.path} is not the pinned binary (its SHA-256 is not ${k.sha256})`;
+  }
+
+  private kubectlHome(): string {
+    const dir = join(this.rt.home, 'run', 'kubectl-home');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
+  // The held kubeconfig, written for one call (0600, exclusive), and its
+  // removal. null: the engine does not hold it.
+  private kubeconfigFile(ref: string): { path: string; remove: () => void } | null {
+    const value = heldSecret(ref);
+    if (value === null) return null;
+    const run = join(this.rt.home, 'run');
+    mkdirSync(run, { recursive: true, mode: 0o700 });
+    const path = join(run, `kc-${randomBytes(8).toString('hex')}.kubeconfig`);
+    writeFileSync(path, value, { mode: 0o600, flag: 'wx' });
+    return { path, remove: () => rmSync(path, { force: true }) };
+  }
+
+  private prefix(l: Located, file: string, ms: number, namespaced: boolean): string[] {
+    return [`--kubeconfig=${file}`, `--context=${l.loc.context}`, ...(l.server ? [`--server=${l.server}`] : []), `--request-timeout=${Math.max(1, Math.ceil(ms / 1000))}s`, ...(namespaced ? [`--namespace=${l.namespace}`] : [])];
+  }
+
+  // One kubectl call for a location. Never throws.
+  async kubectl(l: Located, args: string[], o: { ms?: number; signal?: AbortSignal | undefined; input?: string; namespaced?: boolean; outputBytes?: number } = {}): Promise<Call> {
+    const ms = o.ms ?? this.readMs;
+    const pin = this.pinned(l.content.kubectl);
+    if (pin !== null) return { ok: false, failure: 'unavailable', code: null, detail: pin };
+    let file: { path: string; remove: () => void } | null;
+    try {
+      file = this.kubeconfigFile(l.loc.kubeconfig);
+    } catch (err) {
+      return { ok: false, failure: 'unavailable', code: null, detail: `the kubeconfig could not be written for the call: ${(err as Error).message}` };
+    }
+    if (file === null) return { ok: false, failure: 'unavailable', code: null, detail: `the kubeconfig ${l.loc.kubeconfig} is not held by this engine (name it with --secret-file at start)` };
+    let r: KubectlResult;
+    try {
+      r = await runKubectl(l.content.kubectl.path, [...this.prefix(l, file.path, ms, o.namespaced !== false), ...args], {
+        home: this.kubectlHome(),
+        timeoutMs: ms + 2000,
+        outputBytes: o.outputBytes ?? this.outputBytes,
+        signal: o.signal,
+        ...(o.input !== undefined ? { input: o.input } : {}),
+      });
+    } finally {
+      file.remove();
+    }
+    if (!r.ok) return { ok: false, failure: r.failure, code: r.failure === 'deadline' ? 'cluster_unreachable' : null, detail: r.detail };
+    if (r.code !== 0) return { ok: false, failure: 'unavailable', code: failureCodeOf(r.stderr), detail: `kubectl ${args[0] ?? ''} exit ${r.code}: ${firstLine(r.stderr)}` };
+    return { ok: true, stdout: r.stdout, stderr: r.stderr };
+  }
+
+  private async json(l: Located, args: string[], o: { signal?: AbortSignal | undefined; namespaced?: boolean } = {}): Promise<{ ok: Record<string, unknown> } | { failed: Call & { ok: false } }> {
+    const r = await this.kubectl(l, [...args, '-o', 'json'], o);
+    if (!r.ok) return { failed: r };
+    try {
+      const v = JSON.parse(r.stdout) as unknown;
+      if (!isObj(v)) throw new Error('not an object');
+      return { ok: v };
+    } catch {
+      return { failed: { ok: false, failure: 'unavailable', code: null, detail: `kubectl ${args[0] ?? ''}: its output is not JSON` } };
+    }
+  }
+
+  // A long-running kubectl (port-forward) with the kubeconfig kept for its
+  // lifetime and removed at its exit.
+  private spawnKubectl(l: Located, args: string[]): { child: ChildProcess; exited: Promise<number | null> } | { why: string } {
+    const pin = this.pinned(l.content.kubectl);
+    if (pin !== null) return { why: pin };
+    let file: { path: string; remove: () => void } | null;
+    try {
+      file = this.kubeconfigFile(l.loc.kubeconfig);
+    } catch (err) {
+      return { why: (err as Error).message };
+    }
+    if (file === null) return { why: `the kubeconfig ${l.loc.kubeconfig} is not held by this engine` };
+    let child: ChildProcess;
+    try {
+      child = startKubectl(l.content.kubectl.path, [...this.prefix(l, file.path, this.readMs, true), ...args], { home: this.kubectlHome() });
+    } catch (err) {
+      file.remove();
+      return { why: (err as Error).message };
+    }
+    const remove = file.remove;
+    const exited = new Promise<number | null>((resolve) => {
+      child.on('error', () => undefined);
+      child.on('close', (code) => {
+        remove();
+        resolve(code);
+      });
+    });
+    return { child, exited };
+  }
+
+  // A port-forward to `target` (pod/<name> or service/<name>) on
+  // 127.0.0.1:`local` (0: kubectl picks), ready when kubectl says it
+  // forwards. Resolves with the bound port, or why not ('in_use' when the
+  // local port is taken).
+  async portForward(l: Located, target: string, local: number, remote: number | string, ms: number): Promise<{ child: ChildProcess; exited: Promise<number | null>; port: number } | { why: string; inUse?: boolean }> {
+    const s = this.spawnKubectl(l, ['port-forward', target, '--address=127.0.0.1', `${local}:${remote}`]);
+    if ('why' in s) return s;
+    const { child, exited } = s;
+    let out = '';
+    let err = '';
+    const ready = await new Promise<{ port: number } | { why: string; inUse?: boolean }>((resolve) => {
+      const timer = setTimeout(() => resolve({ why: `kubectl port-forward said nothing within ${ms} ms` }), ms);
+      child.stdout?.on('data', (c: Buffer) => {
+        if (out.length < 65536) out += c.toString('utf8');
+        const m = /Forwarding from 127\.0\.0\.1:(\d+) ->/.exec(out);
+        if (m) {
+          clearTimeout(timer);
+          resolve({ port: Number(m[1]) });
+        }
+      });
+      child.stderr?.on('data', (c: Buffer) => {
+        if (err.length < 65536) err += c.toString('utf8');
+      });
+      void exited.then((code) => {
+        clearTimeout(timer);
+        const inUse = /address already in use/i.test(err);
+        resolve({ why: `kubectl port-forward ended (exit ${code ?? 'signal'}): ${firstLine(err) || 'no message'}`, ...(inUse ? { inUse: true } : {}) });
+      });
+    });
+    if ('why' in ready) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      return ready;
+    }
+    return { child, exited, port: ready.port };
+  }
+
+  // A child of this adapter ended through its own handle: TERM, then KILL.
+  static async end(child: ChildProcess, exited: Promise<unknown>): Promise<void> {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    const t = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 1000);
+    await exited;
+    clearTimeout(t);
+  }
+
+  // ---- the location and its binding (SHAPES.md §2) ------------------------------------------
+
+  // What the location reaches now: the cluster's server, its certificate
+  // authority's SHA-256 and the kube-system namespace's UID.
+  async readCluster(l: Located, signal?: AbortSignal): Promise<{ ok: { server: string; ca_sha256: string; id: string } } | Failure | { code: 'unbindable'; reason: string }> {
+    const v = await this.kubectl(l, ['config', 'view', '--minify', '--raw', '-o', `jsonpath=${CLUSTER_TEMPLATE}`], { namespaced: false, signal });
+    if (!v.ok) {
+      if (v.failure === 'unavailable' && v.code === null && /context|does not exist|not found/i.test(v.detail)) return { code: 'unbindable', reason: `the kubeconfig names no context ${JSON.stringify(l.loc.context)} (${v.detail})` };
+      return { code: 'unbindable', reason: v.detail };
+    }
+    const [server = '', ca = ''] = v.stdout.split('\n').map((x) => x.trim());
+    if (!/^https:\/\//.test(server)) return { code: 'unbindable', reason: `the context's cluster names no https server (${JSON.stringify(server.slice(0, 100))})` };
+    if (ca === '') return { code: 'unbindable', reason: "the context's cluster carries no certificate-authority-data: the cluster cannot be bound to its certificate authority" };
+    let caBytes: Buffer;
+    try {
+      caBytes = Buffer.from(ca, 'base64');
+    } catch {
+      return { code: 'unbindable', reason: 'the certificate-authority-data does not decode' };
+    }
+    const u = await this.kubectl(l, ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'], { namespaced: false, signal });
+    if (!u.ok) {
+      if (u.code === 'forbidden') return { code: 'forbidden', reason: `reading the kube-system namespace (the cluster's identity) was refused: ${u.detail}` };
+      return { code: 'cluster_unreachable', reason: `the cluster at ${server} was not reached: ${u.detail}` };
+    }
+    const id = u.stdout.trim();
+    if (!/^[0-9a-f-]{36}$/.test(id)) return { code: 'cluster_unreachable', reason: 'the kube-system namespace UID could not be read' };
+    return { ok: { server, ca_sha256: sha(caBytes), id } };
+  }
+
+  // The binding re-read before a call acts: null while it holds.
+  async bound(l: Located, signal?: AbortSignal): Promise<Failure | null> {
+    const c = await this.readCluster(l, signal);
+    if (!('ok' in c)) return c.code === 'unbindable' ? { code: 'location_mismatch', reason: c.reason } : c;
+    const b = l.loc.cluster;
+    if (!b) return { code: 'location_mismatch', reason: 'the location was never bound to a cluster' };
+    const diff = (['server', 'ca_sha256', 'id'] as const).filter((k) => b[k] !== c.ok[k]);
+    if (diff.length > 0) return { code: 'location_mismatch', reason: `the location ${l.loc.name} now reaches another cluster: its ${diff.join(', ')} differ from the binding recorded at its configuration (${diff.map((k) => `${k} ${c.ok[k]} not ${b[k]}`).join('; ')})` };
+    return null;
+  }
+
+  private async record(env: string, x: { status?: RolloutStatus | null; failure: Failure | null; operation?: string }): Promise<void> {
+    const failure = x.failure ? { code: x.failure.code, reason: x.failure.reason, at: new Date().toISOString(), ...(x.operation ? { operation: x.operation } : {}) } : null;
+    await this.rt.engine('deploy.cluster_read', { environment: env, ...(x.status !== undefined ? { status: x.status } : {}), failure }).catch((err) => log('kubernetes read', err, { environment: env }));
+  }
+
+  private async info(env: string): Promise<TargetInfo | null> {
+    return this.rt.read<TargetInfo | null>('deploy.kubernetes_target', { environment: env });
+  }
+
+  // The environments of a running adapter qualification whose calls are
+  // pointed at a server that does not answer (deploy/kubernetes-qualify.ts:
+  // `unreadable`, `not_issued`, `receipt_lost`'s control). Nothing else.
+  readonly unreachable = new Set<string>();
+
+  private locate(info: TargetInfo, by: { config?: string | null; unit?: string; running?: boolean }): Located | null {
+    const off = this.unreachable.has(info.environment) ? 'https://127.0.0.1:1' : undefined;
+    const pick = (id: string | null | undefined): Located | null => {
+      const c = id ? info.configs[id] : undefined;
+      return c && c.adapter === 'kubernetes' && c.location ? { ...located(c, id!), ...(off ? { server: off } : {}) } : null;
+    };
+    if (by.config) return pick(by.config);
+    if (by.unit && info.units[by.unit]) return pick(info.units[by.unit]);
+    if (by.running && info.running) return pick(info.running.config) ?? pick(info.current);
+    return pick(info.current);
+  }
+
+  // ---- the inventory (D4 §2.4) --------------------------------------------------------------
+
+  // Every object of the environment in the namespace (by its label), and
+  // every object bearing a name in `known` (one without the environment's
+  // labels read `foreign:<kind>/<name>`); the environment's Deployments and
+  // pods. null: a read failed (unknown, never empty).
+  async inventory(l: Located, env: string, known: readonly string[], signal?: AbortSignal): Promise<{ entries: InventoryEntry[]; objects: ObjectRead[]; deployments: Map<string, Record<string, unknown>>; pods: Record<string, unknown>[] } | Failure | { code: null; reason: string }> {
+    const meta = await this.kubectl(l, ['get', 'configmaps,deployments.apps,services', '-o', `jsonpath=${META_TEMPLATE}`], { signal });
+    if (!meta.ok) return meta.code === 'cluster_unreachable' || meta.code === 'forbidden' ? { code: meta.code, reason: meta.detail } : { code: null, reason: meta.detail };
+    const deps = await this.json(l, ['get', 'deployments.apps', '-l', selectorText(env)], { signal });
+    if ('failed' in deps) return deps.failed.code === 'cluster_unreachable' || deps.failed.code === 'forbidden' ? { code: deps.failed.code, reason: deps.failed.detail } : { code: null, reason: deps.failed.detail };
+    const pods = await this.json(l, ['get', 'pods', '-l', selectorText(env)], { signal });
+    if ('failed' in pods) return pods.failed.code === 'cluster_unreachable' || pods.failed.code === 'forbidden' ? { code: pods.failed.code, reason: pods.failed.detail } : { code: null, reason: pods.failed.detail };
+    const deployments = new Map<string, Record<string, unknown>>();
+    for (const d of Array.isArray(deps.ok.items) ? deps.ok.items : []) if (isObj(d) && isObj(d.metadata)) deployments.set(String(d.metadata.name), d);
+    const podList = (Array.isArray(pods.ok.items) ? pods.ok.items : []).filter(isObj);
+    const objects: ObjectRead[] = [];
+    const entries: InventoryEntry[] = [];
+    for (const line of meta.stdout.split('\n')) {
+      if (line.trim() === '') continue;
+      const [kindName = '', name = '', uid = '', deletion = '', labelsText = ''] = line.split('\t');
+      const kind = KINDS[kindName];
+      if (!kind) continue;
+      const unit = `${kind}/${name}`;
+      let labels: Record<string, string> | null = null;
+      if (labelsText.trim() !== '') {
+        try {
+          const v = JSON.parse(labelsText) as unknown;
+          labels = isObj(v) ? (Object.fromEntries(Object.entries(v).map(([k, x]) => [k, String(x)])) as Record<string, string>) : null;
+        } catch {
+          labels = null;
+        }
+      } else labels = {};
+      const ours = labels !== null && labels[L_ENV] === env;
+      if (!ours && !known.includes(unit)) continue;
+      const deleting = deletion.trim() !== '';
+      objects.push({ unit, kind, name, uid, deleting, labels });
+      const parsed = parseObject(unit);
+      const consistent = ours && parsed !== null && parsed.environment === env && labels![L_GEN] === String(parsed.generation) && labels![MANAGED_BY] === 'surety';
+      if (labels === null) {
+        entries.push({ resource: known.includes(unit) ? unit : `foreign:${unit}`, kind: 'unit', recorded: false, state: 'unread', pendingJob: deleting, generation: 'unread' });
+        continue;
+      }
+      if (!consistent) {
+        entries.push({ resource: `foreign:${unit}`, kind: 'unit', recorded: false, state: 'present', pendingJob: deleting, generation: null, invocation_id: null });
+        continue;
+      }
+      let state = 'present';
+      if (kind === 'deployment') {
+        const r = rolloutOf(deployments.get(name) ?? null, podList.filter((p) => isObj(p.metadata) && isObj((p.metadata as Record<string, unknown>).labels) && ((p.metadata as Record<string, unknown>).labels as Record<string, unknown>)[L_GEN] === String(parsed!.generation)));
+        state = r.status.phase === 'available' ? 'active' : r.status.phase === 'failed' ? 'failed' : r.status.phase === 'progressing' ? 'activating' : 'unread';
+      }
+      entries.push({ resource: unit, kind: 'unit', recorded: known.includes(unit), state, pendingJob: deleting, generation: parsed!.generation, invocation_id: null, cgroup: null });
+    }
+    return { entries, objects, deployments, pods: podList };
+  }
+
+  private rolloutOfGeneration(inv: { deployments: Map<string, Record<string, unknown>>; pods: Record<string, unknown>[] }, env: string, g: number): ReturnType<typeof rolloutOf> | null {
+    const dep = inv.deployments.get(objectBase(env, g)) ?? null;
+    if (dep === null) return null;
+    const pods = inv.pods.filter((p) => isObj(p.metadata) && isObj((p.metadata as Record<string, unknown>).labels) && ((p.metadata as Record<string, unknown>).labels as Record<string, unknown>)[L_GEN] === String(g));
+    return rolloutOf(dep, pods);
+  }
+
+  // ---- identity, through a port-forward to the pod (SHAPES.md §3) --------------------------
+
+  async identityOf(l: Located, pod: string, port: number, signal?: AbortSignal): Promise<{ manifest_digest: string; files: number } | Failure> {
+    const started = nowMs();
+    const pf = await this.portForward(l, `pod/${pod}`, 0, port, this.readMs);
+    if ('why' in pf) return { code: 'port_forward_failed', reason: pf.why };
+    try {
+      const left = Math.max(500, this.readMs - (nowMs() - started));
+      const body = await new Promise<string | null>((resolve) => {
+        const req = http.request({ host: '127.0.0.1', port: pf.port, path: IDENTITY_PATH, method: 'GET', agent: false, timeout: left }, (res) => {
+          const chunks: Buffer[] = [];
+          let n = 0;
+          res.on('data', (c: Buffer) => {
+            n += c.length;
+            if (n > 65536) req.destroy();
+            else chunks.push(c);
+          });
+          res.on('end', () => resolve(res.statusCode === 200 ? Buffer.concat(chunks).toString('utf8') : null));
+          res.on('error', () => resolve(null));
+        });
+        req.on('timeout', () => req.destroy());
+        req.on('error', () => resolve(null));
+        signal?.addEventListener('abort', () => req.destroy(), { once: true });
+        req.end();
+      });
+      if (body === null) return { code: 'port_forward_failed', reason: `GET ${IDENTITY_PATH} through the port-forward to ${pod} answered nothing readable` };
+      const v = JSON.parse(body) as unknown;
+      if (!isObj(v) || typeof v.manifest_digest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(v.manifest_digest) || !Number.isInteger(v.files)) {
+        return { code: 'port_forward_failed', reason: `GET ${IDENTITY_PATH} of ${pod} did not answer {manifest_digest, files}` };
+      }
+      return { manifest_digest: v.manifest_digest, files: v.files as number };
+    } catch (err) {
+      return { code: 'port_forward_failed', reason: (err as Error).message };
+    } finally {
+      await KubernetesAdapter.end(pf.child, pf.exited);
+    }
+  }
+
+  // ---- deletion of one owned object (D4 §4.6) -----------------------------------------------
+
+  // Delete `unit` of environment `env` only when the read shows it carries
+  // the environment's and its generation's labels and is ours; the delete's
+  // precondition its UID. Returns what was done.
+  async deleteOwned(l: Located, env: string, unit: string, signal?: AbortSignal): Promise<'deleted' | 'absent' | 'gone' | { left: string } | { failed: string }> {
+    const o = parseObject(unit);
+    if (o === null || o.environment !== env) return { left: `${unit} is not an object name of ${env}` };
+    const r = await this.kubectl(l, ['get', RESOURCE[o.kind], '--field-selector', `metadata.name=${o.name}`, '-o', `jsonpath=${META_TEMPLATE}`], { signal });
+    if (!r.ok) return { failed: r.detail };
+    const line = r.stdout.split('\n').find((x) => x.split('\t')[1] === o.name);
+    if (line === undefined) return 'absent';
+    const [, , uid = '', deletion = '', labelsText = ''] = line.split('\t');
+    let labels: Record<string, unknown> = {};
+    try {
+      labels = labelsText.trim() === '' ? {} : (JSON.parse(labelsText) as Record<string, unknown>);
+    } catch {
+      return { left: `${unit}: its labels could not be read; left alone` };
+    }
+    if (labels[L_ENV] !== env || labels[L_GEN] !== String(o.generation) || labels[MANAGED_BY] !== 'surety') return { left: `${unit} exists without the labels ${L_ENV}=${env}, ${L_GEN}=${o.generation}: not the engine's; left alone` };
+    if (deletion.trim() !== '') return 'deleted';
+    if (!/^[0-9a-f-]{36}$/.test(uid)) return { left: `${unit}: its uid could not be read; left alone` };
+    const body = JSON.stringify({ apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid }, propagationPolicy: 'Background' });
+    const d = await this.kubectl(l, ['delete', '--raw', apiPath(o.kind, l.namespace, o.name), '-f', '-'], { signal, input: body, namespaced: false });
+    if (!d.ok) {
+      if (d.code === 'not_found') return 'gone';
+      return { failed: d.detail };
+    }
+    return 'deleted';
+  }
+
+  // ---- the effects ----------------------------------------------------------------------------
+
+  async deploy(cap: DeployCapability, signal: AbortSignal): Promise<EffectReceipt> {
+    const steps: EffectReceipt['steps'] = [];
+    const step = (s: string, d: string) => steps.push({ at: new Date().toISOString(), step: s, detail: d });
+    const deadline = nowMs() + this.effectMs;
+    const env = cap.environment;
+    // The guard: every name, before any call.
+    const expected = objectsOf(env, cap.generation);
+    if (cap.create_units.length !== expected.length || expected.some((u) => !cap.create_units.includes(u))) {
+      step('guard', `the intent's objects are not generation ${cap.generation}'s three (${expected.join(', ')})`);
+      return { result: 'refused', steps };
+    }
+    const cleanup = cap.cleanup ?? [];
+    for (const u of [...cap.prior.map((p) => p.unit), ...cleanup]) {
+      const why = ownObject(env, u);
+      const g = parseObject(u)?.generation ?? cap.generation;
+      if (why !== null || g >= cap.generation) {
+        step('guard', why ?? `${u} is not of an earlier generation`);
+        return { result: 'refused', steps };
+      }
+    }
+    const info = await this.info(env);
+    const l = info ? this.locate(info, { config: cap.config_version }) : null;
+    if (l === null) {
+      step('location', `the configuration ${cap.config_version} is not a kubernetes location`);
+      return { result: 'refused', steps };
+    }
+    const mismatch = await this.bound(l, signal);
+    if (mismatch !== null) {
+      step(mismatch.code, mismatch.reason);
+      await this.record(env, { failure: mismatch, operation: cap.operation });
+      return { result: 'not_issued', steps };
+    }
+    const detail = await this.rt.read<DeployDetail | null>('deploy.detail', { operation: cap.operation });
+    const frozen = detail?.frozen;
+    if (!frozen || !frozen.static || !Array.isArray(frozen.manifest)) {
+      step('intent', 'the operation froze no static site');
+      return { result: 'refused', steps };
+    }
+    let tarGz: Buffer;
+    let server: string;
+    try {
+      tarGz = tarGzOfManifest(cap.sealed_path, frozen.manifest as ManifestEntry[]);
+      const s = staticServer();
+      if (s.digest !== frozen.static.server_digest) {
+        step('server', `the engine's static server is ${s.digest}, not the ${frozen.static.server_digest} the intent froze`);
+        return { result: 'refused', steps };
+      }
+      server = readFileSync(s.path, 'utf8');
+      if (`sha256:${sha(server)}` !== frozen.static.server_digest) {
+        step('server', 'the static server changed while it was read');
+        return { result: 'refused', steps };
+      }
+    } catch (err) {
+      step('artifact', (err as Error).message);
+      return { result: 'not_issued', steps };
+    }
+    if (tarGz.length > l.content.artifact_max_bytes) {
+      step('artifact_too_large', `the gzipped artifact is ${tarGz.length} bytes, more than artifact_max_bytes (${l.content.artifact_max_bytes})`);
+      return { result: 'refused', steps };
+    }
+    // A name in use is refused, ours or not.
+    const before = await this.kubectl(l, ['get', 'configmaps,deployments.apps,services', '-o', `jsonpath=${META_TEMPLATE}`], { signal });
+    if (!before.ok) {
+      step('read', before.detail);
+      if (before.code === 'cluster_unreachable' || before.code === 'forbidden') await this.record(env, { failure: { code: before.code, reason: before.detail }, operation: cap.operation });
+      return { result: 'not_issued', steps };
+    }
+    const taken = before.stdout
+      .split('\n')
+      .map((x) => x.split('\t'))
+      .filter((f) => KINDS[f[0] ?? ''] !== undefined)
+      .map((f) => `${KINDS[f[0]!]}/${f[1]}`)
+      .filter((u) => expected.includes(u));
+    if (taken.length > 0) {
+      step('read', `${taken.join(', ')} exists already: a name in use is refused`);
+      return { result: 'refused', steps };
+    }
+    const content = l.content;
+    const yaml = toYaml(
+      manifestsOf({
+        environment: env,
+        operation: cap.operation,
+        attempt: cap.attempt,
+        generation: cap.generation,
+        namespace: l.namespace,
+        artifactDigest: cap.artifact_digest,
+        manifestJson: JSON.stringify(frozen.manifest),
+        tarGz,
+        server,
+        serverDigest: frozen.static.server_digest,
+        images: content.images,
+        nodeSelector: content.node_selector,
+        resources: content.resources,
+        port: content.port as number,
+        root: frozen.static.root,
+        entry: frozen.static.entry,
+        env: (content.env as Record<string, string> | undefined) ?? {},
+        progressDeadlineSeconds: progressDeadlineOf(this.rt.config.values.adapter_effect_deadline),
+      }),
+    );
+    const applied = await this.kubectl(l, ['apply', '--server-side', '--field-manager=surety', '-f', '-', '-o', 'name'], {
+      signal,
+      input: yaml,
+      ms: Math.max(1000, deadline - nowMs() - 2000),
+    });
+    step('apply', applied.ok ? `applied: ${applied.stdout.trim().split('\n').join(', ')}` : applied.detail);
+    if (!applied.ok) {
+      if (applied.code === 'cluster_unreachable' || applied.code === 'forbidden') await this.record(env, { failure: { code: applied.code, reason: applied.detail }, operation: cap.operation });
+      // What the apply made, if anything, is for reconcile to say.
+      return { result: 'uncertain', steps };
+    }
+    // The prior generation and the authorized cleanup: deleted, owned only.
+    let uncertain = false;
+    for (const u of [...cap.prior.map((p) => p.unit), ...cleanup]) {
+      const ul = info ? (this.locate(info, { unit: u }) ?? l) : l;
+      const d = await this.deleteOwned(ul, env, u, signal);
+      step('replace', `${u}: ${typeof d === 'string' ? d : 'left' in d ? d.left : `failed: ${d.failed}`}`);
+      if (typeof d !== 'string') uncertain = true;
+    }
+    // The rollout, read until available, failed or the deadline.
+    for (;;) {
+      if (signal.aborted) return { result: 'uncertain', steps };
+      const r = await this.rollout(l, env, cap.generation, signal);
+      if (r !== null && !('code' in r)) {
+        await this.record(env, { status: r.status, failure: r.failure, operation: cap.operation });
+        if (r.status.phase === 'available' && r.pod?.instance) {
+          await this.rt.engine('deploy.workload_started', { attempt: cap.attempt, app: { ...r.pod.instance, exe: 'node', exe_sha256: null, argv: kubernetesStart(frozen.static.root, frozen.static.entry) } });
+          step('rollout', `available: pod ${r.pod.name}, started at ${r.pod.instance.start_time}`);
+          return { result: uncertain ? 'uncertain' : 'issued', steps };
+        }
+        if (r.status.phase === 'failed' && r.failure) {
+          step('rollout', `${r.failure.code}: ${r.failure.reason}`);
+          return { result: 'issued', steps };
+        }
+      }
+      if (nowMs() > deadline - this.pollMs - 1000) {
+        step('rollout', 'still progressing at the effect deadline: the reconcile read takes it up');
+        return { result: uncertain ? 'uncertain' : 'issued', steps };
+      }
+      await sleep(this.pollMs);
+    }
+  }
+
+  // One generation's rollout, read: its Deployment and its pods.
+  async rollout(l: Located, env: string, g: number, signal?: AbortSignal): Promise<ReturnType<typeof rolloutOf> | Failure | null> {
+    const dep = await this.json(l, ['get', 'deployments.apps', objectBase(env, g)], { signal });
+    if ('failed' in dep) {
+      if (dep.failed.code === 'not_found') return null;
+      return { code: dep.failed.code === 'forbidden' ? 'forbidden' : 'cluster_unreachable', reason: dep.failed.detail };
+    }
+    const pods = await this.json(l, ['get', 'pods', '-l', selectorText(env, g)], { signal });
+    if ('failed' in pods) return { code: pods.failed.code === 'forbidden' ? 'forbidden' : 'cluster_unreachable', reason: pods.failed.detail };
+    return rolloutOf(dep.ok, (Array.isArray(pods.ok.items) ? pods.ok.items : []).filter(isObj));
+  }
+
+  async teardown(cap: TeardownCapability, signal: AbortSignal): Promise<EffectReceipt> {
+    const steps: EffectReceipt['steps'] = [];
+    const step = (s: string, d: string) => steps.push({ at: new Date().toISOString(), step: s, detail: d });
+    const env = cap.environment;
+    for (const u of cap.stop_units) {
+      const why = ownObject(env, u, cap.stop_units);
+      if (why !== null) {
+        step('guard', why);
+        return { result: 'refused', steps };
+      }
+    }
+    const info = await this.info(env);
+    if (info === null) {
+      step('location', 'the environment is not known');
+      return { result: 'refused', steps };
+    }
+    let uncertain = false;
+    let reached = false;
+    const checked = new Set<string>();
+    for (const u of cap.stop_units) {
+      const l = this.locate(info, { unit: u }) ?? this.locate(info, { running: true });
+      if (l === null) {
+        step('left', `${u}: no kubernetes location is recorded for it`);
+        uncertain = true;
+        continue;
+      }
+      const key = `${l.config}`;
+      if (!checked.has(key)) {
+        const mismatch = await this.bound(l, signal);
+        if (mismatch !== null) {
+          step(mismatch.code, mismatch.reason);
+          await this.record(env, { failure: mismatch, operation: cap.operation });
+          if (!reached) return { result: 'not_issued', steps };
+          return { result: 'uncertain', steps };
+        }
+        checked.add(key);
+      }
+      const d = await this.deleteOwned(l, env, u, signal);
+      reached = true;
+      step('delete', `${u}: ${typeof d === 'string' ? d : 'left' in d ? d.left : `failed: ${d.failed}`}`);
+      if (typeof d !== 'string') uncertain = true;
+    }
+    return { result: uncertain ? 'uncertain' : 'issued', steps };
+  }
+
+  // ---- the reads ------------------------------------------------------------------------------
+
+  async reconcile(op: OperationIntent, attempt: AttemptIntent, signal: AbortSignal): Promise<Reconciliation> {
+    const env = op.environment;
+    const incomplete = (failure: { code: string; reason: string } | null = null): Reconciliation => ({ outcome: 'unknown', complete: false, inventory: [], reads: [], identity: [], rollout: null, failure });
+    const info = await this.info(env);
+    if (info === null) return incomplete();
+    const l = op.kind === 'deploy' ? this.locate(info, { unit: attempt.create_units[0] ?? '' }) : (this.locate(info, { unit: attempt.stop_units[0] ?? '' }) ?? this.locate(info, { running: true }));
+    if (l === null) return incomplete({ code: 'location_mismatch', reason: 'no kubernetes location is recorded for the operation' });
+    const mismatch = await this.bound(l, signal);
+    if (mismatch !== null) {
+      await this.record(env, { failure: mismatch, operation: op.operation });
+      return incomplete(mismatch);
+    }
+    const known = [...new Set([...attempt.recorded_units, ...attempt.create_units, ...attempt.prior.map((p) => p.unit), ...attempt.cleanup, ...attempt.stop_units])];
+    const inv = await this.inventory(l, env, known, signal);
+    if ('code' in inv) {
+      const f = inv.code === null ? null : { code: inv.code, reason: inv.reason };
+      if (f) await this.record(env, { failure: f, operation: op.operation });
+      return incomplete(f);
+    }
+    const identity: IdentityRead[] = [];
+    let rollout: RolloutStatus | null = null;
+    let failure: Failure | null = null;
+    if (op.kind === 'deploy') {
+      const r = this.rolloutOfGeneration(inv, env, attempt.generation);
+      rollout = r?.status ?? null;
+      failure = r?.failure ?? null;
+      const gDep = inv.entries.find((e) => e.resource === attempt.create_units[0]);
+      if (gDep && gDep.state === 'active' && r?.pod) {
+        const expect = (attempt.expect ?? [])[0];
+        const id = await this.identityOf(l, r.pod.name, l.content.port as number, signal);
+        const read = 'code' in id ? 'unread' : id.manifest_digest;
+        gDep.tree = read;
+        gDep.instance = r.pod.instance ?? 'unread';
+        if ('code' in id) failure = id;
+        identity.push({
+          target: expect?.target ?? 'app',
+          method: 'tree_digest',
+          expected: op.digest ?? '',
+          read,
+          match: read === 'unread' ? 'unread' : read === op.digest ? 'match' : 'differs',
+          instance: r.pod.instance ?? 'unread',
+          generation: attempt.generation,
+          at: new Date().toISOString(),
+          detail: 'code' in id ? { field: 'tree', failure: id.code, why: id.reason } : read === op.digest ? null : { field: 'tree', expected: op.digest, read },
+        });
+      }
+      await this.record(env, { status: rollout, failure, operation: op.operation });
+    } else await this.record(env, { failure: null });
+    return { outcome: 'unknown', complete: true, inventory: inv.entries, reads: [], identity, rollout, failure };
+  }
+
+  async status(ref: EnvRef, expect: TargetExpectation[], signal: AbortSignal): Promise<TargetInventory> {
+    const env = ref.environment;
+    const info = await this.info(env);
+    const l = info ? this.locate(info, { running: true }) : null;
+    if (info === null || l === null) throw new AdapterUnavailable('unavailable');
+    const mismatch = await this.bound(l, signal);
+    if (mismatch !== null) {
+      await this.record(env, { failure: mismatch });
+      throw new AdapterUnavailable('unavailable');
+    }
+    const known = [...new Set([...Object.keys(info.units), ...expect.map((e) => e.unit).filter((u): u is string => typeof u === 'string')])];
+    const inv = await this.inventory(l, env, known, signal);
+    if ('code' in inv) {
+      if (inv.code !== null) await this.record(env, { failure: { code: inv.code, reason: inv.reason } });
+      throw new AdapterUnavailable('unavailable');
+    }
+    const g = expect[0]?.generation ?? info.running?.generation ?? info.current_generation;
+    const r = typeof g === 'number' ? this.rolloutOfGeneration(inv, env, g) : null;
+    await this.record(env, { status: r?.status ?? null, failure: r?.failure ?? null });
+    const targets = expect.map((e): TargetStatus => {
+      const o = e.unit ? parseObject(e.unit) : null;
+      const rr = o ? this.rolloutOfGeneration(inv, env, o.generation) : null;
+      const entry = e.unit ? inv.entries.find((x) => x.resource === e.unit) : undefined;
+      return {
+        target: e.target,
+        unit: e.unit,
+        active: entry ? entry.state === 'active' : false,
+        instance: rr?.pod ? (rr.pod.ready && rr.pod.instance ? rr.pod.instance : null) : null,
+        generation: o?.generation ?? 'unread',
+        supervision: 'attached',
+        at: new Date().toISOString(),
+      };
+    });
+    return { complete: true, inventory: inv.entries, targets };
+  }
+
+  async verify(ref: EnvRef, expect: TargetExpectation[], signal: AbortSignal): Promise<IdentityRead[]> {
+    const env = ref.environment;
+    const info = await this.info(env);
+    const l = info ? this.locate(info, { running: true }) : null;
+    if (info === null || l === null) throw new AdapterUnavailable('unavailable');
+    const mismatch = await this.bound(l, signal);
+    if (mismatch !== null) {
+      await this.record(env, { failure: mismatch });
+      throw new AdapterUnavailable('unavailable');
+    }
+    const pods = await this.json(l, ['get', 'pods', '-l', selectorText(env)], { signal });
+    if ('failed' in pods) {
+      if (pods.failed.code === 'cluster_unreachable' || pods.failed.code === 'forbidden') await this.record(env, { failure: { code: pods.failed.code, reason: pods.failed.detail } });
+      throw new AdapterUnavailable('unavailable');
+    }
+    const items = (Array.isArray(pods.ok.items) ? pods.ok.items : []).filter(isObj);
+    const out: IdentityRead[] = [];
+    for (const x of expect) {
+      const started = nowMs();
+      const o = x.unit ? parseObject(x.unit) : null;
+      const g = x.generation ?? o?.generation ?? null;
+      const base = { target: x.target, method: 'tree_digest', expected: x.digest, at: new Date().toISOString() };
+      if (g === null) {
+        out.push({ ...base, read: 'unread', match: 'unread', instance: 'unread', generation: 'unread', duration_ms: nowMs() - started, detail: { field: 'generation', why: 'no generation is expected' } });
+        continue;
+      }
+      const ofGen = (n: number) => items.filter((p) => ((p.metadata as Record<string, unknown>)?.labels as Record<string, unknown> | undefined)?.[L_GEN] === String(n));
+      const r = rolloutOf({ status: {}, metadata: {} }, ofGen(g));
+      // Another generation's ready pod answers there: the read differs.
+      const other = items.find((p) => {
+        const gen = Number(((p.metadata as Record<string, unknown>)?.labels as Record<string, unknown> | undefined)?.[L_GEN]);
+        return gen !== g && rolloutOf({ status: {}, metadata: {} }, [p]).pod?.ready === true;
+      });
+      if (other) {
+        const gen = Number(((other.metadata as Record<string, unknown>).labels as Record<string, unknown>)[L_GEN]);
+        out.push({ ...base, read: 'unread', match: 'differs', instance: 'unread', generation: gen, duration_ms: nowMs() - started, detail: { field: 'generation', expected: g, read: gen } });
+        continue;
+      }
+      if (!r.pod || !r.pod.ready || !r.pod.instance) {
+        out.push({ ...base, read: 'unread', match: 'unread', instance: r.pod?.instance ?? 'unread', generation: g, duration_ms: nowMs() - started, detail: { field: 'instance', why: `no ready pod of generation ${g} is read` } });
+        continue;
+      }
+      const id = await this.identityOf(l, r.pod.name, l.content.port as number, signal);
+      if ('code' in id) {
+        await this.record(env, { failure: id });
+        out.push({ ...base, read: 'unread', match: 'unread', instance: r.pod.instance, generation: g, duration_ms: nowMs() - started, detail: { field: 'tree', failure: id.code, why: id.reason } });
+        continue;
+      }
+      const instanceDiffers = x.instance !== null && (x.instance.pid !== r.pod.instance.pid || x.instance.start_time !== r.pod.instance.start_time);
+      const treeDiffers = id.manifest_digest !== x.digest;
+      out.push({
+        ...base,
+        read: id.manifest_digest,
+        match: treeDiffers || instanceDiffers ? 'differs' : 'match',
+        instance: r.pod.instance,
+        generation: g,
+        duration_ms: nowMs() - started,
+        detail: treeDiffers ? { field: 'tree', expected: x.digest, read: id.manifest_digest } : instanceDiffers ? { field: 'instance', expected: x.instance, read: r.pod.instance } : null,
+      });
+    }
+    return out;
+  }
+
+  async logs(ref: EnvRef, _target: string, maxBytes: number, signal: AbortSignal): Promise<LogTail> {
+    const env = ref.environment;
+    const info = await this.info(env);
+    const l = info ? this.locate(info, { running: true }) : null;
+    const g = info?.running?.generation ?? null;
+    if (info === null || l === null || g === null) throw new AdapterUnavailable('unavailable');
+    if ((await this.bound(l, signal)) !== null) throw new AdapterUnavailable('unavailable');
+    const pods = await this.json(l, ['get', 'pods', '-l', selectorText(env, g)], { signal });
+    if ('failed' in pods) throw new AdapterUnavailable('unavailable');
+    const r = rolloutOf({ status: {}, metadata: {} }, (Array.isArray(pods.ok.items) ? pods.ok.items : []).filter(isObj));
+    if (!r.pod) throw new AdapterUnavailable('unavailable');
+    const t = await this.kubectl(l, ['logs', `pod/${r.pod.name}`, '-c', 'app', '--tail=2000', `--limit-bytes=${maxBytes}`], { signal, outputBytes: maxBytes + 65536 });
+    if (!t.ok) throw new AdapterUnavailable('unavailable');
+    const bytes = Buffer.from(t.stdout, 'utf8').subarray(0, maxBytes);
+    return { bytes: bytes.length, text: bytes.toString('utf8') };
+  }
+
+  // ---- the relay (D4 §5.2; SHAPES.md §3) ------------------------------------------------------
+
+  private readonly relays = new Map<string, { attempt: string; port: number; child: ChildProcess; exited: Promise<number | null>; closing: boolean }>();
+
+  // `kubectl port-forward service/<name> 127.0.0.1:<port>:80` as the
+  // environment's relay, owned by this engine. 'in_use' when the local
+  // port has another listener (untouched).
+  async openRelay(args: { environment: string; attempt: string; generation: number | null; port: number; config: string | null }): Promise<'opened' | 'in_use' | { failed: string }> {
+    const info = await this.info(args.environment);
+    const l = info ? this.locate(info, { config: args.config }) ?? this.locate(info, { running: true }) : null;
+    if (l === null || args.generation === null) return { failed: 'no kubernetes location is recorded for the running generation' };
+    const mismatch = await this.bound(l);
+    if (mismatch !== null) {
+      await this.record(args.environment, { failure: mismatch });
+      return { failed: `${mismatch.code}: ${mismatch.reason}` };
+    }
+    const existing = this.relays.get(args.environment);
+    if (existing && existing.attempt === args.attempt && existing.port === args.port && existing.child.exitCode === null) return 'opened';
+    if (existing) await this.dropRelay(args.environment);
+    if (!(await portFree(args.port))) return 'in_use';
+    const pf = await this.portForward(l, `service/${objectBase(args.environment, args.generation)}`, args.port, 80, this.readMs);
+    if ('why' in pf) {
+      if (pf.inUse) return 'in_use';
+      await this.record(args.environment, { failure: { code: 'port_forward_failed', reason: pf.why } });
+      return { failed: `port_forward_failed: ${pf.why}` };
+    }
+    const relay = { attempt: args.attempt, port: args.port, child: pf.child, exited: pf.exited, closing: false };
+    this.relays.set(args.environment, relay);
+    // A port-forward that ends by itself: the relay is recorded closed.
+    void pf.exited.then(async (code) => {
+      if (this.relays.get(args.environment) === relay) this.relays.delete(args.environment);
+      if (relay.closing) return;
+      await this.record(args.environment, { failure: { code: 'port_forward_failed', reason: `the relay's kubectl port-forward ended (exit ${code ?? 'signal'})` } });
+      await this.rt.engine('deploy.relay_closed', { environment: args.environment, attempt: args.attempt, reason: 'port_forward_failed' }).catch((err) => log('kubernetes relay', err, { environment: args.environment }));
+    });
+    return 'opened';
+  }
+
+  relayOpen(environment: string): boolean {
+    return this.relays.has(environment);
+  }
+
+  async dropRelay(environment: string): Promise<boolean> {
+    const r = this.relays.get(environment);
+    if (!r) return false;
+    r.closing = true;
+    this.relays.delete(environment);
+    await KubernetesAdapter.end(r.child, r.exited);
+    return true;
+  }
+
+  async closeRelays(match: { environment?: string; attempt?: string }, reason: string): Promise<void> {
+    for (const [env, r] of [...this.relays.entries()]) {
+      if ((match.environment && match.environment !== env) || (match.attempt && match.attempt !== r.attempt)) continue;
+      await this.dropRelay(env);
+      await this.rt.engine('deploy.relay_closed', { environment: env, attempt: r.attempt, reason }).catch((err) => log('kubernetes relay', err, { environment: env }));
+    }
+  }
+
+  // At engine stop: every relay's port-forward ended through its handle.
+  async stop(): Promise<void> {
+    await Promise.all([...this.relays.keys()].map((env) => this.dropRelay(env)));
+    await Promise.all([...this.links].map((x) => x.close()));
+  }
+
+  // ---- the connection and permission check (SHAPES.md §4) ----------------------------------
+
+  async connectionCheck(content: { location: KubernetesLocation; kubectl: { path: string; sha256: string } }): Promise<ConnectionAnswer> {
+    const l = located({ location: content.location, kubectl: content.kubectl } as KubernetesContent);
+    const at = new Date().toISOString();
+    const answer: ConnectionAnswer = { reachable: false, server_version: null, identity: null, namespace_exists: null, permissions: [], cluster: null, namespaces: null, namespaces_refused: null, failure: null, at };
+    const pin = this.pinned(content.kubectl);
+    if (pin !== null) return { ...answer, failure: { code: 'cluster_unreachable', reason: pin } };
+    if (heldSecret(content.location.kubeconfig) === null) return { ...answer, failure: { code: 'cluster_unreachable', reason: `the kubeconfig ${content.location.kubeconfig} is not held by this engine (name it with --secret-file at start)` } };
+    const v = await this.json(l, ['version'], { namespaced: false });
+    if ('failed' in v) return { ...answer, failure: { code: 'cluster_unreachable', reason: v.failed.detail } };
+    const sv = isObj(v.ok.serverVersion) ? v.ok.serverVersion.gitVersion : null;
+    if (typeof sv !== 'string') return { ...answer, failure: { code: 'cluster_unreachable', reason: 'kubectl version read no server version' } };
+    answer.reachable = true;
+    answer.server_version = sv;
+    const c = await this.readCluster(l);
+    if ('ok' in c) answer.cluster = c.ok;
+    else if (c.code !== 'forbidden') answer.failure = { code: c.code === 'unbindable' ? 'location_mismatch' : c.code, reason: c.reason };
+    if ('ok' in c && content.location.cluster) {
+      const b = content.location.cluster;
+      const diff = (['server', 'ca_sha256', 'id'] as const).filter((k) => b[k] !== c.ok[k]);
+      if (diff.length > 0) answer.failure = { code: 'location_mismatch', reason: `the location reaches another cluster than its binding: its ${diff.join(', ')} differ` };
+    }
+    const who = await this.json(l, ['auth', 'whoami'], { namespaced: false });
+    if (!('failed' in who)) {
+      const ui = isObj(who.ok.status) && isObj(who.ok.status.userInfo) ? who.ok.status.userInfo : null;
+      answer.identity = ui && typeof ui.username === 'string' ? { username: ui.username } : null;
+    }
+    const ns = await this.kubectl(l, ['get', 'namespace', content.location.namespace, '-o', 'jsonpath={.metadata.name}'], { namespaced: false });
+    answer.namespace_exists = ns.ok ? ns.stdout.trim() === content.location.namespace : ns.code === 'not_found' ? false : null;
+    for (const [verb, resource] of NEEDED) answer.permissions.push({ verb, resource, allowed: await this.canI(l, verb, resource) });
+    const list = await this.canI(l, 'list', 'namespaces', false);
+    if (list === true) {
+      const names = await this.kubectl(l, ['get', 'namespaces', '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}'], { namespaced: false });
+      if (names.ok) answer.namespaces = names.stdout.split('\n').map((x) => x.trim()).filter((x) => x !== '');
+      else answer.namespaces_refused = names.detail;
+    } else answer.namespaces_refused = list === false ? 'listing namespaces is not allowed for this identity (list namespaces)' : 'whether namespaces may be listed could not be read';
+    const refused = answer.permissions.filter((p) => p.allowed !== true);
+    if (answer.failure === null && refused.length > 0) {
+      answer.failure = { code: 'forbidden', reason: `the identity may not ${refused.map((p) => `${p.verb} ${p.resource}${p.allowed === null ? ' (unread)' : ''}`).join(', ')} in ${content.location.namespace}` };
+    }
+    if (answer.failure === null && answer.namespace_exists === false) answer.failure = { code: 'forbidden', reason: `the namespace ${content.location.namespace} does not exist; the engine never creates it` };
+    return answer;
+  }
+
+  // `kubectl auth can-i`, read from its printed answer whatever its exit
+  // status: true, false, or null (not read).
+  private async canI(l: Located, verb: string, resource: string, namespaced = true): Promise<boolean | null> {
+    const pin = this.pinned(l.content.kubectl);
+    if (pin !== null) return null;
+    let file: { path: string; remove: () => void } | null;
+    try {
+      file = this.kubeconfigFile(l.loc.kubeconfig);
+    } catch {
+      return null;
+    }
+    if (file === null) return null;
+    try {
+      const r = await runKubectl(l.content.kubectl.path, [...this.prefix(l, file.path, this.readMs, namespaced), 'auth', 'can-i', verb, resource], { home: this.kubectlHome(), timeoutMs: this.readMs + 2000, outputBytes: 65536 });
+      if (!r.ok) return null;
+      const said = r.stdout.trim();
+      return said === 'yes' ? true : said === 'no' ? false : null;
+    } finally {
+      file.remove();
+    }
+  }
+
+  // ---- the service link of a post-deploy check (D4 §5.2; J8) --------------------------------
+
+  private readonly links = new Set<{ close: () => Promise<void> }>();
+  registerLink(x: { close: () => Promise<void> }): () => void {
+    this.links.add(x);
+    return () => this.links.delete(x);
+  }
+  // A located port-forward to the frozen generation's ready pod (for the link).
+  async podForward(environment: string, generation: number): Promise<{ child: ChildProcess; exited: Promise<number | null>; port: number } | { why: string }> {
+    const info = await this.info(environment);
+    const l = info ? (this.locate(info, { unit: objectsOf(environment, generation)[0]! }) ?? this.locate(info, { running: true })) : null;
+    if (l === null) return { why: 'no kubernetes location is recorded for the generation' };
+    const mismatch = await this.bound(l);
+    if (mismatch !== null) return { why: `${mismatch.code}: ${mismatch.reason}` };
+    const r = await this.rollout(l, environment, generation);
+    if (r === null || 'code' in r || !r.pod?.ready) return { why: `no ready pod of generation ${generation}` };
+    return this.portForward(l, `pod/${r.pod.name}`, 0, l.content.port as number, this.readMs);
+  }
+}
+
+export interface ConnectionAnswer {
+  reachable: boolean;
+  server_version: string | null;
+  identity: { username: string } | null;
+  namespace_exists: boolean | null;
+  permissions: { verb: string; resource: string; allowed: boolean | null }[];
+  cluster: { server: string; ca_sha256: string; id: string } | null;
+  namespaces: string[] | null;
+  namespaces_refused: string | null;
+  failure: Failure | null;
+  at: string;
+}
+
+// The verbs the adapter needs in the namespace (names only; SHAPES.md §4).
+export const NEEDED: readonly (readonly [string, string])[] = [
+  ...['create', 'get', 'list', 'patch', 'delete'].flatMap((v) => ['configmaps', 'deployments.apps', 'services'].map((r) => [v, r] as const)),
+  ['get', 'pods'],
+  ['list', 'pods'],
+  ['get', 'pods/log'],
+  ['create', 'pods/portforward'],
+];
+
+// A Deployment's progressDeadlineSeconds from the effect deadline: the
+// rollout fails (`rollout_timeout`) within the deploy effect's own bound
+// when it can, never under 30 seconds.
+export const progressDeadlineOf = (effectSeconds: number): number => Math.max(30, effectSeconds - 30);
+
+// Whether 127.0.0.1:port has no listener (bound and released at once).
+export function portFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.once('error', () => resolve(false));
+    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
+  });
+}
+
+
+// The kubectl this host offers (SHAPES.md (kubernetes) §1: the adapter
+// read's `kubectl`): the first in the system directories, by its real
+// path, its SHA-256 and its client version (`kubectl version --client`,
+// which reaches no cluster). null members where they cannot be read.
+const SYSTEM_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
+export async function hostKubectl(home: string): Promise<{ path: string | null; sha256: string | null; version: string | null }> {
+  let path: string | null = null;
+  for (const dir of SYSTEM_DIRS) {
+    const p = join(dir, 'kubectl');
+    try {
+      if (statSync(p).isFile()) {
+        path = p;
+        break;
+      }
+    } catch {
+      // not here
+    }
+  }
+  if (path === null) return { path: null, sha256: null, version: null };
+  let digest: string | null = null;
+  try {
+    digest = sha(readFileSync(path));
+  } catch {
+    digest = null;
+  }
+  const dir = join(home, 'run', 'kubectl-home');
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    // the call reports
+  }
+  const r = await runKubectl(path, ['version', '--client', '-o', 'json'], { home: dir, timeoutMs: 10_000, outputBytes: 65536 });
+  let version: string | null = null;
+  if (r.ok && r.code === 0) {
+    try {
+      const v = JSON.parse(r.stdout) as { clientVersion?: { gitVersion?: unknown } };
+      version = typeof v.clientVersion?.gitVersion === 'string' ? v.clientVersion.gitVersion : null;
+    } catch {
+      version = null;
+    }
+  }
+  return { path, sha256: digest, version };
+}

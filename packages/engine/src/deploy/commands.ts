@@ -21,6 +21,10 @@ import { hostRuntimes } from './host-runtimes.js';
 import { checkServingEntry, checkStaticEntry, servingSpec, staticSpec } from './static-site.js';
 import { type ServingProposal, prepareServingProposal } from './serving-install.js';
 import { confirmRequired } from '../store/transitions/deploy-target.js';
+import { KubernetesAdapter, hostKubectl } from './adapters/kubernetes.js';
+import { type KubernetesContent, checkKubectl, checkLocation, isKubernetes } from './kubernetes-config.js';
+import { tarGzOfManifest } from './tarball.js';
+import type { ManifestEntry } from './artifact.js';
 
 // PUT /v1/projects/:p/environments/:e/config (D4 §3.2; Q5): the body is the
 // version's content. Validated, its secret references resolved to digests
@@ -33,11 +37,15 @@ export async function prepareConfig(rt: Runtime, project: string, name: string, 
   }
   // The design preview's environment is the engine's (D7 §5.7; G4).
   if (name === DESIGN_PREVIEW_ENV) throw environmentReserved(project);
-  const content: ConfigContent = validateConfig(body);
+  let content: ConfigContent = validateConfig(body);
   // Row M649: a start file and a runtime of different languages, refused
   // before anything is resolved or written.
   if (written) refuseLanguageMismatch(content, hostRuntimes());
   const digests = secretDigests(rt.home, content);
+  // A kubernetes location is bound to the cluster it reaches now (SHAPES.md
+  // (kubernetes) §2), before the identity is computed, so the binding is
+  // part of it.
+  if (isKubernetes(content)) content = await bindLocation(rt, content);
   // A static configuration, or a service configuration explicitly declaring
   // `serving` (DECISIONS item 41; the owner's ruling of 2026-11-24): the
   // engine's own serving check proposed with it when the project has none
@@ -69,6 +77,73 @@ async function servingProposalOf(rt: Runtime, project: string, name: string, con
   };
 }
 
+// The kubernetes adapter of this engine (built at start), or one made for
+// the call where none is (it holds nothing between calls).
+export const kubernetesOf = (rt: Runtime): KubernetesAdapter => rt.deploy?.kubernetes ?? new KubernetesAdapter(rt);
+
+// The location's binding (SHAPES.md (kubernetes) §2): the pinned kubectl
+// checked, then the cluster's server, certificate authority SHA-256 and
+// kube-system UID read through the location's own kubeconfig and context
+// (never the current context of any kubeconfig). A content that carries a
+// binding must name what is read (`location_mismatch` otherwise); one that
+// does not is given it.
+export async function bindLocation(rt: Runtime, content: KubernetesContent): Promise<KubernetesContent> {
+  const k = kubernetesOf(rt);
+  const pin = k.pinned(content.kubectl);
+  if (pin !== null) throw invalid('kubectl', `names ${pin}`);
+  const read = await k.readCluster({ config: null, content, loc: content.location, namespace: content.location.namespace });
+  if (!('ok' in read)) {
+    if (read.code === 'unbindable') throw new Refusal(422, 'config_invalid', `The configuration's location cannot be bound: ${read.reason}.`, 'Correct the location (its kubeconfig reference or context), then write the configuration again; no version was written.', { field: 'location.context' });
+    const what = read.code === 'forbidden' ? 'Grant the identity get on namespaces (the binding reads the kube-system namespace UID), then write the configuration again.' : 'Make the cluster reachable from this host, then write the configuration again; no version was written.';
+    throw new Refusal(409, read.code, `The location ${content.location.name} cannot be bound: ${read.reason}.`, what, { field: 'location', class: read.code });
+  }
+  const given = content.location.cluster;
+  if (given) {
+    const diff = (['server', 'ca_sha256', 'id'] as const).filter((x) => given[x] !== read.ok[x]);
+    if (diff.length > 0) {
+      throw new Refusal(409, 'location_mismatch', `The location ${content.location.name} reaches another cluster than the binding the configuration names: its ${diff.join(', ')} differ.`, 'Write the location without a cluster binding to bind it to the cluster it reaches now, or correct the kubeconfig or context; no version was written.', {
+        field: 'location.cluster',
+        class: 'location_mismatch',
+        differs: diff,
+        read: read.ok,
+      });
+    }
+  }
+  return { ...content, location: { ...content.location, cluster: read.ok } };
+}
+
+// POST /v1/projects/:p/environments/:e/connection-check (SHAPES.md
+// (kubernetes) §4; the console's settled interface, point 1): with no body
+// or {}, the environment's written location (404 when none is written);
+// with {location, kubectl?}, that location before it is written (kubectl:
+// the host's found kubectl when not named). A read: nothing is created,
+// written or recorded.
+export async function connectionCheck(rt: Runtime, project: string, name: string, body: unknown): Promise<Record<string, unknown>> {
+  if (body !== undefined && body !== null && !isObject(body)) throw new Refusal(400, 'invalid_value', 'The request body must be a JSON object.', 'Send {} or {"location": {...}}.', { field: null });
+  const b = (body ?? {}) as Record<string, unknown>;
+  for (const k of Object.keys(b)) if (k !== 'location' && k !== 'kubectl') throw new Refusal(400, 'unknown_field', `"${k}" is not a field of this command.`, 'Send {} or {"location": {...}, "kubectl": {...}}.', { field: k });
+  let target: { location: KubernetesContent['location']; kubectl: { path: string; sha256: string } };
+  if (b.location === undefined) {
+    if (b.kubectl !== undefined) throw new Refusal(400, 'invalid_value', '"kubectl" is given only with "location".', 'Send {} or {"location": {...}, "kubectl": {...}}.', { field: 'kubectl' });
+    const content = await rt.read<ConfigContent | null>('environment.config_content', { project, name });
+    if (content === null || !isKubernetes(content)) throw new Refusal(404, 'not_found', `No kubernetes location is written for "${name}".`, 'Write its configuration first (PUT …/config), or send {"location": {...}} to check one before writing it.', { environment: name });
+    target = { location: content.location, kubectl: content.kubectl };
+  } else {
+    const loc = isObject(b.location) ? { name: 'check', ...b.location } : b.location;
+    const location = checkLocation(loc);
+    let kubectl: { path: string; sha256: string };
+    if (b.kubectl !== undefined) kubectl = checkKubectl(b.kubectl);
+    else {
+      const host = await hostKubectl(rt.home);
+      if (host.path === null || host.sha256 === null) throw new Refusal(409, 'cluster_unreachable', 'No kubectl was found on this host, and the check names none.', 'Install kubectl, or name it ({"kubectl": {"path", "sha256"}}).', { field: 'kubectl' });
+      kubectl = { path: host.path, sha256: host.sha256 };
+    }
+    target = { location, kubectl };
+  }
+  const answer = await kubernetesOf(rt).connectionCheck(target);
+  return answer as unknown as Record<string, unknown>;
+}
+
 // POST /v1/projects/:p/environments/:e/config/resolve-secrets (D4 §3.2;
 // SEAM.md §313; `surety env config <env> --resolve-secrets`): the current
 // version's content written again with the digests of the values the engine
@@ -90,7 +165,20 @@ export async function prepareResolveSecrets(rt: Runtime, project: string, name: 
 // a port another listener holds is refused, that listener untouched.
 export async function prepareRelayOpen(rt: Runtime, project: string, name: string, body: unknown): Promise<Record<string, unknown>> {
   noBody(body);
-  const t = await rt.read<{ environment: string; attempt: string; generation: number | null; port: number }>('environment.relay_target', { project, environment: name });
+  const t = await rt.read<{ environment: string; adapter: string; config: string | null; attempt: string; generation: number | null; port: number }>('environment.relay_target', { project, environment: name });
+  // A kubernetes environment's relay (SHAPES.md (kubernetes) §3): the
+  // engine's `kubectl port-forward` to its Service on 127.0.0.1:<local_port>.
+  if (t.adapter === 'kubernetes') {
+    const opened = await kubernetesOf(rt).openRelay({ environment: t.environment, attempt: t.attempt, generation: t.generation, port: t.port, config: t.config });
+    if (opened === 'in_use') {
+      throw new Refusal(409, 'relay_port_in_use', `Port ${t.port} on 127.0.0.1 has another listener; the relay was not opened and that listener was not touched.`, 'Free the port (or configure another access.local_port), then open the relay again.', { environment: t.environment, port: t.port });
+    }
+    if (opened !== 'opened') {
+      const code = opened.failed.startsWith('location_mismatch') ? 'location_mismatch' : opened.failed.startsWith('cluster_unreachable') ? 'cluster_unreachable' : 'port_forward_failed';
+      throw new Refusal(409, code, `The relay to ${name} was not opened: ${opened.failed}.`, 'Read the environment, then open the relay again.', { environment: t.environment, port: t.port, class: code });
+    }
+    return { environment: t.environment, attempt: t.attempt, generation: t.generation, port: t.port };
+  }
   const services = rt.deploy?.services ?? null;
   if (services === null) throw new Refusal(409, 'relay_unavailable', 'This engine runs no service host (no real deployment adapter), so it has no relay to open.', 'Open the relay on an engine that deploys with local_service.', { environment: t.environment });
   const v = rt.config.values;
@@ -113,7 +201,10 @@ export async function settleRelayOpen(rt: Runtime, prepared: unknown): Promise<v
   const p = prepared as { environment?: string; attempt?: string } | undefined;
   if (!p?.environment || !p.attempt) return;
   const open = await rt.read<boolean>('deploy.relay_check', { environment: p.environment, attempt: p.attempt }).catch(() => false);
-  if (!open) rt.deploy?.services?.dropRelay(p.environment);
+  if (!open) {
+    rt.deploy?.services?.dropRelay(p.environment);
+    await rt.deploy?.kubernetes?.dropRelay(p.environment);
+  }
 }
 
 // DELETE …/relay (`surety env close`): the listener and its tunnels closed
@@ -122,6 +213,7 @@ export async function prepareRelayClose(rt: Runtime, project: string, name: stri
   noBody(body);
   const read = await rt.read<{ environment: { id: string } }>('environment.read', { project, environment: name });
   rt.deploy?.services?.dropRelay(read.environment.id);
+  await rt.deploy?.kubernetes?.dropRelay(read.environment.id);
   return { environment: read.environment.id, reason: 'command' };
 }
 
@@ -269,7 +361,11 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
         environment: facts.environment,
       });
     }
-    await checkRuntime(facts.config.content);
+    const kube = isKubernetes(facts.config.content);
+    if (kube) {
+      const pin = kubernetesOf(rt).pinned((facts.config.content as KubernetesContent).kubectl);
+      if (pin !== null) throw invalid('kubectl', `names ${pin}`);
+    } else await checkRuntime(facts.config.content);
     const exclude = ((facts.config.content.artifact as { exclude?: string[] } | undefined)?.exclude ?? []).slice();
     const v = rt.config.values as unknown as Record<string, number>;
     try {
@@ -314,6 +410,20 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
       throw new Refusal(409, 'artifact_corrupt', `The sealed artifact ${sealed.digest} failed its rehash and is not deployed.`, 'Nothing was authorized. Read the security finding; the sealed copy must be replaced by hand.', {
         artifact_digest: sealed.digest,
       });
+    }
+    // The kubernetes image path (SHAPES.md (kubernetes) §§2, 3): the sealed
+    // artifact travels gzipped in a ConfigMap, within artifact_max_bytes,
+    // refused before any authorization when it does not fit.
+    if (kube) {
+      const max = (facts.config.content as KubernetesContent).artifact_max_bytes;
+      const size = tarGzOfManifest(sealed.path, sealed.manifest as ManifestEntry[]).length;
+      if (size > max) {
+        throw new Refusal(422, 'artifact_too_large', `The artifact gzipped is ${size} bytes, more than the location's artifact_max_bytes (${max}): it does not fit in the ConfigMap that carries it.`, 'Exclude what the site does not need (artifact.exclude), or deploy it on local_service; an image build and registry are not supported yet. Nothing was authorized.', {
+          size,
+          limit: max,
+          artifact_digest: sealed.digest,
+        });
+      }
     }
     const { spec, created: _created, ...artifact } = sealed;
     const prepared: Prepared = { ...base, sealed: artifact, specFingerprint: spec };

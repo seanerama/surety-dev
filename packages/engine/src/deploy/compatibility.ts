@@ -34,6 +34,7 @@ import { canonical, parseJson } from '../store/transitions/common.js';
 import { effectiveVersion } from '../store/transitions/protected.js';
 import type { Tx } from '../store/transitions/tx.js';
 import { BEHAVIOR_KIND, SERVING_KIND, deploymentRequirementMet, missingDeploymentKind } from '../store/transitions/serving.js';
+import { NODE_SERVICE_UNSUPPORTED } from './kubernetes-config.js';
 import { ADAPTER_CAPABILITIES, HOSTING_REQUIRED, KIND_LABEL, modeOfContent, withArticle } from './capabilities.js';
 import { type KindAnswer, type OutputKind, type RuntimeFact, type ServiceEvidenceFacts, type ServiceEvidenceNeeds, type TreeAnswer, architectureKind, combineKinds } from './output-kind.js';
 import { excluded } from './exclusion.js';
@@ -459,7 +460,9 @@ function environmentCompatibility(db: Db, env: EnvRow, kind: KindAnswer, facts: 
       : elsewhere.length > 0
         ? `: configure the environment with ${elsewhere.join(' or ')}`
         : ', which no adapter of this engine hosts';
-  const missing = `${adapter} in ${mode} mode ${m.what}; this output is ${withArticle(kind.kind)}${remedy}`;
+  // SHAPES.md (kubernetes) §1: a Node service on kubernetes names the
+  // capability it lacks in the adapter's own words.
+  const missing = adapter === 'kubernetes' && kind.kind === 'node_service' ? `${NODE_SERVICE_UNSUPPORTED}${elsewhere.length > 0 ? ` (${elsewhere.join(' or ')} hosts it)` : ''}` : `${adapter} in ${mode} mode ${m.what}; this output is ${withArticle(kind.kind)}${remedy}`;
   return { ...base, adapter, mode, state: 'unsupported', missing_capability: missing, reason: `${env.name} is configured for ${adapter} in ${mode} mode, which cannot host this output: ${missing}.` };
 }
 

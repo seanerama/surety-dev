@@ -19,7 +19,10 @@ import {
   DEFAULT_API_PORT,
   ENGINE_BOOLEANS,
   ENGINE_FIXED,
+  ENGINE_IMAGES,
   ENGINE_KEYS,
+  IMAGE_DIGEST_PART,
+  IMAGE_REFERENCE,
   ENGINE_AT_LEAST,
   ENGINE_NUMBERS,
   type EngineKey,
@@ -53,7 +56,9 @@ export interface EngineConfig {
             ? AuthoritySetting
             : K extends 'workspace_assistant'
               ? AssistantConfig | null
-              : number;
+              : K extends 'kubernetes_image_init' | 'kubernetes_image_runtime'
+                ? string | null
+                : number;
   };
   sources: Record<EngineKey, ConfigSource>;
 }
@@ -100,6 +105,11 @@ export function validateEngineConfig(raw: unknown): EngineConfig {
       values[key] = given ? classifierAuthority(value) : { ...DEFAULT_AUTHORITY };
     } else if (key === 'workspace_assistant') {
       values[key] = given ? workspaceAssistant(value) : null;
+    } else if (key in ENGINE_IMAGES) {
+      if (!given || value === null) values[key] = null;
+      else if (typeof value === 'string' && IMAGE_REFERENCE.test(value)) values[key] = value;
+      else if (typeof value === 'string' && !IMAGE_DIGEST_PART.test(value)) throw invalidValue(key, 'must be an image reference pinned by digest (<image>@sha256:<64 hex>): a tag alone is mutable');
+      else throw invalidValue(key, 'must be an image reference pinned by digest (<image>@sha256:<64 hex>), or null');
     } else if (key in ENGINE_BOOLEANS) {
       if (!given) values[key] = ENGINE_BOOLEANS[key];
       else if (typeof value === 'boolean') values[key] = value;

@@ -21,6 +21,8 @@ import { SERVING_COMMAND, SERVING_DESCRIPTION, SERVING_KIND } from '../checks/sc
 import { SERVING_STATEMENT } from '../store/transitions/serving.js';
 import { servedRuntimes } from './host-runtimes.js';
 import { serviceFilesystem } from './service-profile.js';
+import { hostKubectl } from './adapters/kubernetes.js';
+import { ARTIFACT_MAX_DEFAULT, NODE_SELECTOR_DEFAULT, RESOURCES_DEFAULT } from './kubernetes-config.js';
 
 // The outputs local_service hosts, and those the engine also packages: the
 // adapter capabilities table's (deploy/capabilities.ts), the one source the
@@ -32,10 +34,34 @@ export async function adapterRead(rt: Runtime, adapter: string): Promise<Record<
     throw new Refusal(404, 'not_found', `No adapter ${JSON.stringify(adapter)} is known to this engine.`, `Read GET /v1/adapters/${ADAPTERS[0]}.`, { adapter });
   }
   const qualification = await rt.read<{ status: string; id: string | null; at: string | null }>('adapter.read', { adapter });
+  const server = staticServer();
+  // SHAPES.md (kubernetes) §1, with the console's settled interface (point
+  // 3): the kubectl this host offers, the images the owner suggested in the
+  // engine's configuration (null when unset: the engine never resolves a
+  // tag to a digest itself), and the defaults a location is filled with.
+  if (adapter === 'kubernetes') {
+    const v = rt.config.values as unknown as Record<string, unknown>;
+    const init = typeof v.kubernetes_image_init === 'string' ? v.kubernetes_image_init : null;
+    const runtime = typeof v.kubernetes_image_runtime === 'string' ? v.kubernetes_image_runtime : null;
+    return {
+      adapter,
+      adapter_version: adapterVersion(adapter),
+      qualification,
+      kubectl: await hostKubectl(rt.home),
+      modes: modesOf(adapter) ?? [],
+      static: { server: { path: server.path, sha256: server.sha256 }, entry_default: STATIC_ENTRY_DEFAULT },
+      outputs: (ADAPTER_CAPABILITIES[adapter]?.outputs ?? []).map((o) => ({ ...o })),
+      image_path: 'configmap_artifact',
+      access_methods: ['port_forward'],
+      artifact_max_bytes: ARTIFACT_MAX_DEFAULT,
+      images: init !== null && runtime !== null ? { init, runtime } : null,
+      node_selector_default: { ...NODE_SELECTOR_DEFAULT },
+      resources_default: { ...RESOURCES_DEFAULT },
+    };
+  }
   const runtimes = await servedRuntimes();
   // The engine's own node, always first (its file is the running engine's).
   const node = runtimes[0]!;
-  const server = staticServer();
   return {
     adapter,
     adapter_version: adapterVersion(adapter),

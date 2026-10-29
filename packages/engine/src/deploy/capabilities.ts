@@ -40,6 +40,16 @@ export const ADAPTER_CAPABILITIES: Readonly<Record<string, AdapterCapabilities>>
       { kind: 'static_site', hosted: true, downloadable: true },
     ],
   },
+  // SHAPES.md (kubernetes) §1: static sites only in this release, served by
+  // the engine's static server in a pod; a Node service needs an image
+  // build and a registry (not yet supported).
+  kubernetes: {
+    default_mode: 'static',
+    modes: {
+      static: { hosts: 'static_site', what: "serves the artifact's files with the engine's static server in a pod" },
+    },
+    outputs: [{ kind: 'static_site', hosted: true, downloadable: true }],
+  },
 });
 
 // The adapter's modes, in the table's order (§1 `modes`); null for an
