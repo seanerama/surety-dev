@@ -59,6 +59,7 @@ import {
   resolveOnReplacement,
 } from './observe.js';
 import { recordCompatibility } from '../../deploy/compatibility.js';
+import { isObjectUnit, kubernetesStart, objectsOf, parseObject } from '../../deploy/kubernetes-objects.js';
 import type { TreeAnswer } from '../../deploy/output-kind.js';
 import { bindTarget, confirmRequired, consumeConfirmation, outsideTarget, targetAnswer, targetBindingOf } from './deploy-target.js';
 import { recordDelegatedAction } from './delegation.js';
@@ -66,9 +67,14 @@ import { recordRestoreEvaluation, restoreFacts, restoreOfAuthorization } from '.
 
 type Db = Tx['db'];
 
-export const ADAPTERS = ['local_service'] as const;
+export const ADAPTERS = ['local_service', 'kubernetes'] as const;
 // The unit name a prefix gives generation n (D4 §9.3; SEAM.md §250).
 export const unitName = (prefix: string, generation: number): string => `${prefix}g${generation}.service`;
+// The unit that stands for generation n of an environment: its service unit
+// (local_service), or its Deployment (kubernetes, the first object its
+// frozen intent names; deploy/kubernetes-objects.ts).
+export const generationUnit = (env: { id: string; adapter: string; prefix: string | null }, generation: number): string =>
+  env.adapter === 'kubernetes' ? objectsOf(env.id, generation)[0]! : unitName(env.prefix ?? '', generation);
 const UNIT_CHARS = /^[A-Za-z0-9_.-]+\.service$/;
 
 // ---- rows ---------------------------------------------------------------------------------
@@ -2136,7 +2142,10 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
   // main thread, is what the start command runs; without it nothing is
   // intended (the next tick asks again).
   const spec = staticSpec(content);
-  if (spec !== null && (!args.staticServer || !content?.runtime)) return { skipped: 'the static server is not known' };
+  // A kubernetes configuration names no runtime: the runtime image's node
+  // runs the engine's server, shipped in the generation's ConfigMap.
+  const kube = content?.adapter === 'kubernetes';
+  if (spec !== null && (!args.staticServer || (!kube && !content?.runtime))) return { skipped: 'the static server is not known' };
   const frozenStatic: FrozenStatic | null = spec !== null ? { ...spec, server: args.staticServer!.path, server_digest: args.staticServer!.digest } : null;
   const serving = servingSpec(content);
   const mapping = (JSON.parse(auth.source_delivery_mapping) as { mapping?: string }).mapping ?? null;
@@ -2163,7 +2172,7 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
     adapter: env.adapter,
     adapter_version: content?.adapter_version ?? null,
     runtime: content?.runtime ?? null,
-    start: frozenStatic !== null ? staticStart(content!.runtime!.path, frozenStatic.server, frozenStatic) : (content?.start ?? null),
+    start: frozenStatic !== null ? (kube ? kubernetesStart(frozenStatic.root, frozenStatic.entry) : staticStart(content!.runtime!.path, frozenStatic.server, frozenStatic)) : (content?.start ?? null),
     lease: { id: lease.id, generation: lease.generation },
     ...(frozenStatic !== null ? { static: frozenStatic } : {}),
     ...(serving !== null ? { serving } : {}),
@@ -2679,7 +2688,10 @@ export function startDeployAttempt(
   // Admission and allocation in one transaction (D4 §4.7; the slice-24
   // review, m4): the service domain holds its reservation from here.
   const frozen = frozenOf(op);
-  if (op.kind === 'deploy' && args.service && serviceAdmissionHold(tx.db, { project: op.project, preview: frozen.preview !== undefined && frozen.preview !== null }).admission !== 'granted') return { retry: true };
+  // A kubernetes deployment runs in the cluster: no service domain of this
+  // host is admitted or allocated for it (SHAPES.md (kubernetes) §3).
+  const kube = frozen.adapter === 'kubernetes';
+  if (op.kind === 'deploy' && !kube && args.service && serviceAdmissionHold(tx.db, { project: op.project, preview: frozen.preview !== undefined && frozen.preview !== null }).admission !== 'granted') return { retry: true };
   const env = getEnv(tx.db, frozen.environment)!;
   const latest = attemptsOf(tx.db, op.id).at(-1);
   const g = env.deployment_generation + 1;
@@ -2689,7 +2701,7 @@ export function startDeployAttempt(
   const attempt = tx.newId('att_');
   const prefix = frozen.prefix;
   const prior = op.kind === 'deploy' ? priorOf(tx.db, env.id) : [];
-  const create = op.kind === 'deploy' ? [unitName(prefix, g)] : [];
+  const create = op.kind === 'deploy' ? (kube ? objectsOf(env.id, g) : [unitName(prefix, g)]) : [];
   // After `partial`, only the cleanup the human's retry authorized (D4 §4.4;
   // E112): the earlier attempts' units its preview named, each with its
   // attempt (D4 A.3).
@@ -2721,7 +2733,7 @@ export function startDeployAttempt(
          "deployment_generation", "capability", "launch_state")
        VALUES (?, ?, ?, ?, ?, 'started', ?, NULL, ?, '[]', ?, ?, ?, ?)`,
     )
-    .run(attempt, tx.at, op.project, op.id, n, tx.at, JSON.stringify([{ at: tx.at, event: 'started', detail: null }]), args.incarnation, g, JSON.stringify(capability), op.kind === 'deploy' ? 'authorizable' : null);
+    .run(attempt, tx.at, op.project, op.id, n, tx.at, JSON.stringify([{ at: tx.at, event: 'started', detail: null }]), args.incarnation, g, JSON.stringify(capability), op.kind === 'deploy' && !kube ? 'authorizable' : null);
   tx.db
     .prepare(
       `INSERT INTO "attempt_intents" ("id", "created_at", "project", "operation", "attempt", "generation", "create_units", "prior", "cleanup", "resources", "preconditions")
@@ -2739,7 +2751,7 @@ export function startDeployAttempt(
   // with the attempt, its reservation and its runtime directory recorded
   // before anything of it exists.
   let domain: string | undefined;
-  if (op.kind === 'deploy') {
+  if (op.kind === 'deploy' && !kube) {
     domain = tx.newId('dom_');
     const policy = projectPolicy(tx.db, op.project) as Record<string, number>;
     // The check capacity it reserves: its project's effective check maximum
@@ -2785,7 +2797,12 @@ export function capabilityCheck(db: Db, args: { capability: Capability; incarnat
   const prefix = frozen.prefix;
   // The member that failed is named (D4 §2.2; SEAM.md §315).
   if (prefix === '' || env.prefix !== prefix) return { field: c.kind === 'deploy' ? 'create_units' : 'stop_units' };
-  const derived = (u: string) => prefix !== '' && UNIT_CHARS.test(u) && u.startsWith(prefix) && /^g\d+\.service$/.test(u.slice(prefix.length));
+  // A kubernetes environment's units are its objects (`<kind>/<name>`,
+  // deploy/kubernetes-objects.ts), each of this environment.
+  const derived =
+    frozen.adapter === 'kubernetes'
+      ? (u: string) => parseObject(u)?.environment === env.id
+      : (u: string) => prefix !== '' && UNIT_CHARS.test(u) && u.startsWith(prefix) && /^g\d+\.service$/.test(u.slice(prefix.length));
   if (c.kind === 'deploy') {
     if (frozen.artifact_digest === null || c.artifact_digest !== frozen.artifact_digest) return { field: 'artifact_digest' };
     if (frozen.artifact_path === null || c.sealed_path !== frozen.artifact_path) return { field: 'sealed_path' };
@@ -3119,6 +3136,12 @@ export function linkTarget(db: Db, args: { execution: string }): {
   const env = x.environment ? getEnv(db, x.environment) : undefined;
   if (!a || !env) return { ok: false, reason: 'not_bound', binding };
   if (env.current_generation !== dep.deployment_generation) return { ok: false, reason: 'generation_not_current', binding };
+  // A kubernetes workload: read running by the engine (its instance
+  // recorded), its environment not being torn down.
+  if (env.adapter === 'kubernetes') {
+    if (a.app_instance === null || env.teardown_requested_at !== null) return { ok: false, reason: 'domain_not_running', binding };
+    return { ok: true, reason: null, binding };
+  }
   const d = serviceDomainOf(db, a.id);
   if (!d || d.status !== 'launched') return { ok: false, reason: 'domain_not_running', binding };
   if (attemptSupervision(db, a) !== 'attached') return { ok: false, reason: 'redaction_unavailable', binding };
@@ -3711,7 +3734,14 @@ export function supervisionOf(a: { incarnation: string | null; init_instance: st
 }
 
 // An attempt's supervision, read with its service domain's lost channel.
+// A kubernetes deployment's supervision (SHAPES.md (kubernetes) §3): no
+// channel is held by an incarnation; the engine reads the workload through
+// the cluster's API with the location's credential at every read, and gives
+// the pod no secret value. `attached` once the engine has read the workload
+// running (its instance recorded); `unknown` before.
 export function attemptSupervision(db: Db, a: AttemptRow): 'attached' | 'unknown' {
+  const op = getOp(db, a.operation);
+  if (op && frozenOf(op).adapter === 'kubernetes') return a.app_instance !== null && a.app_instance !== undefined ? 'attached' : 'unknown';
   return supervisionOf(a, (serviceDomainOf(db, a.id) as { supervision_lost_at?: string | null } | undefined)?.supervision_lost_at ?? null);
 }
 
@@ -4186,7 +4216,7 @@ export interface PreviewVerdict {
   url: string | null;
 }
 
-type RelayTarget = { environment: string; name: string; attempt: string; generation: number | null; port: number; relay: RelayRow | null };
+type RelayTarget = { environment: string; name: string; adapter: string; config: string | null; attempt: string; generation: number | null; port: number; relay: RelayRow | null };
 
 // The relay route's checks, in its order (the first that fails is the
 // refusal): a teardown asked for or under way; no running service; its
@@ -4209,12 +4239,15 @@ function relayChecks(db: Db, env: EnvRow): { refusal: Refusal } | { target: Rela
   const rec = db.prepare('SELECT "running" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { running: string | null } | undefined;
   const running = parseJson<{ config?: string }>(rec?.running ?? null);
   const config = running?.config ? getConfig(db, running.config) : undefined;
-  const port = config ? configContent(config).port : undefined;
+  // A kubernetes environment's relay listens on its access's local port
+  // (SHAPES.md (kubernetes) §2): the engine's port-forward to its Service.
+  const content = config ? configContent(config) : null;
+  const port = content ? (content.adapter === 'kubernetes' ? (content.access as { local_port?: number } | undefined)?.local_port : content.port) : undefined;
   if (!Number.isInteger(port)) return { refusal: new Refusal(409, 'no_running_service', `The configuration ${env.name}'s service was launched with could not be read.`, 'Redeploy the environment.', { environment: env.id }) };
   // The host's side of the relay (deploy/service-host.ts), reported by the
   // main thread when it started (settings.ts serviceHostRunning).
   if (!serviceHostRunning()) return { refusal: new Refusal(409, 'relay_unavailable', 'This engine runs no service host (no real deployment adapter), so it has no relay to open.', 'Open the relay on an engine that deploys with local_service.', { environment: env.id }) };
-  return { target: { environment: env.id, name: env.name, attempt: svc.attempt, generation: svc.generation, port: port as number, relay: relayOf(db, env.id) } };
+  return { target: { environment: env.id, name: env.name, adapter: env.adapter, config: config?.id ?? null, attempt: svc.attempt, generation: svc.generation, port: port as number, relay: relayOf(db, env.id) } };
 }
 
 // The verdict for one environment, from the store as it stands.
@@ -4327,6 +4360,11 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
   const supervision = launched ? attemptSupervision(db, launched) : null;
   // Its output, link, relay and checks withheld (D4 §§6.1, 7.3, A.1; E116).
   if (supervision === 'unknown') conditions.push('supervision_unknown', 'redaction_unavailable');
+  // A kubernetes environment (SHAPES.md (kubernetes) §§4, 5; the console's
+  // settled interface, point 4): the failure class the engine last read,
+  // as a condition object, and the rollout as last read.
+  const kube = env.adapter === 'kubernetes' ? kubernetesRead(db, env, config ?? null) : null;
+  const kubeConditions: unknown[] = kube?.failure ? [kube.failure] : [];
   return {
     environment: {
       id: env.id,
@@ -4369,7 +4407,8 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       operation_in_flight: inFlight ? { id: inFlight.id, kind: inFlight.kind, status: inFlight.status, stage: inFlight.stage } : null,
       supervision,
       teardown_requested_at: env.teardown_requested_at,
-      conditions,
+      conditions: [...conditions, ...kubeConditions],
+      ...(kube ? { status: kube.status, location: kube.location } : {}),
     },
   };
 }
@@ -4385,6 +4424,111 @@ function runningServing(db: Db, environment: string, running: Record<string, unk
     )
     .get(environment, running.generation) as { s: string | null } | undefined;
   return parseJson<StaticSpec>(row?.s ?? null);
+}
+
+// ---- the kubernetes adapter's store side (SHAPES.md (kubernetes)) -----------------------------------
+
+export interface ClusterFailure {
+  code: string;
+  reason: string;
+  at: string;
+  operation?: string;
+}
+export interface ClusterRead {
+  at: string;
+  status: Record<string, unknown> | null;
+  failure: ClusterFailure | null;
+}
+
+// What the environment read serves of a kubernetes environment: its
+// location as configured (no credential: the reference only), the rollout
+// and the failure class as last read (`cluster_read`), never probed here.
+function kubernetesRead(db: Db, env: EnvRow, config: ConfigRow | null): { status: Record<string, unknown> | null; failure: ClusterFailure | null; location: Record<string, unknown> | null } {
+  const row = db.prepare('SELECT "cluster_read" FROM "environments" WHERE "id" = ?').get(env.id) as { cluster_read: string | null } | undefined;
+  const read = parseJson<ClusterRead>(row?.cluster_read ?? null);
+  const content = config ? configContent(config) : null;
+  const loc = (content?.location ?? null) as Record<string, unknown> | null;
+  return {
+    status: read?.status ?? null,
+    failure: read?.failure ?? null,
+    location: loc ? { name: loc.name ?? null, kubeconfig: loc.kubeconfig ?? null, context: loc.context ?? null, namespace: loc.namespace ?? null, cluster: loc.cluster ?? null, access: content?.access ?? null } : null,
+  };
+}
+
+// The adapter's latest read of an environment's cluster, recorded (the
+// rollout and the failure class; deploy/adapters/kubernetes.ts). `status`
+// absent keeps the last rollout read (a read that did not reach it).
+export function recordClusterRead(tx: Tx, args: { environment: string; status?: Record<string, unknown> | null; failure: ClusterFailure | null }): void {
+  const env = getEnv(tx.db, args.environment);
+  if (!env || env.adapter !== 'kubernetes') return;
+  const before = parseJson<ClusterRead>((tx.db.prepare('SELECT "cluster_read" FROM "environments" WHERE "id" = ?').get(env.id) as { cluster_read: string | null }).cluster_read);
+  const next: ClusterRead = { at: tx.at, status: args.status === undefined ? (before?.status ?? null) : args.status, failure: args.failure };
+  if (before && canonical({ ...before, at: null }) === canonical({ ...next, at: null })) return;
+  tx.db.prepare('UPDATE "environments" SET "cluster_read" = ? WHERE "id" = ?').run(JSON.stringify(next), env.id);
+}
+
+// The workload of a kubernetes attempt read running by the adapter (its
+// Deployment available, the pod's container started): its instance
+// recorded once, as an application instance is (D4 §3.4), never rebound.
+// The instance is the container's main process, pid 1 of its own pid
+// namespace, and the container's start time in seconds since the epoch.
+export function workloadStarted(tx: Tx, args: { attempt: string; app: Instance & { exe: string; exe_sha256: string | null; argv: string[] } }): { recorded: boolean } {
+  const a = getAttempt(tx.db, args.attempt);
+  if (!a || a.app_instance !== null) return { recorded: false };
+  const op = getOp(tx.db, a.operation)!;
+  if (op.kind !== 'deploy' || frozenOf(op).adapter !== 'kubernetes') return { recorded: false };
+  if (!Number.isInteger(args.app?.pid) || !Number.isInteger(args.app?.start_time)) return { recorded: false };
+  if (!['started', 'ambiguous', 'succeeded', 'reconciled_succeeded'].includes(a.status)) return { recorded: false };
+  const app = { pid: args.app.pid, start_time: args.app.start_time, exe: String(args.app.exe ?? ''), exe_sha256: args.app.exe_sha256 ?? null, argv: Array.isArray(args.app.argv) ? args.app.argv.map(String) : [] };
+  tx.db.prepare('UPDATE "operation_attempts" SET "app_instance" = ? WHERE "id" = ?').run(JSON.stringify(app), a.id);
+  return { recorded: true };
+}
+
+// What the kubernetes adapter needs to reach an environment's objects: the
+// content of its current configuration, of the configuration its running
+// generation was deployed with, and, for every object a frozen intent of
+// the environment names, the configuration of the operation that named it
+// (a later configuration may name another namespace; an object is always
+// reached where it was made). Contents carry the kubeconfig's reference,
+// never its value.
+export function kubernetesTarget(db: Db, args: { environment: string }) {
+  const env = getEnv(db, args.environment);
+  if (!env) return null;
+  const configs: Record<string, ConfigContent> = {};
+  const take = (id: string | null | undefined): string | null => {
+    if (!id) return null;
+    if (configs[id]) return id;
+    const c = getConfig(db, id);
+    if (!c) return null;
+    configs[id] = configContent(c);
+    return id;
+  };
+  const current = take(env.current_config);
+  const rec = db.prepare('SELECT "running" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { running: string | null } | undefined;
+  const running = parseJson<{ config?: string; generation?: number }>(rec?.running ?? null);
+  const runningConfig = take(running?.config ?? null);
+  const units: Record<string, string> = {};
+  const rows = db
+    .prepare(
+      `SELECT i."create_units", o."finalizer_inputs" FROM "attempt_intents" i JOIN "operations" o ON o."id" = i."operation"
+       WHERE json_extract(o."target", '$.environment') = ? AND o."kind" = 'deploy' ORDER BY i.rowid`,
+    )
+    .all(env.id) as { create_units: string; finalizer_inputs: string }[];
+  for (const r of rows) {
+    const cfg = take((JSON.parse(r.finalizer_inputs) as FrozenIntent).config_version);
+    if (cfg === null) continue;
+    for (const u of JSON.parse(r.create_units) as string[]) units[u] = cfg;
+  }
+  return {
+    environment: env.id,
+    project: env.project,
+    adapter: env.adapter,
+    current,
+    running: runningConfig === null ? null : { config: runningConfig, generation: running?.generation ?? null },
+    current_generation: env.current_generation,
+    units,
+    configs,
+  };
 }
 
 // The server SHA-256 the environment's latest static deployment froze, or null.

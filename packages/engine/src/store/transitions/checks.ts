@@ -1051,8 +1051,14 @@ function deploymentSupervised(tx: Tx, binding: string): boolean {
     return false;
   }
   const row = tx.db
-    .prepare(`SELECT a."incarnation", a."init_instance" AS "init", (SELECT d."supervision_lost_at" FROM "execution_domains" d WHERE d."attempt" = a."id") AS "lost" FROM "operation_attempts" a WHERE a."id" = ?`)
-    .get(b.attempt ?? '') as { incarnation: string | null; init: string | null; lost: string | null } | undefined;
+    .prepare(
+      `SELECT a."incarnation", a."init_instance" AS "init", a."app_instance" AS "app", json_extract(o."finalizer_inputs", '$.adapter') AS "adapter",
+              (SELECT d."supervision_lost_at" FROM "execution_domains" d WHERE d."attempt" = a."id") AS "lost"
+       FROM "operation_attempts" a JOIN "operations" o ON o."id" = a."operation" WHERE a."id" = ?`,
+    )
+    .get(b.attempt ?? '') as { incarnation: string | null; init: string | null; app: string | null; adapter: string | null; lost: string | null } | undefined;
+  // A kubernetes workload (deploy.ts attemptSupervision): supervised once read running.
+  if (row?.adapter === 'kubernetes') return row.app !== null;
   let incarnation: string | undefined;
   try {
     incarnation = engineSettings().incarnation;
@@ -1075,12 +1081,14 @@ function deploymentRetryable(tx: Tx, binding: string): boolean {
   const row = tx.db
     .prepare(
       `SELECT r."status" AS "round_status", e."current_generation" AS "current", a."incarnation" AS "incarnation", a."init_instance" AS "init",
+              a."app_instance" AS "app", e."adapter" AS "adapter",
               (SELECT d."supervision_lost_at" FROM "execution_domains" d WHERE d."attempt" = a."id") AS "lost"
        FROM "verification_rounds" r JOIN "operation_attempts" a ON a."id" = r."attempt" JOIN "environments" e ON e."id" = r."environment"
        WHERE r."id" = ? AND a."id" = ?`,
     )
-    .get(b.round ?? '', b.attempt ?? '') as { round_status: string; current: number | null; incarnation: string | null; init: string | null; lost: string | null } | undefined;
+    .get(b.round ?? '', b.attempt ?? '') as { round_status: string; current: number | null; incarnation: string | null; init: string | null; app: string | null; adapter: string; lost: string | null } | undefined;
   if (!row) return false;
+  if (row.adapter === 'kubernetes') return row.round_status === 'open' && row.current === b.deployment_generation && row.app !== null;
   let incarnation: string | undefined;
   try {
     incarnation = engineSettings().incarnation;

@@ -202,7 +202,7 @@ Notation: `*` required; `=Enum` one of A.2; `→table` a foreign key.
 - **environment_configs:** `id*`, `created_at*`, `project* →projects`, `environment* →environments`, `version*`, `content*`, `config_identity*`, `secret_digests*`, `status* =EnvironmentConfigStatus`, `written_by*`, `written_at*`.
 - **environment_logs:** `id*`, `created_at*`, `project* →projects`, `environment* →environments`, `record* →records`, `generation`, `at*`, `collected_at*`, `bytes*`.
 - **environment_records:** `id*`, `created_at*`, `project* →projects`, `environment* →environments`, `last_verified`, `attempted`, `observed*`, `frozen_at`, `running`.
-- **environments:** `id*`, `created_at*`, `project* →projects`, `name*`, `adapter*`, `adapter_config_ref*`, `verify_spec*`, `current_config →environment_configs`, `deployment_generation*`, `current_generation`, `prefix`, `teardown_requested_at`, `expected_revision*`, `logs_requested_at`, `relay`, `logs_refused`, `qualification_run →adapter_qualification_runs`, `origin`.
+- **environments:** `id*`, `created_at*`, `project* →projects`, `name*`, `adapter*`, `adapter_config_ref*`, `verify_spec*`, `current_config →environment_configs`, `deployment_generation*`, `current_generation`, `prefix`, `teardown_requested_at`, `expected_revision*`, `logs_requested_at`, `relay`, `logs_refused`, `qualification_run →adapter_qualification_runs`, `origin`, `cluster_read`.
 - **events:** `id*`, `created_at*`, `seq*`, `at*`, `type*`, `subject*`, `actor_kind* =ActorKind`, `actor_id`, `request_id`, `operation →operations`, `payload*`, `tx*`.
 - **evidence_reuse:** `id*`, `created_at*`, `project* →projects`, `candidate* →candidates`, `check* →checks`, `check_result →check_results`, `record →records`, `assessed*`.
 - **execution_domains:** `id*`, `created_at*`, `project →projects`, `run →runs`, `invocation →invocation_receipts`, `status* =DomainStatus`, `profile* =SandboxProfile`, `cgroup_path`, `placed_at`, `launch_state* =LaunchState`, `launch_binding`, `launch_authorized_at`, `launch_closed_at`, `observation =DomainObservation`, `observed_at`, `resource_events`, `terminated_at`, `cgroup_inode`, `exit_class =ExitClass`, `exit_evidence`, `plan_fingerprint`, `mount_plan`, `mount_plan_record →records`, `check_execution →check_executions`, `attempt →operation_attempts`, `launched_by_incarnation →engine_incarnations`, `app_exit`, `reservation`, `unit`, `invocation_id`, `runtime_dir`, `supervision_lost_at`, `memory_max`, `supervision_lost_seq`, `memory_peak`, `peak_recorded_at`, `account* =Account`.
@@ -694,6 +694,8 @@ Statuses that own a run: claimed, executing, integrating, integrated, verifying,
 - `adoption_full_max_files`: default 2000, 100 to 100000
 - `turn_max_bytes`: default 65536, 4096 to 1048576
 - `workspace_assistant`: no default, unconfigured until set
+- `kubernetes_image_init`: no default, unconfigured until set
+- `kubernetes_image_runtime`: no default, unconfigured until set
 
 ### project
 

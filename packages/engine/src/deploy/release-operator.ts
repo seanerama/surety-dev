@@ -24,6 +24,8 @@ import { cgroupInode, readPopulated } from '../boundary/cgroup.js';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { LocalService, showUnits } from './adapters/local-service.js';
+import { KubernetesAdapter } from './adapters/kubernetes.js';
+import { kubernetesStart } from './kubernetes-objects.js';
 import { ServiceHost } from './service-host.js';
 import { serviceEnvironment } from './service-profile.js';
 import { wholeLinesWithin } from './withhold.js';
@@ -43,7 +45,7 @@ import {
 } from './adapter.js';
 import { type ManifestEntry, rehash, sweepArtifacts } from './artifact.js';
 import { heldDigests, secretDigestKey } from './config.js';
-import { judgeReconcile } from './reconcile.js';
+import { judgeKubernetesReconcile, judgeReconcile } from './reconcile.js';
 import { staticServer } from './static-site.js';
 import { Observer } from './observe.js';
 
@@ -76,6 +78,11 @@ export class ReleaseOperator {
   // The real `local_service` adapter's host side (service-host.ts), built
   // at start when this engine deploys to real units.
   services: ServiceHost | null = null;
+
+  // The kubernetes adapter (adapters/kubernetes.ts), built at every start:
+  // inert until a kubernetes environment calls it (it starts no process of
+  // its own), and the owner of that environment's relays and links.
+  kubernetes: KubernetesAdapter | null = null;
 
   // The observation job's own loop (D4 §6.2; deploy/observe.ts), never
   // awaited by the tick.
@@ -112,6 +119,8 @@ export class ReleaseOperator {
     // A relay lives in the engine that opened it: every one recorded open by
     // an earlier incarnation is recorded closed (D4 §5.2).
     await this.rt.engine('deploy.relays_reset', {});
+    this.kubernetes = new KubernetesAdapter(this.rt);
+    setProductionAdapter(this.kubernetes);
     // An adapter qualification an earlier incarnation left running ended
     // `interrupted` (D4 §2.6; deploy/qualify.ts); its environment is left.
     // Its sealed fixture copies are rehashed first (the slice-29 review,
@@ -149,6 +158,8 @@ export class ReleaseOperator {
 
   stop(): void {
     this.services?.stop();
+    // Every relay's and link's port-forward ended through its handle.
+    void this.kubernetes?.stop().catch((err) => log('kubernetes stop', err));
   }
 
   // The observer stopped and its reads awaited (the driver's ruling on the
@@ -354,7 +365,11 @@ export class ReleaseOperator {
     const scripted = seamDeployAdmission(f.environment);
     let admission: 'granted' | 'held';
     let hold: AdmissionHold | null = null;
-    if (scripted !== null && scripted !== undefined) {
+    if (f.adapter === 'kubernetes') {
+      // A kubernetes workload runs in the cluster: no service domain of this
+      // host is admitted for it (SHAPES.md (kubernetes) §3).
+      admission = 'granted';
+    } else if (scripted !== null && scripted !== undefined) {
       admission = scripted;
       if (admission !== 'granted') hold = { code: 'resource_envelope', reason: "the service's admission is not granted (SEAM.md §247)", subject: { limit: 'scripted_admission' } };
     } else if (this.real) {
@@ -486,6 +501,7 @@ export class ReleaseOperator {
     if (d.kind === 'teardown') {
       // A teardown closes the environment's relay before its effect (D4 §5.2).
       await this.services?.closeRelays({ environment: d.frozen.environment }, 'teardown');
+      await this.kubernetes?.closeRelays({ environment: d.frozen.environment }, 'teardown');
       const jobs = await this.pendingJobs(d);
       if (jobs !== null) {
         await this.rt.engine('deploy.receipt', { attempt, receipt: { result: 'uncertain', steps: [{ at: nowIso(), step: 'jobs', detail: jobs }] }, bound: 'pending_job' });
@@ -581,6 +597,26 @@ export class ReleaseOperator {
         ),
       this.bounds(),
     );
+    if (f.adapter === 'kubernetes') {
+      // The workload read running by this reconcile (its Deployment
+      // available and its pod's identity read): its instance recorded once,
+      // before the outcome is taken (adapters/kubernetes.ts).
+      const ok = 'ok' in result ? (result.ok as Reconciliation) : null;
+      const read = ok?.identity?.find((r) => r && typeof r.instance === 'object' && r.instance !== null);
+      if (d.kind === 'deploy' && a.app_instance === null && read && read.match === 'match' && typeof read.instance === 'object') {
+        await this.rt.engine('deploy.workload_started', { attempt: a.id, app: { ...read.instance, exe: 'node', exe_sha256: null, argv: f.static ? kubernetesStart(f.static.root, f.static.entry) : [] } });
+      }
+      const k = judgeKubernetesReconcile(result as { ok: Reconciliation } | { failure: never }, {
+        kind: d.kind,
+        digest: f.artifact_digest,
+        create_units: a.intent?.create_units ?? [],
+        prior: a.intent?.prior ?? [],
+        stop_units: a.intent?.resources ?? [],
+        recorded: d.recorded_units,
+        cleanup: a.intent?.cleanup ?? [],
+      });
+      return { outcome: k.outcome, read: k.read };
+    }
     const judged = judgeReconcile(result as { ok: Reconciliation } | { failure: never }, {
       kind: d.kind,
       prefix: f.prefix,

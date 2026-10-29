@@ -175,3 +175,81 @@ export function judgeReconcile(result: { ok: Reconciliation } | { failure: Adapt
   if (gResources.length === 0 && !x.launch_granted && priorsAsFrozen && others.length === 0) return answer('absent');
   return answer('partial');
 }
+
+// ---- the kubernetes adapter's reconcile read (SHAPES.md (kubernetes) §3) ----------------------------
+//
+// The same mapping for a kubernetes environment, whose units are its
+// objects (`<kind>/<name>`, deploy/kubernetes-objects.ts) and whose
+// inventory the adapter reads from the cluster: every object labelled with
+// the environment, and every object bearing a name a frozen intent names
+// (one without the environment's labels is read as `foreign:<kind>/<name>`,
+// never as ours). `unknown`, then `conflicting`, take precedence as above.
+// Deploy of generation g (its three objects):
+//   applied     all three present, the Deployment available, the identity
+//               read through the pod the sealed digest, its instance read,
+//               nothing of a prior generation or anything else left;
+//   absent      none of g's objects present, the prior as frozen, nothing
+//               else;
+//   unknown     g's Deployment still progressing (read again at the tick);
+//   partial     anything else: an interrupted apply (the ConfigMap there,
+//               the Deployment not), a failed rollout (its class named).
+// Teardown: applied when nothing of the environment is read; absent when
+// every object it stops is there, its Deployment available; else partial.
+export interface KubernetesReconcileInputs {
+  kind: 'deploy' | 'teardown';
+  digest: string | null;
+  create_units: string[];
+  prior: { unit: string; instance: Instance | null }[];
+  stop_units: string[];
+  recorded: string[];
+  cleanup?: string[];
+}
+
+export function judgeKubernetesReconcile(result: { ok: Reconciliation } | { failure: AdapterReadFailure }, x: KubernetesReconcileInputs): Judged {
+  if ('failure' in result) return { outcome: 'unknown', read: { failure: result.failure } };
+  const r = result.ok as Partial<Reconciliation> | null;
+  if (!r || typeof r !== 'object' || !Array.isArray(r.inventory)) return { outcome: 'unknown', read: { failure: 'invalid_response' } };
+  const inventory = r.inventory.filter((e): e is InventoryEntry => typeof e === 'object' && e !== null);
+  const read = {
+    complete: r.complete === true,
+    inventory: inventory.map((e) => ({
+      resource: e.resource ?? null,
+      kind: e.kind ?? null,
+      state: e.state ?? null,
+      pending_job: e.pendingJob ?? null,
+      generation: e.generation ?? null,
+      cgroup: null,
+      invocation: null,
+      tree: e.tree ?? null,
+      instance: e.instance ?? null,
+    })),
+    rollout: r.rollout ?? null,
+    failure: r.failure ?? null,
+  };
+  const answer = (outcome: ReconcileOutcome): Judged => ({ outcome, read });
+  if (r.complete !== true || inventory.length !== r.inventory.length) return answer('unknown');
+  if (inventory.some((e) => typeof e.resource !== 'string' || e.kind !== 'unit' || unread(e.state) || unread(e.pendingJob) || e.pendingJob === true)) return answer('unknown');
+  const known = new Set([...x.recorded, ...x.create_units, ...x.prior.map((p) => p.unit), ...x.stop_units, ...(x.cleanup ?? [])]);
+  if (inventory.some((e) => !known.has(e.resource))) return answer('conflicting');
+  const isDeployment = (u: string) => u.startsWith('deployment/');
+  if (x.kind === 'teardown') {
+    if (inventory.length === 0) return answer('applied');
+    if (x.stop_units.length > 0 && x.stop_units.every((u) => inventory.some((e) => e.resource === u && (!isDeployment(u) || e.state === 'active')))) return answer('absent');
+    return answer('partial');
+  }
+  const g = new Set(x.create_units);
+  const priors = new Set(x.prior.map((p) => p.unit));
+  const gEntries = inventory.filter((e) => g.has(e.resource));
+  const others = inventory.filter((e) => !g.has(e.resource) && !priors.has(e.resource));
+  const priorEntries = inventory.filter((e) => priors.has(e.resource));
+  const gDep = gEntries.find((e) => isDeployment(e.resource));
+  if (gEntries.length === g.size && gDep && gDep.state === 'active') {
+    if (unread(gDep.tree) || unread(gDep.instance)) return answer('unknown');
+    if (gDep.tree !== x.digest) return answer('conflicting');
+    return priorEntries.length === 0 && others.length === 0 ? answer('applied') : answer('partial');
+  }
+  if (gEntries.length === g.size && gDep && gDep.state === 'activating') return answer('unknown');
+  const priorsAsFrozen = x.prior.every((p) => inventory.some((e) => e.resource === p.unit && (!isDeployment(p.unit) || e.state === 'active')));
+  if (gEntries.length === 0 && priorsAsFrozen && others.length === 0) return answer('absent');
+  return answer('partial');
+}

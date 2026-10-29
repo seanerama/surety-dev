@@ -3580,6 +3580,9 @@
         },
         "origin": {
           "required": false
+        },
+        "cluster_read": {
+          "required": false
         }
       }
     },
@@ -9019,6 +9022,16 @@
         },
         "recommended_is": "the owner's explicit initial configuration (2026-10-27), written into config.json by the owner; allowances, not expected consumption; never applied by the engine",
         "limit_is": "an admission limit and an in-flight stop, not a hard maximum: within one turn the overshoot is bounded by the turn deadline (D2 §4.2)"
+      },
+      "kubernetes_image_init": {
+        "default": null,
+        "type": "image_reference",
+        "rule": "pinned by digest: <image>@sha256:<64 hex>; null: none suggested"
+      },
+      "kubernetes_image_runtime": {
+        "default": null,
+        "type": "image_reference",
+        "rule": "pinned by digest: <image>@sha256:<64 hex>; null: none suggested"
       }
     },
     "project": {

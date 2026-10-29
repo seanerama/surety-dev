@@ -168,6 +168,9 @@ import {
   qualificationAttemptRunning,
   runArtifacts,
   qualificationHostFacts,
+  kubernetesTarget,
+  recordClusterRead,
+  workloadStarted,
 } from './transitions/deploy.js';
 import { logsDue, observationLapsed, observationPlan, observationsDue, recordLogs, recordObservation as recordEnvironmentObservation, refuseLogs, requestLogs } from './transitions/observe.js';
 import { type CheckRow, requiredSet } from './transitions/evidence.js';
@@ -442,6 +445,8 @@ const READS: Record<string, (db: Database.Database, args: any) => unknown> = {
   'environment.config_content': (d, a) => currentConfigContent(d, a),
   'environment.relay_target': (d, a) => relayTarget(d, a),
   'deploy.relay_check': (d, a) => relayCheck(d, a),
+  'deploy.kubernetes_target': (d, a) => kubernetesTarget(d, a),
+  'deploy.link_adapter': (d, a: { environment: string }) => d.prepare('SELECT "adapter" FROM "environments" WHERE "id" = ?').get(a.environment) ?? null,
   'deploy.observations_due': (d, a) => observationsDue(d, a),
   'deploy.observation_plan': (d, a) => observationPlan(d, a),
   'deploy.logs_due': (d, a) => logsDue(d, a),
@@ -840,6 +845,8 @@ const ENGINE_OPS: Record<string, (tx: Tx, args: any) => unknown> = {
   'deploy.attempt': (tx, a) => startDeployAttempt(tx, a, (t, e) => evaluateGate(t, e as never)),
   'deploy.launch_authorize': (tx, a) => launchAuthorize(tx, a),
   'deploy.app_started': (tx, a) => applicationStarted(tx, a),
+  'deploy.workload_started': (tx, a) => workloadStarted(tx, a),
+  'deploy.cluster_read': (tx, a) => recordClusterRead(tx, a),
   'deploy.launcher_placed': (tx, a) => serviceLauncherPlaced(tx, a),
   'deploy.app_disagreement': (tx, a) => applicationDisagreement(tx, a),
   'deploy.app_exited': (tx, a) => applicationExited(tx, a),
