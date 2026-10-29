@@ -21,7 +21,7 @@ import { SERVING_COMMAND, SERVING_DESCRIPTION, SERVING_KIND } from '../checks/sc
 import { SERVING_STATEMENT } from '../store/transitions/serving.js';
 import { servedRuntimes } from './host-runtimes.js';
 import { serviceFilesystem } from './service-profile.js';
-import { KUBECTL_SKEW_MAX, hostKubectl } from './adapters/kubernetes.js';
+import { KUBECTL_SKEW_MAX, KUBECTL_SKEW_RULE, kubectlCandidates } from './adapters/kubernetes.js';
 import { ARTIFACT_MAX_DEFAULT, KUBERNETES_SLICE_TEXT, NODE_SELECTOR_DEFAULT, RESOURCES_DEFAULT } from './kubernetes-config.js';
 
 // The outputs local_service hosts, and those the engine also packages: the
@@ -53,10 +53,21 @@ export async function adapterRead(rt: Runtime, adapter: string): Promise<Record<
       description: KUBERNETES_SLICE_TEXT,
       deferred: [...(caps?.deferred ?? [])],
       qualification,
-      // The kubectl found on this host's system path (a suggestion only: a
-      // location pins its own by path and SHA-256, and its version must be
-      // within one minor version of the cluster's, kubectl_version_skew).
-      kubectl: { ...(await hostKubectl(rt.home)), supported_skew_minor_versions: KUBECTL_SKEW_MAX },
+      // What this host can pin (D4 §13.1), suggestions only: every kubectl
+      // candidate with the version the engine read from it, the pinned
+      // ~/surety-tools/kubectl/<version>/kubectl first (newest first), the
+      // system path's after; `kubectl` is the first of them. A location pins
+      // its own by path and SHA-256; which candidate fits a cluster is the
+      // skew rule's, known once the connection check reads the server.
+      ...(await (async () => {
+        const candidates = await kubectlCandidates(rt.home);
+        const first = candidates[0];
+        return {
+          kubectl: { path: first?.path ?? null, sha256: first?.sha256 ?? null, version: first?.version ?? null, source: first?.source ?? null, supported_skew_minor_versions: KUBECTL_SKEW_MAX },
+          kubectl_candidates: candidates,
+          kubectl_skew_rule: KUBECTL_SKEW_RULE,
+        };
+      })()),
       // What a location names for its credential and its qualification.
       credential: { kubeconfig: 'deploy/<name>', register: 'POST /v1/setup/deploy-secrets {"ref": "deploy/<name>", "path": <a kubeconfig file, mode 0600, owned by the engine user>, "format": "kubeconfig"}', qualification: 'location.qualification_namespace: a namespace the owner made; the same everyday credential, no namespace verbs' },
       modes: modesOf(adapter) ?? [],

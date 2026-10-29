@@ -23,7 +23,7 @@ import { gunzipSync } from 'node:zlib';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = join(root, 'dist');
-const { KubernetesAdapter, located, rolloutOf, failureCodeOf, kubeconfigText, versionSkew, neededOf, META_TEMPLATE } = await import(join(dist, 'deploy', 'adapters', 'kubernetes.js'));
+const { KubernetesAdapter, located, rolloutOf, failureCodeOf, kubeconfigText, versionSkew, neededOf, kubectlCandidates, hostKubectl, KUBECTL_SKEW_RULE, META_TEMPLATE } = await import(join(dist, 'deploy', 'adapters', 'kubernetes.js'));
 const { validateConfig } = await import(join(dist, 'deploy', 'config.js'));
 const { objectsOf, objectBase, parseObject, ownObject, manifestsOf, toYaml, kubernetesStart } = await import(join(dist, 'deploy', 'kubernetes-objects.js'));
 const { tarGzOfManifest, tarOfManifest } = await import(join(dist, 'deploy', 'tarball.js'));
@@ -726,4 +726,29 @@ test('the pinned kubectl within one minor version of its server: a v1.34 client 
   assert.equal(f.state().objects.length, 0, 'nothing was created');
   f.setScenario({ client_version: 'v1.35.9' });
   assert.equal(await f.k.bound(f.loc), null, 'one minor version apart is supported');
+});
+
+
+test('the kubectl suggestions (the console\'s finding K2): each candidate by path, SHA-256 and the version the engine read from it, the pinned ~/surety-tools/kubectl/<version>/kubectl first, newest first, the system path\'s after; the skew rule stated', async (t) => {
+  const base = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'kcand-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const tools = join(base, 'tools');
+  const fake = readFileSync(join(root, 'test', 'unit', 'fixtures', 'kubernetes', 'fake-kubectl.mjs'), 'utf8');
+  for (const v of ['v1.35.2', 'v1.36.6', 'not-a-version']) {
+    mkdirSync(join(tools, v), { recursive: true });
+    const p = join(tools, v, 'kubectl');
+    writeFileSync(p, `#!${process.execPath}\n${fake}`);
+    chmodSync(p, 0o755);
+    writeFileSync(join(tools, v, 'scenario.json'), JSON.stringify({ client_version: v }));
+  }
+  const home = join(base, 'h');
+  mkdirSync(home);
+  const c = await kubectlCandidates(home, tools);
+  const pinned = c.filter((x) => x.source === 'surety_tools');
+  assert.deepEqual(pinned.map((x) => [x.path, x.version]), [[join(tools, 'v1.36.6', 'kubectl'), 'v1.36.6'], [join(tools, 'v1.35.2', 'kubectl'), 'v1.35.2']], 'newest first; a directory not named as a version is not offered');
+  for (const x of pinned) assert.equal(x.sha256, sha(readFileSync(x.path)));
+  assert.ok(c.slice(pinned.length).every((x) => x.source === 'system_path'), 'the system path\'s after the pinned ones');
+  assert.ok(c.filter((x) => x.source === 'system_path').length <= 1);
+  assert.deepEqual(await hostKubectl(home, tools), { path: pinned[0].path, sha256: pinned[0].sha256, version: 'v1.36.6' }, 'a location naming none is filled with the first');
+  assert.match(KUBECTL_SKEW_RULE, /within 1 minor version of its cluster's server version/);
 });

@@ -40,9 +40,10 @@
 
 import { type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { nowMs } from '../../clock.js';
@@ -70,7 +71,7 @@ import type {
 } from '../adapter.js';
 import { AdapterUnavailable } from '../adapter.js';
 import type { ManifestEntry } from '../artifact.js';
-import type { KubernetesContent, KubernetesLocation } from '../kubernetes-config.js';
+import { KUBECTL_VERSION, type KubernetesContent, type KubernetesLocation } from '../kubernetes-config.js';
 import {
   A_ARTIFACT,
   IDENTITY_PATH,
@@ -1359,25 +1360,33 @@ export function portFree(port: number): Promise<boolean> {
 }
 
 
-// The kubectl this host offers (SHAPES.md (kubernetes) §1: the adapter
-// read's `kubectl`): the first in the system directories, by its real
-// path, its SHA-256 and its client version (`kubectl version --client`,
-// which reaches no cluster). null members where they cannot be read.
-const SYSTEM_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
-export async function hostKubectl(home: string): Promise<{ path: string | null; sha256: string | null; version: string | null }> {
-  let path: string | null = null;
-  for (const dir of SYSTEM_DIRS) {
-    const p = join(dir, 'kubectl');
-    try {
-      if (statSync(p).isFile()) {
-        path = p;
-        break;
-      }
-    } catch {
-      // not here
-    }
+// The kubectl binaries this host offers (SHAPES.md (kubernetes) §1: the
+// adapter read's `kubectl`; D4 §13.1: the adapter read serves what the host
+// can pin, so a location is proposed without a human typing a hash). In
+// order: the pinned kubectl directories of the engine user's
+// ~/surety-tools/kubectl/<version>/kubectl, newest version first, then the
+// first kubectl of the system directories. Each by its real path, its
+// SHA-256 and its client version (`kubectl version --client`, which reaches
+// no cluster); null members where they cannot be read. Which one fits a
+// cluster is the skew rule's (within KUBECTL_SKEW_MAX minor versions of the
+// server), known once the connection check reads the server version.
+export interface KubectlCandidate {
+  path: string;
+  sha256: string | null;
+  version: string | null;
+  source: 'surety_tools' | 'system_path';
+}
+const candidateCache = new Map<string, { sha256: string | null; version: string | null }>();
+async function describeKubectl(path: string, home: string): Promise<{ sha256: string | null; version: string | null }> {
+  let key: string;
+  try {
+    const st = statSync(path);
+    key = `${path}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return { sha256: null, version: null };
   }
-  if (path === null) return { path: null, sha256: null, version: null };
+  const cached = candidateCache.get(key);
+  if (cached) return cached;
   let digest: string | null = null;
   try {
     digest = sha(readFileSync(path));
@@ -1400,5 +1409,59 @@ export async function hostKubectl(home: string): Promise<{ path: string | null; 
       version = null;
     }
   }
-  return { path, sha256: digest, version };
+  const out = { sha256: digest, version };
+  if (digest !== null && version !== null) candidateCache.set(key, out);
+  return out;
 }
+
+const SYSTEM_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
+// `toolsDir`: where the pinned binaries live (the engine user's
+// ~/surety-tools/kubectl by default; a test names its own).
+export async function kubectlCandidates(home: string, toolsDir: string = join(homedir(), 'surety-tools', 'kubectl')): Promise<KubectlCandidate[]> {
+  const found: { path: string; source: KubectlCandidate['source'] }[] = [];
+  let versions: string[] = [];
+  try {
+    versions = readdirSync(toolsDir).filter((d) => KUBECTL_VERSION.test(d));
+  } catch {
+    versions = [];
+  }
+  const key = (v: string) => v.replace(/^v/, '').split(/[.+-]/).slice(0, 3).map((n) => Number(n));
+  versions.sort((a, b) => {
+    const x = key(a);
+    const y = key(b);
+    for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (y[i] ?? 0) - (x[i] ?? 0);
+    return 0;
+  });
+  for (const v of versions) {
+    const p = join(toolsDir, v, 'kubectl');
+    try {
+      if (statSync(p).isFile()) found.push({ path: p, source: 'surety_tools' });
+    } catch {
+      // not there
+    }
+  }
+  for (const dir of SYSTEM_DIRS) {
+    const p = join(dir, 'kubectl');
+    try {
+      if (statSync(p).isFile()) {
+        found.push({ path: p, source: 'system_path' });
+        break;
+      }
+    } catch {
+      // not here
+    }
+  }
+  const out: KubectlCandidate[] = [];
+  for (const f of found) out.push({ ...f, ...(await describeKubectl(f.path, home)) });
+  return out;
+}
+
+// The first candidate (the newest pinned kubectl when there is one): what a
+// location is filled with when it names none. Null members when there is none.
+export async function hostKubectl(home: string, toolsDir?: string): Promise<{ path: string | null; sha256: string | null; version: string | null }> {
+  const c = (await kubectlCandidates(home, toolsDir))[0];
+  return c ? { path: c.path, sha256: c.sha256, version: c.version } : { path: null, sha256: null, version: null };
+}
+
+// The skew rule as the adapter read states it.
+export const KUBECTL_SKEW_RULE = `A location's kubectl must be within ${KUBECTL_SKEW_MAX} minor version of its cluster's server version (the Kubernetes version skew policy); the engine reads both at the location's write and on every call, and refuses kubectl_version_skew otherwise. Which candidate fits is known once the connection check reads the server version.`;
