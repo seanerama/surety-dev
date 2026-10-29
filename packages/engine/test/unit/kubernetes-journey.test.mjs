@@ -1,0 +1,204 @@
+// Developer test for the kubernetes adapter through the engine's API on the
+// kernel lane (the owner's objective of 2026-10-29; SHAPES.md (kubernetes)):
+// a disposable harness engine holding a kubeconfig as a deploy secret, the
+// FAKE kubectl (fixtures/kubernetes/fake-kubectl.mjs) as the location's
+// pinned kubectl, and the ordinary journey: the adapter read, the
+// connection check before and after the location is written, PUT …/config
+// binding the location to its cluster, the deployment request issued by
+// alpha_authorize, the Release Operator's deploy of the three objects, the
+// verification round's identity read through a port-forward, alpha_deployed,
+// the environment read's rollout and conditions, the relay, and the
+// teardown leaving the namespace and a foreign object. No cluster, no real
+// kubectl.
+
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { assertRefused } from '../acceptance/harness/fixtures.mjs';
+import { scriptedEngine, tickUntil } from '../acceptance/harness/runs.mjs';
+import { withStore } from '../acceptance/harness/store.mjs';
+import { SITE } from './static-fixtures.mjs';
+import { completeRound, deploy, deployable, operationsOf, postDeployExecutions, putConfig, qualifyByFixture } from '../acceptance/harness/deploy/kernel.mjs';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const SERVER = 'https://10.20.30.40:6443';
+const KS_UID = '1b4e28ba-2fa1-11d2-883f-0016d3cca427';
+const CA = Buffer.from('-----BEGIN CERTIFICATE-----\nZmFrZSBjYQ==\n-----END CERTIFICATE-----\n');
+const D = (c) => `sha256:${c.repeat(64)}`;
+const IMAGES = { init: `docker.io/library/busybox:1.37@${D('a')}`, runtime: `docker.io/library/node:22-alpine@${D('b')}` };
+
+const freePort = () =>
+  new Promise((resolve) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+const get = (port, path) =>
+  new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, bytes: Buffer.concat(chunks) }));
+    });
+    req.on('error', (e) => resolve({ status: null, error: e.code }));
+    req.end();
+  });
+
+test('a static site to a kubernetes location through the engine: bound at the write, deployed by the Release Operator, verified through a port-forward, relayed, torn down leaving what is not its own', async (t) => {
+  const fx = await scriptedEngine(t, { start: false });
+  const bin = join(fx.root, 'kb');
+  mkdirSync(bin);
+  const kubectl = join(bin, 'kubectl');
+  writeFileSync(kubectl, `#!${process.execPath}\n${readFileSync(join(root, 'test', 'unit', 'fixtures', 'kubernetes', 'fake-kubectl.mjs'), 'utf8')}`);
+  chmodSync(kubectl, 0o755);
+  writeFileSync(
+    join(bin, 'scenario.json'),
+    JSON.stringify({
+      clusters: { [SERVER]: { uid: KS_UID, version: 'v1.36.5+k3s1', reachable: true, username: 'surety-deployer' } },
+      namespaces: { 'kube-system': KS_UID, 'surety-alpha': 'a1a1a1a1-0000-0000-0000-000000000000' },
+      rollout: 'available',
+      started_at: '2026-10-29T06:00:00Z',
+    }),
+  );
+  // A foreign object in the namespace, before anything of the engine's.
+  writeFileSync(join(bin, 'state.json'), JSON.stringify({ objects: [{ namespace: 'surety-alpha', kind: 'ConfigMap', name: 'someone-elses', uid: '77777777-7777-7777-7777-777777777777', labels: { app: 'theirs' }, annotations: {} }], pods: [], seq: 0 }));
+  const kubeconfig = join(fx.root, 'kubeconfig.json');
+  writeFileSync(
+    kubeconfig,
+    JSON.stringify({
+      'current-context': 'not-this-one',
+      clusters: [{ name: 'alpha', cluster: { server: SERVER, 'certificate-authority-data': CA.toString('base64') } }],
+      contexts: [
+        { name: 'alpha-ctx', context: { cluster: 'alpha', user: 'deployer' } },
+        { name: 'not-this-one', context: { cluster: 'nowhere', user: 'deployer' } },
+      ],
+      users: [{ name: 'deployer', user: { token: 'fake-token' } }],
+    }),
+    { mode: 0o600 },
+  );
+  await fx.start({ args: ['--secret-file', `deploy/kube_alpha=${kubeconfig}`] });
+  const engine = fx.engine;
+
+  // The adapter read (SHAPES.md §1, with the console's settled interface).
+  const read = await engine.get('/v1/adapters/kubernetes');
+  assert.equal(read.status, 200, read.text);
+  for (const k of ['adapter', 'adapter_version', 'qualification', 'kubectl', 'modes', 'static', 'outputs', 'image_path', 'access_methods', 'artifact_max_bytes', 'images', 'node_selector_default', 'resources_default']) assert.ok(k in read.body, k);
+  assert.deepEqual(read.body.modes, ['static']);
+  assert.deepEqual(read.body.outputs, [{ kind: 'static_site', hosted: true, downloadable: true }]);
+  assert.equal(read.body.image_path, 'configmap_artifact');
+  assert.deepEqual(read.body.access_methods, ['port_forward']);
+  assert.equal(read.body.artifact_max_bytes, 921600);
+  assert.equal(read.body.images, null, 'no images suggested: the engine never resolves a tag itself');
+  assert.deepEqual(read.body.node_selector_default, { 'kubernetes.io/arch': 'amd64' });
+  assert.deepEqual(read.body.resources_default, { cpu: '100m', memory: '128Mi' });
+
+  const location = { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha' };
+  const pinned = { path: kubectl, sha256: sha(readFileSync(kubectl)) };
+  const config = {
+    adapter: 'kubernetes',
+    runtime: undefined,
+    start: undefined,
+    mode: 'static',
+    location,
+    kubectl: pinned,
+    images: IMAGES,
+    access: { method: 'port_forward', local_port: await freePort() },
+  };
+  const ctx = await deployable(fx, { files: SITE, config, name: 'alpha', qualify: false });
+  const project = ctx.project;
+
+  // The connection check: of a location before it is written, then of the written one.
+  const pre = await engine.post(`/v1/projects/${project}/environments/beta/connection-check`, { location: { kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha' }, kubectl: pinned });
+  assert.equal(pre.status, 200, pre.text);
+  assert.equal(pre.body.reachable, true);
+  assert.deepEqual(pre.body.cluster, { server: SERVER, ca_sha256: sha(CA), id: KS_UID });
+  assertRefused(await engine.post(`/v1/projects/${project}/environments/beta/connection-check`, {}), 404, 'not_found', 'no location written for beta');
+  const written = await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {});
+  assert.equal(written.status, 200, written.text);
+  assert.equal(written.body.failure, null, written.text);
+  assert.deepEqual(written.body.namespaces, ['kube-system', 'surety-alpha']);
+
+  // The location is bound to the cluster it reached at the write.
+  const content = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "content" FROM "environment_configs" WHERE "id" = ?').get(ctx.config.id).content));
+  assert.deepEqual(content.location.cluster, { server: SERVER, ca_sha256: sha(CA), id: KS_UID });
+  // A binding that names another cluster is refused location_mismatch.
+  const mismatch = await putConfig(engine, project, 'gamma', { ...content, location: { ...content.location, cluster: { ...content.location.cluster, id: '99999999-2fa1-11d2-883f-0016d3cca427' } } });
+  assertRefused(mismatch, 409, 'location_mismatch', 'a binding to another cluster');
+  // A tag alone is refused.
+  assertRefused(await putConfig(engine, project, 'gamma', { ...content, images: { ...IMAGES, runtime: 'node:22-alpine' } }), 422, 'mutable_image_reference', 'a mutable tag');
+
+  // Deploy: issued by alpha_authorize once the adapter is qualified.
+  await qualifyByFixture(engine, { adapter: 'kubernetes' });
+  const request = await deploy(engine, project, ctx.candidate.id, 'alpha');
+  assert.equal(request.authorization.status, 'issued');
+  const execution = await tickUntil(engine, project, () => postDeployExecutions(fx.home, ctx.candidate.id)[0], { max: 16, what: 'the round to register its post-deploy check' });
+  const [operation] = operationsOf(fx.home, project, 'deploy');
+  const intent = withStore(fx.home, (db) => db.prepare('SELECT "create_units", "generation" FROM "attempt_intents" WHERE "operation" = ?').get(operation.id));
+  const env = ctx.env.id;
+  const base = `surety-${env.toLowerCase().replace('_', '-')}-g${intent.generation}`;
+  assert.deepEqual(JSON.parse(intent.create_units), [`deployment/${base}`, `service/${base}`, `configmap/${base}-artifact`], 'the frozen intent names exactly the three objects');
+  assert.equal(withStore(fx.home, (db) => db.prepare(`SELECT COUNT(*) AS n FROM "execution_domains" d JOIN "operation_attempts" a ON a."id" = d."attempt" WHERE a."operation" = ?`).get(operation.id).n), 0, 'no service domain of this host');
+  await completeRound(ctx, execution);
+  const st = JSON.parse(readFileSync(join(bin, 'state.json'), 'utf8'));
+  assert.deepEqual(st.objects.map((o) => `${o.kind}/${o.name}`).sort(), ['ConfigMap/someone-elses', `ConfigMap/${base}-artifact`, `Deployment/${base}`, `Service/${base}`].sort());
+
+  // The environment read: rollout available, no failure condition, the location.
+  const er = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
+  assert.equal(er.adapter, 'kubernetes');
+  assert.equal(er.status.phase, 'available');
+  assert.deepEqual(er.status.pod.images.map((i) => i.digest), [D('a'), D('a'), D('b')]);
+  assert.equal(er.supervision, 'attached');
+  assert.deepEqual(er.conditions, []);
+  assert.equal(er.location.namespace, 'surety-alpha');
+  assert.equal(er.location.kubeconfig, 'deploy/kube_alpha', 'the reference only, never the kubeconfig');
+
+  // The relay: the engine's port-forward to the Service.
+  const relay = await engine.post(`/v1/projects/${project}/environments/alpha/relay`, {});
+  assert.ok([200, 201].includes(relay.status), relay.text);
+  assert.equal(relay.body.relay.port, config.access.local_port);
+  const page = await get(config.access.local_port, '/');
+  assert.equal(page.status, 200);
+  assert.equal(page.bytes.toString(), SITE['index.html']);
+  const closed = await engine.request('DELETE', `/v1/projects/${project}/environments/alpha/relay`);
+  assert.equal(closed.status, 200, closed.text);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await get(config.access.local_port, '/')).status, null, 'the relay closed');
+
+  // The connection lost: the environment read names cluster_unreachable.
+  const scenario = JSON.parse(readFileSync(join(bin, 'scenario.json'), 'utf8'));
+  scenario.clusters[SERVER].reachable = false;
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify(scenario));
+  assert.ok([200, 201].includes((await engine.post(`/v1/projects/${project}/environments/alpha/relay`, {})).status) === false, 'no relay opens while the cluster is unreachable');
+  const lost = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
+  assert.equal(lost.conditions.at(-1).code, 'cluster_unreachable');
+  assert.match(lost.conditions.at(-1).reason, /not reached|Unable to connect/);
+  scenario.clusters[SERVER].reachable = true;
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify(scenario));
+
+  // The adapter qualification mutates the cluster: refused unless the location allows it.
+  const q = await engine.post('/v1/adapters/kubernetes/qualify', { location, kubectl: pinned, images: IMAGES });
+  assertRefused(q, 409, 'qualification_not_allowed', 'a location without allow_qualification');
+  assert.ok(!readFileSync(join(bin, 'calls.jsonl'), 'utf8').includes('surety-qual-'), 'no namespace was made');
+
+  // Teardown: our three objects gone; the foreign object and the namespace remain.
+  const td = await engine.post(`/v1/projects/${project}/environments/alpha/teardown`, {});
+  assert.equal(td.status, 202, td.text);
+  await tickUntil(engine, project, () => operationsOf(fx.home, project, 'teardown').find((o) => o.status !== 'intended' && withStore(fx.home, (db) => db.prepare('SELECT "state" FROM "deploy_journal_state" WHERE "operation" = ?').get(o.id).state) === 'finalized'), { max: 12, what: 'the teardown finalized' });
+  const after = JSON.parse(readFileSync(join(bin, 'state.json'), 'utf8'));
+  assert.deepEqual(after.objects.map((o) => `${o.namespace}/${o.kind}/${o.name}`), ['surety-alpha/ConfigMap/someone-elses']);
+  const calls = readFileSync(join(bin, 'calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  for (const c of calls) {
+    if (c.argv.includes('--client')) continue;
+    assert.ok(c.argv.includes('--kubeconfig=<kubeconfig>') && c.argv.includes('--context=alpha-ctx'), `every call names the kubeconfig and the context: ${c.argv.join(' ')}`);
+  }
+  assert.ok(!calls.some((c) => c.argv.includes('delete') && c.argv.some((a) => /\/namespaces\/[^/]+$/.test(a))), 'the namespace is never deleted');
+  assert.equal(existsSync(join(fx.home, 'run')) ? (await import('node:fs')).readdirSync(join(fx.home, 'run')).filter((n) => n.endsWith('.kubeconfig')).length : 0, 0, 'no kubeconfig file left');
+});

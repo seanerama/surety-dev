@@ -185,7 +185,7 @@ describe('static configurations through the engine\'s API on the kernel lane', (
     assert.equal(after.qualification.status, 'current');
     assert.equal(after.qualification.id, id);
     assert.match(after.qualification.at, /^\d{4}-\d{2}-\d{2}T/);
-    assertRefused(await fx.engine.get('/v1/adapters/kubernetes'), 404, 'not_found', 'another adapter');
+    assertRefused(await fx.engine.get('/v1/adapters/container'), 404, 'not_found', 'another adapter');
   });
 
   test('a static configuration is written and read back: the environment read says mode static, the entry, and no server digest before any deployment', async () => {
