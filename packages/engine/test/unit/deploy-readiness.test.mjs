@@ -910,3 +910,52 @@ test('RECORD-engine item 3: a rapid prototype with its build complete and undepl
   db.prepare('DELETE FROM prototype_iterations').run();
   assert.equal(read(db).now.state, 'build_complete');
 });
+
+// ---- the owner's ruling of 2026-10-29: a location's deploy credential not usable blocks it -------
+
+const { missingCredential } = await import(join(dist, 'deploy', 'credential-state.js'));
+const KUBE_CONTENT = validateConfig({
+  adapter: 'kubernetes',
+  adapter_version: '1',
+  targets: ['alpha'],
+  mode: 'static',
+  location: { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha', cluster: { server: 'https://10.20.30.40:6443', ca_sha256: HEX, id: '1b4e28ba-2fa1-11d2-883f-0016d3cca427' } },
+  kubectl: { path: '/usr/local/bin/kubectl', sha256: HEX },
+  images: { init: `docker.io/library/busybox:1.37@sha256:${HEX}`, runtime: `docker.io/library/node:22-alpine@sha256:${HEX}` },
+  port: 8080,
+  access: { method: 'port_forward', local_port: 18080 },
+});
+
+test('a kubernetes location whose credential is not usable: blocked, naming the credential, its state and the action; the environment read serves the credential; usable again, ready; a configuration whose secret digests changed: blocked until written again', async (t) => {
+  const { db, site } = builtStaticSite(t);
+  nominationEvaluation(db, await readTreeKind(site.dir, site.revision));
+  configure(db, 'alpha', KUBE_CONTENT);
+  const readWith = (credentials) => readProject(db, { project: 'prj_1', credentials }).project;
+  // No credential states given (a caller that judges none): ready, as before.
+  assert.equal(read(db).build.deploy_readiness.state, 'ready');
+  // The main thread holds none of it: missing.
+  const missing = readWith({}).build.deploy_readiness;
+  assert.equal(missing.state, 'blocked');
+  assert.equal(missing.environment, 'alpha');
+  assert.equal(missing.decision, null);
+  assert.equal(missing.credential.state, 'missing');
+  assert.match(missing.reason, /^The environment alpha can host this output \(static site\) with kubernetes in static mode, but a deployment would be refused now: the location's deployment credential deploy\/kube_alpha is missing \(the engine holds no kubeconfig for deploy\/kube_alpha: .*\): Register the kubeconfig: POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_alpha"/);
+  assert.match(readWith({}).now.reason, /It cannot be deployed to alpha yet: the location's deployment credential deploy\/kube_alpha is missing/);
+  // Expired, as the main thread read it.
+  const expired = { ...missingCredential('deploy/kube_alpha'), state: 'expired', source: 'registered_file', path: '/home/o/kc', reason: 'the token in the kubeconfig deploy/kube_alpha expired at 2026-10-01T00:00:00.000Z', action: 'Create a new token and register the file again: …', expires_at: '2026-10-01T00:00:00.000Z', expires_in_days: -28 };
+  const blocked = readWith({ 'deploy/kube_alpha': expired }).build.deploy_readiness;
+  assert.equal(blocked.state, 'blocked');
+  assert.deepEqual(blocked.credential, expired);
+  const env = readOneEnvironment(db, { project: 'prj_1', environment: 'alpha', credentials: { 'deploy/kube_alpha': expired } }).environment;
+  assert.deepEqual(env.credential, expired);
+  assert.equal(readOneEnvironment(db, { project: 'prj_1', environment: 'alpha', credentials: {} }).environment.credential.state, 'missing');
+  assert.equal(readOneEnvironment(db, { project: 'prj_1', environment: 'alpha' }).environment.credential, null, 'none given: not judged, null');
+  // Usable: ready.
+  const ok = { ...expired, state: 'ok', reason: null, action: null, expires_at: '2027-01-27T00:00:00.000Z', expires_in_days: 90 };
+  assert.equal(readWith({ 'deploy/kube_alpha': ok }).build.deploy_readiness.state, 'ready');
+  // A changed value marks the configuration secrets_changed: blocked until written again.
+  db.prepare(`UPDATE environment_configs SET status = 'secrets_changed' WHERE status = 'current'`).run();
+  const changed = readWith({ 'deploy/kube_alpha': ok }).build.deploy_readiness;
+  assert.equal(changed.state, 'blocked');
+  assert.match(changed.reason, /records a secret value other than the one the engine holds now \(secrets_changed\): write it again, POST \/v1\/projects\/prj_1\/environments\/alpha\/config\/resolve-secrets\.$/);
+});

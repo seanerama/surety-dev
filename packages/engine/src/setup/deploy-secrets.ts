@@ -22,14 +22,38 @@
 // `GET /v1/setup/deploy-secrets`: the registered references and the deploy
 // references held from --secret-file, with paths, formats and context names
 // (names only); never a value, never a byte of the kubeconfig.
+//
+// The credential as a state of the location (the owner's ruling of
+// 2026-10-29: "Missing or expired deployment credentials should block that
+// location with an actionable explanation, not stop the whole engine or
+// disappear silently"; deploy/credential-state.ts): credentialState(home,
+// ref) is ok, missing, unreadable, expired or rejected, with its reason and
+// the owner's action. The engine's start never fails or stops on a deploy
+// credential; the location's deploy, qualification, connection check and
+// configuration are refused `credential_<state>` (409) naming the action
+// (requireCredential), each refusal recorded (deploy.credential_blocked).
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, sep } from 'node:path';
 
+import { type CredentialState, NEW_TOKEN, REGISTER, expiryFacts, kubeconfigText, missingCredential, tokenExpiry } from '../deploy/credential-state.js';
 import { SecretFileRefused } from '../invoke/keys.js';
-import { heldReferences, heldSecret, holdSecret } from '../records/redact.js';
+import { heldReferences, heldSecret, holdSecret, redactText } from '../records/redact.js';
 import { Refusal } from '../refusal.js';
+
+// Why a registered file was refused, by kind: the action differs.
+type RefusedKind = 'missing' | 'mode' | 'owner' | 'other';
+class KubeconfigRefused extends SecretFileRefused {
+  constructor(
+    ref: string,
+    path: string,
+    why: string,
+    readonly kind: RefusedKind,
+  ) {
+    super(ref, path, why);
+  }
+}
 
 export const DEPLOY_SECRET_REF = /^deploy\/[a-z][a-z0-9_]{0,62}$/;
 export const DEPLOY_SECRET_FORMATS = ['kubeconfig'] as const;
@@ -45,7 +69,13 @@ interface Entry {
 const manifest = (home: string) => join(home, 'deploy-secrets.json');
 
 // What the last load of each registered reference found (this process).
-const loaded = new Map<string, { contexts: string[] | null; bytes: number } | { refused: string }>();
+const loaded = new Map<string, { contexts: string[] | null; bytes: number } | { refused: string; kind: RefusedKind }>();
+
+// The API server's last rejection of a held value (401 Unauthorized, or the
+// call taken as system:anonymous), by reference: the held value's digest
+// (in memory, never served) so a new value is not taken as rejected.
+const rejected = new Map<string, { value: string; at: string; reason: string }>();
+const valueKey = (v: string): string => createHash('sha256').update(v).digest('hex');
 
 function entries(home: string): Entry[] {
   try {
@@ -67,20 +97,21 @@ function entries(home: string): Entry[] {
 // engine's user. Throws SecretFileRefused (the path shown only when it names
 // something; the content never).
 export function readKubeconfigFile(ref: string, path: string, home: string): Buffer {
-  const refuse = (why: string): never => {
-    throw new SecretFileRefused(ref, path, why);
+  const refuse = (why: string, kind: RefusedKind = 'other'): never => {
+    throw new KubeconfigRefused(ref, path, why, kind);
   };
   if (!isAbsolute(path)) refuse('the path is not absolute');
   let st;
   try {
     st = lstatSync(path);
   } catch (err) {
-    return refuse(`it cannot be examined (${(err as NodeJS.ErrnoException).code ?? 'error'})`);
+    const code = (err as NodeJS.ErrnoException).code;
+    return refuse(code === 'ENOENT' ? 'it does not exist (ENOENT)' : `it cannot be examined (${code ?? 'error'})`, code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'other');
   }
   if (st.isSymbolicLink()) refuse('it is a symbolic link, not the file itself');
   if (!st.isFile()) refuse('it is not a regular file');
-  if ((st.mode & 0o077) !== 0) refuse(`its mode ${(st.mode & 0o777).toString(8)} lets group or others read, write or run it (use 600 or 400)`);
-  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) refuse("it is not owned by the engine's user");
+  if ((st.mode & 0o077) !== 0) refuse(`its mode ${(st.mode & 0o777).toString(8)} lets group or others read, write or run it (use 600 or 400)`, 'mode');
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) refuse("it is not owned by the engine's user", 'owner');
   let realHome = home;
   try {
     realHome = realpathSync(home);
@@ -197,23 +228,138 @@ export function holdKubeconfig(ref: string, bytes: Buffer): { contexts: string[]
   if (old !== null && old !== value) holdSecret(`retired/${randomUUID()}`, old);
   for (const v of credentialValues(text)) holdSecret(`fragment/${randomUUID()}`, v);
   holdSecret(ref, value);
+  // A value registered again is not the value the server rejected.
+  rejected.delete(ref);
   const r = { contexts: contextNames(text), bytes: bytes.length };
   loaded.set(ref, r);
   return r;
 }
 
+// ---- the credential's state (deploy/credential-state.ts) ----------------------------------
+
+// The API server rejected the held value of `ref` (the adapter saw 401
+// Unauthorized, or its call taken as system:anonymous). `detail`: kubectl's
+// first line, redacted.
+export function markCredentialRejected(ref: string, detail: string): void {
+  const held = heldSecret(ref);
+  if (held === null) return;
+  rejected.set(ref, { value: valueKey(held), at: new Date().toISOString(), reason: redactText(detail).slice(0, 300) });
+}
+
+// A call with the held value of `ref` reached the server and was answered.
+export function markCredentialAccepted(ref: string): void {
+  if (rejected.has(ref)) rejected.delete(ref);
+}
+
+const REFUSED_ACTION: Record<RefusedKind, (ref: string, path: string) => string> = {
+  missing: (ref, path) => `Put the kubeconfig file back at ${path} (mode 600) or write a new one, then register it again: ${REGISTER(ref, path)}.`,
+  mode: (ref, path) => `Run chmod 600 '${path.replace(/'/g, "'\\''")}', then register it again: ${REGISTER(ref, path)}.`,
+  owner: (ref, path) => `Write the kubeconfig as the engine's user (mode 600, outside the engine home), then register it again: ${REGISTER(ref, path)}.`,
+  other: (ref, path) => `Write a regular, self-contained kubeconfig file (mode 600, outside the engine home), then register it again: ${REGISTER(ref, path)}.`,
+};
+
+// The state of the deploy credential `ref` now (deploy/credential-state.ts).
+export function credentialState(home: string, ref: string, now: number = Date.now()): CredentialState {
+  let entry: Entry | undefined;
+  let manifestUnreadable = false;
+  try {
+    entry = entries(home).find((e) => e.ref === ref);
+  } catch {
+    manifestUnreadable = true;
+  }
+  const path = entry?.path ?? null;
+  const held = heldSecret(ref);
+  const l = loaded.get(ref);
+  const source: CredentialState['source'] = entry ? 'registered_file' : held !== null ? 'secret_file_flag' : null;
+  const base = { ref, path, source, expires_at: null, expires_in_days: null, warning: null };
+  // A registered file the last load refused: what this engine found of it,
+  // whatever an earlier value still held (a new registration replaces it).
+  if (entry && l && 'refused' in l) {
+    return { ...base, state: l.kind === 'missing' ? 'missing' : 'unreadable', reason: `the registered kubeconfig file ${entry.path} cannot be used: ${l.refused}`, action: REFUSED_ACTION[l.kind](ref, entry.path) };
+  }
+  if (held === null) {
+    if (manifestUnreadable) {
+      return { ...base, state: 'unreadable', reason: 'the registered deployment secret files (deploy-secrets.json in the engine home) could not be read safely', action: `Check deploy-secrets.json in the engine home (owned by the engine user, mode 0600), or register the kubeconfig again: ${REGISTER(ref, null)}.` };
+    }
+    if (entry) return { ...base, state: 'missing', reason: `the registered kubeconfig file ${entry.path} is not loaded in this engine`, action: `Register it again: ${REGISTER(ref, entry.path)}.` };
+    return missingCredential(ref);
+  }
+  const exp = expiryFacts(ref, path, tokenExpiry(kubeconfigText(held)), now);
+  const facts = { expires_at: exp.expires_at, expires_in_days: exp.expires_in_days };
+  if (exp.past) {
+    return { ...base, ...facts, state: 'expired', reason: `the token in the kubeconfig ${ref} expired at ${exp.expires_at}`, action: NEW_TOKEN(ref, path) };
+  }
+  const r = rejected.get(ref);
+  if (r && r.value === valueKey(held)) {
+    return { ...base, ...facts, state: 'rejected', reason: `the API server rejected the credential at ${r.at} (${r.reason})`, action: NEW_TOKEN(ref, path) };
+  }
+  return { ...base, ...facts, warning: exp.warning, state: 'ok', reason: null, action: exp.warning === null ? null : NEW_TOKEN(ref, path) };
+}
+
+// Every deploy credential this engine knows of (registered or held), by
+// reference: what a read hands the store worker (a reference not here is
+// missing there).
+export function credentialStates(home: string): Record<string, CredentialState> {
+  const refs = new Set<string>(heldReferences('deploy/'));
+  try {
+    for (const e of entries(home)) refs.add(e.ref);
+  } catch {
+    // each held reference is still described; a registered one not held reads missing
+  }
+  const out: Record<string, CredentialState> = {};
+  for (const ref of [...refs].sort()) out[ref] = credentialState(home, ref);
+  return out;
+}
+
+export type CredentialCall = 'deploy' | 'qualify' | 'connection_check' | 'configure' | 'start';
+
+// The refusal of a call whose location's credential is not ok.
+export function credentialRefusal(c: CredentialState, subject: Record<string, unknown> = {}): Refusal {
+  return new Refusal(409, `credential_${c.state}`, `The deployment credential ${c.ref} is ${c.state}: ${c.reason ?? 'not usable'}. Nothing was done in the cluster.`, c.action ?? `Register the kubeconfig again: ${REGISTER(c.ref, c.path)}.`, { ref: c.ref, state: c.state, path: c.path, ...subject });
+}
+
+// The credential of a call checked: returned when ok; otherwise the
+// refusal recorded (deploy.credential_blocked, through `record`, its failure
+// logged and never in place of the refusal) and thrown.
+export async function requireCredential(
+  home: string,
+  ref: string,
+  call: CredentialCall,
+  record: (args: Record<string, unknown>) => Promise<unknown>,
+  where: { project?: string | null; environment?: string | null } = {},
+): Promise<CredentialState> {
+  const c = credentialState(home, ref);
+  if (c.state === 'ok') return c;
+  await record({ ...credentialEvent(c), call, project: where.project ?? null, environment: where.environment ?? null }).catch(() => undefined);
+  throw credentialRefusal(c, where.environment ? { environment: where.environment } : {});
+}
+
+// What an event records of a credential: never a value.
+export function credentialEvent(c: CredentialState): Record<string, unknown> {
+  return { ref: c.ref, state: c.state, path: c.path, source: c.source, reason: c.reason, action: c.action, expires_at: c.expires_at };
+}
+
 // At start: every registered file read and held; one that cannot be used is
 // held as nothing and said so. `overridden`: references a --secret-file
 // names at this start (the flag wins).
-export function loadSavedDeploySecrets(home: string, overridden: string[] = []): { ref: string; refused: string }[] {
-  const refused: { ref: string; refused: string }[] = [];
-  for (const e of entries(home)) {
+// A deploy-secrets.json that cannot be read safely refuses no start either
+// (the owner's ruling of 2026-10-29): it is answered as one refused entry
+// (`ref` null) and every reference reads unreadable until it is corrected.
+export function loadSavedDeploySecrets(home: string, overridden: string[] = []): { ref: string | null; refused: string }[] {
+  const refused: { ref: string | null; refused: string }[] = [];
+  let saved: Entry[];
+  try {
+    saved = entries(home);
+  } catch (err) {
+    return [{ ref: null, refused: err instanceof Refusal ? `${err.reason} ${err.whatToDo}` : 'deploy-secrets.json could not be read' }];
+  }
+  for (const e of saved) {
     if (overridden.includes(e.ref)) continue;
     try {
       holdKubeconfig(e.ref, readKubeconfigFile(e.ref, e.path, home));
     } catch (err) {
       const why = err instanceof SecretFileRefused ? err.why : 'it could not be read';
-      loaded.set(e.ref, { refused: why });
+      loaded.set(e.ref, { refused: why, kind: err instanceof KubeconfigRefused ? err.kind : 'other' });
       refused.push({ ref: e.ref, refused: why });
     }
   }
@@ -225,11 +371,11 @@ export function deploySecretStatus(home: string): { secrets: Record<string, unkn
   const out: Record<string, unknown>[] = saved.map((e) => {
     const l = loaded.get(e.ref);
     const held = heldSecret(e.ref) !== null;
-    return { ref: e.ref, path: e.path, format: e.format, source: 'registered_file', loaded: held && !(l && 'refused' in l), refused: l && 'refused' in l ? l.refused : null, contexts: l && 'contexts' in l ? l.contexts : null };
+    return { ref: e.ref, path: e.path, format: e.format, source: 'registered_file', loaded: held && !(l && 'refused' in l), refused: l && 'refused' in l ? l.refused : null, contexts: l && 'contexts' in l ? l.contexts : null, ...servedState(home, e.ref) };
   });
   for (const ref of heldReferences('deploy/')) {
     if (saved.some((e) => e.ref === ref)) continue;
-    out.push({ ref, path: null, format: null, source: 'secret_file_flag', loaded: true, refused: null, contexts: null });
+    out.push({ ref, path: null, format: null, source: 'secret_file_flag', loaded: true, refused: null, contexts: null, ...servedState(home, ref) });
   }
   out.sort((a, b) => String(a.ref).localeCompare(String(b.ref)));
   return { secrets: out };
@@ -264,5 +410,11 @@ export function registerDeploySecret(home: string, body: unknown): Record<string
     }
   }
   const held = holdKubeconfig(b.ref, bytes);
-  return { secret: { ref: b.ref, path: b.path, format: 'kubeconfig', source: 'registered_file', loaded: true, refused: null, bytes: held.bytes, contexts: held.contexts, encoding: 'base64 (by the engine)' } };
+  return { secret: { ref: b.ref, path: b.path, format: 'kubeconfig', source: 'registered_file', loaded: true, refused: null, bytes: held.bytes, contexts: held.contexts, encoding: 'base64 (by the engine)', ...servedState(home, b.ref) } };
+}
+
+// The credential's state as a secret listing serves it beside the entry.
+function servedState(home: string, ref: string): Record<string, unknown> {
+  const c = credentialState(home, ref);
+  return { state: c.state, reason: c.reason, action: c.action, expires_at: c.expires_at, expires_in_days: c.expires_in_days, warning: c.warning };
 }

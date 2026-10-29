@@ -170,6 +170,9 @@ import {
   qualificationHostFacts,
   kubernetesTarget,
   recordClusterRead,
+  recordCredentialBlocked,
+  recordCredentialRegistered,
+  recordCredentialsAtStart,
   workloadStarted,
 } from './transitions/deploy.js';
 import { logsDue, observationLapsed, observationPlan, observationsDue, recordLogs, recordObservation as recordEnvironmentObservation, refuseLogs, requestLogs } from './transitions/observe.js';
@@ -847,6 +850,9 @@ const ENGINE_OPS: Record<string, (tx: Tx, args: any) => unknown> = {
   'deploy.app_started': (tx, a) => applicationStarted(tx, a),
   'deploy.workload_started': (tx, a) => workloadStarted(tx, a),
   'deploy.cluster_read': (tx, a) => recordClusterRead(tx, a),
+  'deploy.credential_blocked': (tx, a) => recordCredentialBlocked(tx, a),
+  'deploy.credentials_at_start': (tx, a) => recordCredentialsAtStart(tx, a),
+  'deploy.credential_registered': (tx, a) => recordCredentialRegistered(tx, a),
   'deploy.launcher_placed': (tx, a) => serviceLauncherPlaced(tx, a),
   'deploy.app_disagreement': (tx, a) => applicationDisagreement(tx, a),
   'deploy.app_exited': (tx, a) => applicationExited(tx, a),

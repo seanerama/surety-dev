@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { contextNames, credentialValues, deploySecretStatus, kubeconfigShape, loadSavedDeploySecrets, registerDeploySecret } from '../../dist/setup/deploy-secrets.js';
+import { contextNames, credentialRefusal, credentialState, credentialStates, credentialValues, deploySecretStatus, kubeconfigShape, loadSavedDeploySecrets, registerDeploySecret, requireCredential } from '../../dist/setup/deploy-secrets.js';
 import { heldSecret, holdSecret, redactText } from '../../dist/records/redact.js';
 import { kubeconfigText } from '../../dist/deploy/adapters/kubernetes.js';
 
@@ -73,7 +73,7 @@ test('a kubeconfig file registered by its path: held as its base64 on one line, 
   assert.equal(redactText(`a ${held} b`), 'a [REDACTED] b');
   assert.ok(!redactText(`kubectl said: token ${TOKEN}`).includes(TOKEN));
   const status = deploySecretStatus(f.home).secrets.find((s) => s.ref === 'deploy/mini_k3s_surety');
-  assert.deepEqual(status, { ref: 'deploy/mini_k3s_surety', path: f.path, format: 'kubeconfig', source: 'registered_file', loaded: true, refused: null, contexts: ['mini-k3s-surety', 'second ctx'] });
+  assert.deepEqual(status, { ref: 'deploy/mini_k3s_surety', path: f.path, format: 'kubeconfig', source: 'registered_file', loaded: true, refused: null, contexts: ['mini-k3s-surety', 'second ctx'], state: 'ok', reason: null, action: null, expires_at: null, expires_in_days: null, warning: null });
 });
 
 test('at a start the registered file is read again; one that is no longer protected is held as nothing and said so, and a --secret-file reference is listed by name', (t) => {
@@ -89,7 +89,7 @@ test('at a start the registered file is read again; one that is no longer protec
   assert.match(s.refused, /mode 640/);
   holdSecret('deploy/from_flag', 'eyJvbmUtbGluZSI6dHJ1ZX0');
   const flag = deploySecretStatus(f.home).secrets.find((x) => x.ref === 'deploy/from_flag');
-  assert.deepEqual(flag, { ref: 'deploy/from_flag', path: null, format: null, source: 'secret_file_flag', loaded: true, refused: null, contexts: null });
+  assert.deepEqual(flag, { ref: 'deploy/from_flag', path: null, format: null, source: 'secret_file_flag', loaded: true, refused: null, contexts: null, state: 'ok', reason: null, action: null, expires_at: null, expires_in_days: null, warning: null });
   assert.equal(loadSavedDeploySecrets(f.home, ['deploy/reload_me']).length, 0, 'a --secret-file of the same reference wins');
 });
 
@@ -133,4 +133,61 @@ test('context names and credential values are read without kubectl, from YAML an
   assert.equal(contextNames('clusters: []\ncontexts: []\n'), null, 'none read: unknown, not empty');
   assert.deepEqual(credentialValues(YAML), [TOKEN]);
   assert.deepEqual(credentialValues(JSON.stringify({ users: [{ user: { token: TOKEN } }] })), [TOKEN]);
+});
+
+// ---- the owner's ruling of 2026-10-29: a missing or unusable credential blocks its location -----
+
+test('a registered file gone, or no longer protected, at a start: the start goes on; the credential reads missing or unreadable with the action to take; registering it again makes it ok', async (t) => {
+  const f = fixture(t);
+  const ref = 'deploy/gone_file';
+  registerDeploySecret(f.home, { ref, path: f.path, format: 'kubeconfig' });
+  assert.equal(credentialState(f.home, ref).state, 'ok');
+  // Mode wider than 0600: unreadable, the chmod to run.
+  chmodSync(f.path, 0o644);
+  assert.equal(loadSavedDeploySecrets(f.home).length, 1, 'answered, never thrown: the start goes on');
+  const wide = credentialState(f.home, ref);
+  assert.equal(wide.state, 'unreadable');
+  assert.equal(wide.path, f.path);
+  assert.match(wide.reason, /mode 644 lets group or others read/);
+  assert.equal(wide.action, `Run chmod 600 '${f.path}', then register it again: POST /v1/setup/deploy-secrets {"ref": "${ref}", "path": "${f.path}", "format": "kubeconfig"}.`);
+  // The file gone: missing, put it back or write a new one.
+  rmSync(f.path);
+  loadSavedDeploySecrets(f.home);
+  const gone = credentialState(f.home, ref);
+  assert.equal(gone.state, 'missing');
+  assert.match(gone.reason, /does not exist \(ENOENT\)/);
+  assert.match(gone.action, /^Put the kubeconfig file back at .* \(mode 600\) or write a new one, then register it again: POST \/v1\/setup\/deploy-secrets/);
+  const listed = deploySecretStatus(f.home).secrets.find((x) => x.ref === ref);
+  assert.deepEqual([listed.loaded, listed.state, listed.action], [false, 'missing', gone.action]);
+  assert.equal(credentialStates(f.home)[ref].state, 'missing');
+  // The refusal of a call on that location, recorded, with the same code and action.
+  const recorded = [];
+  await assert.rejects(requireCredential(f.home, ref, 'deploy', async (a) => recorded.push(a), { project: 'proj_x', environment: 'alpha' }), (err) => {
+    assert.equal(err.status, 409);
+    assert.equal(err.code, 'credential_missing');
+    assert.equal(err.whatToDo, gone.action);
+    assert.deepEqual(err.subject, { ref, state: 'missing', path: f.path, environment: 'alpha' });
+    return true;
+  });
+  assert.deepEqual(recorded.map((r) => [r.ref, r.state, r.call, r.project, r.environment, r.action]), [[ref, 'missing', 'deploy', 'proj_x', 'alpha', gone.action]]);
+  // Written again and registered: ok, and the call goes on.
+  writeFileSync(f.path, YAML, { mode: 0o600 });
+  assert.equal(registerDeploySecret(f.home, { ref, path: f.path, format: 'kubeconfig' }).secret.state, 'ok');
+  assert.equal((await requireCredential(f.home, ref, 'deploy', async () => assert.fail('nothing recorded for an ok credential'))).state, 'ok');
+  // Never registered, never held.
+  const never = credentialState(f.home, 'deploy/never_seen');
+  assert.equal(never.state, 'missing');
+  assert.equal(never.source, null);
+  assert.equal(credentialRefusal(never).code, 'credential_missing');
+  for (const c of [wide, gone, never]) assert.ok(!JSON.stringify(c).includes(TOKEN));
+});
+
+test('a deploy-secrets.json that cannot be read refuses no start: one refused entry, and its references read unreadable', (t) => {
+  const f = fixture(t);
+  writeFileSync(join(f.home, 'deploy-secrets.json'), 'not json', { mode: 0o600 });
+  const r = loadSavedDeploySecrets(f.home);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].ref, null);
+  assert.match(r[0].refused, /could not be read safely/);
+  assert.equal(credentialState(f.home, 'deploy/any_ref').state, 'unreadable');
 });

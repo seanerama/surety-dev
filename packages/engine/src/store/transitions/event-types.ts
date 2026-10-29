@@ -142,6 +142,10 @@ export const EVENT_OWNERS = {
   'deploy.journal_ambiguous': 'store/transitions/deploy.ts',
   'deploy.journal_finalized': 'store/transitions/deploy.ts',
   'deploy.capability_refused': 'store/transitions/deploy.ts',
+  // The owner's ruling of 2026-10-29: a location's deploy credential
+  // registered by its file, and a call (or the start) blocked on it.
+  'deploy.credential_registered': 'store/transitions/deploy.ts',
+  'deploy.credential_blocked': 'store/transitions/deploy.ts',
   'deploy.launch_authorized': 'store/transitions/deploy.ts',
   'deploy.round_registered': 'store/transitions/deploy.ts',
   'deploy.round_superseded': 'store/transitions/deploy.ts',

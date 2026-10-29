@@ -26,7 +26,7 @@ import { prepareBootstrap, preparePolicy, prepareRebind } from '../projects/comm
 import { withIdeaText } from '../projects/idea-text.js';
 import { defaultProjectsDirectory, defaultProjectsDirectoryExists, prepareNewProject } from '../setup/projects.js';
 import { credentialStatus, registerCredential } from '../setup/credentials.js';
-import { deploySecretStatus, registerDeploySecret } from '../setup/deploy-secrets.js';
+import { credentialEvent, credentialState, credentialStates, deploySecretStatus, registerDeploySecret } from '../setup/deploy-secrets.js';
 import { policyDefaults } from '../setup/policy-defaults.js';
 import { resolveInstallation } from '../trust/fixture.js';
 import { join } from 'node:path';
@@ -312,7 +312,24 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
     // protected file's path and encoded by the engine itself
     // (setup/deploy-secrets.ts); its content is never sent or answered.
     if (s.length === 3 && s[1] === 'setup' && s[2] === 'deploy-secrets' && post) {
-      return { kind: 'local', handler: async b => ({ status: 200, body: registerDeploySecret(state.home, b) }) };
+      return {
+        kind: 'local',
+        handler: async (b) => {
+          const body = registerDeploySecret(state.home, b);
+          const ref = (body.secret as { ref: string; path: string; format: string; contexts: string[] | null }) ?? null;
+          // Recorded (never a value), and every configuration whose recorded
+          // digest the new value no longer gives marked secrets_changed now
+          // (deploy/release-operator.ts markChangedSecrets); neither failing
+          // undoes the registration, each is logged.
+          if (ref !== null && state.store) {
+            await store()
+              .call('engine', { name: 'deploy.credential_registered', args: { ...credentialEvent(credentialState(state.home, ref.ref)), format: ref.format, contexts: ref.contexts } })
+              .catch((err: unknown) => log('deploy credential', err, { ref: ref.ref }));
+            await state.runtime?.deploy?.markChangedSecrets().catch((err: unknown) => log('deploy credential', err, { ref: ref.ref }));
+          }
+          return { status: 200, body };
+        },
+      };
     }
     if (s.length === 3 && s[1] === 'setup' && s[2] === 'deploy-secrets' && get) {
       return { kind: 'direct', handler: async () => ({ status: 200, body: deploySecretStatus(state.home) }) };
@@ -394,7 +411,7 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
       return { kind: 'prepared', name: 'project.create', prepare: (b) => prepareBootstrap(runtime(), b) };
     }
     if (s.length === 2 && s[1] === 'projects' && get) {
-      return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'projects.list', args: { trees: await readTrees(null) } }) }) };
+      return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'projects.list', args: { trees: await readTrees(null), credentials: credentialStates(state.home) } }) }) };
     }
     if (s.length === 2 && s[1] === 'events' && method === 'GET') {
       return {
@@ -415,7 +432,7 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         kind: 'direct',
         handler: async () => ({
           status: 200,
-          body: await withIdeaText(await store().call('read', { name: 'project.read', args: { project, trees: await readTrees(project) } }), () => store().call<{ repo: string } | null>('read', { name: 'project.repo', args: { project } })),
+          body: await withIdeaText(await store().call('read', { name: 'project.read', args: { project, trees: await readTrees(project), credentials: credentialStates(state.home) } }), () => store().call<{ repo: string } | null>('read', { name: 'project.repo', args: { project } })),
         }),
       };
     }
@@ -483,7 +500,7 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
       if (rest.length === 2 && rest[0] === 'environments' && get) {
         const environment = decodeSegment(rest[1]!);
         if (environment === null) return null;
-        return { kind: 'direct', handler: async () => ({ status: 200, body: withDeclaredLanguage(await store().call('read', { name: 'environment.read', args: { project, environment, trees: await readTrees(project) } })) }) };
+        return { kind: 'direct', handler: async () => ({ status: 200, body: withDeclaredLanguage(await store().call('read', { name: 'environment.read', args: { project, environment, trees: await readTrees(project), credentials: credentialStates(state.home) } })) }) };
       }
       if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'config' && method === 'PUT') {
         const environment = decodeSegment(rest[1]!);

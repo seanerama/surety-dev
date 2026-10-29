@@ -21,7 +21,8 @@ import { SERVING_COMMAND, SERVING_DESCRIPTION, SERVING_KIND } from '../checks/sc
 import { SERVING_STATEMENT } from '../store/transitions/serving.js';
 import { servedRuntimes } from './host-runtimes.js';
 import { serviceFilesystem } from './service-profile.js';
-import { KUBECTL_SKEW_MAX, KUBECTL_SKEW_RULE, kubectlCandidates } from './adapters/kubernetes.js';
+import { KUBECTL_SKEW_MAX, KUBECTL_SKEW_RULE, NAMESPACES_EXPLICIT, kubectlCandidates } from './adapters/kubernetes.js';
+import { CREDENTIAL_STATES, ROTATE_WARNING_DAYS } from './credential-state.js';
 import { ARTIFACT_MAX_DEFAULT, KUBERNETES_SLICE_TEXT, NODE_SELECTOR_DEFAULT, RESOURCES_DEFAULT } from './kubernetes-config.js';
 
 // The outputs local_service hosts, and those the engine also packages: the
@@ -69,7 +70,17 @@ export async function adapterRead(rt: Runtime, adapter: string): Promise<Record<
         };
       })()),
       // What a location names for its credential and its qualification.
-      credential: { kubeconfig: 'deploy/<name>', register: 'POST /v1/setup/deploy-secrets {"ref": "deploy/<name>", "path": <a kubeconfig file, mode 0600, owned by the engine user>, "format": "kubeconfig"}', qualification: 'location.qualification_namespace: a namespace the owner made; the same everyday credential, no namespace verbs' },
+      credential: {
+        kubeconfig: 'deploy/<name>',
+        register: 'POST /v1/setup/deploy-secrets {"ref": "deploy/<name>", "path": <a kubeconfig file, mode 0600, owned by the engine user>, "format": "kubeconfig"}',
+        qualification: 'location.qualification_namespace: a namespace the owner made; the same everyday credential, no namespace verbs',
+        // The owner's ruling of 2026-10-29: a credential not usable blocks its
+        // location (refused credential_<state>), with the action to take.
+        states: [...CREDENTIAL_STATES],
+        rotate_warning_days: ROTATE_WARNING_DAYS,
+      },
+      // Namespace listing stays disabled (the owner's ruling of 2026-10-29).
+      namespaces: NAMESPACES_EXPLICIT,
       modes: modesOf(adapter) ?? [],
       static: { server: { path: server.path, sha256: server.sha256 }, entry_default: STATIC_ENTRY_DEFAULT },
       outputs: (ADAPTER_CAPABILITIES[adapter]?.outputs ?? []).map((o) => ({ ...o })),

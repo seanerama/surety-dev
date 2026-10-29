@@ -1031,6 +1031,8 @@
       "deploy.journal_ambiguous",
       "deploy.journal_finalized",
       "deploy.capability_refused",
+      "deploy.credential_registered",
+      "deploy.credential_blocked",
       "deploy.launch_authorized",
       "deploy.round_registered",
       "deploy.round_superseded",
@@ -8252,6 +8254,12 @@
       "owner": "store/transitions/deploy.ts"
     },
     "deploy.capability_refused": {
+      "owner": "store/transitions/deploy.ts"
+    },
+    "deploy.credential_registered": {
+      "owner": "store/transitions/deploy.ts"
+    },
+    "deploy.credential_blocked": {
       "owner": "store/transitions/deploy.ts"
     },
     "deploy.launch_authorized": {

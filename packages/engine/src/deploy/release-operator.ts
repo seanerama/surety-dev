@@ -45,6 +45,7 @@ import {
 } from './adapter.js';
 import { type ManifestEntry, rehash, sweepArtifacts } from './artifact.js';
 import { heldDigests, secretDigestKey } from './config.js';
+import { credentialStates } from '../setup/deploy-secrets.js';
 import { judgeKubernetesReconcile, judgeReconcile } from './reconcile.js';
 import { staticServer } from './static-site.js';
 import { Observer } from './observe.js';
@@ -103,6 +104,21 @@ export class ReleaseOperator {
     return { effectMs: v.adapter_effect_deadline! * 1000, readMs: v.adapter_read_deadline! * 1000, outputBytes: v.adapter_output_max_bytes! };
   }
 
+  // Every current configuration whose held values no longer give its
+  // digests marked `secrets_changed` (RV5): at start, and when a deploy
+  // credential is registered again (a changed kubeconfig is a changed
+  // configuration, said at once rather than at the next start).
+  async markChangedSecrets(): Promise<string[]> {
+    const configs = await this.rt.read<{ config: string; refs: string[]; digests: { ref: string; digest: string }[] }[]>('deploy.configs_with_secrets');
+    const changed = configs.map((c) => {
+      const now = heldDigests(this.rt.home, c.refs);
+      return { config: c.config, changed: c.digests.filter((d) => now[d.ref] !== d.digest).map((d) => d.ref) };
+    });
+    if (!changed.some((c) => c.changed.length > 0)) return [];
+    const r = await this.rt.engine<{ changed: string[] }>('deploy.secrets_changed', { configs: changed });
+    return r?.changed ?? [];
+  }
+
   // At start: the HMAC key made if it is not there, and every current
   // configuration whose held values no longer give its digests marked
   // `secrets_changed` (RV5).
@@ -132,12 +148,11 @@ export class ReleaseOperator {
     // A design preview's operations an earlier incarnation left under way,
     // ended and their environment's lease released (the slice-40 review's B2).
     await this.rt.engine('design.preview_interrupt', { incarnation: this.rt.incarnation });
-    const configs = await this.rt.read<{ config: string; refs: string[]; digests: { ref: string; digest: string }[] }[]>('deploy.configs_with_secrets');
-    const changed = configs.map((c) => {
-      const now = heldDigests(this.rt.home, c.refs);
-      return { config: c.config, changed: c.digests.filter((d) => now[d.ref] !== d.digest).map((d) => d.ref) };
-    });
-    if (changed.some((c) => c.changed.length > 0)) await this.rt.engine('deploy.secrets_changed', { configs: changed });
+    await this.markChangedSecrets();
+    // A location whose deploy credential is not usable is recorded blocked,
+    // with its action, and the start goes on (the owner's ruling of
+    // 2026-10-29: never stop the whole engine, never silently).
+    await this.rt.engine('deploy.credentials_at_start', { states: credentialStates(this.rt.home) }).catch((err) => log('deploy credentials', err));
     // The launch socket, once recovery has closed every earlier launch (D4
     // §9.2: before the engine accepts any launch request), and the real
     // adapter that creates the units its launchers connect from.

@@ -50,6 +50,8 @@ import { nowMs } from '../../clock.js';
 import { runKubectl, startKubectl, type KubectlResult } from '../../invoke/kubectl.js';
 import { heldSecret, redactText } from '../../records/redact.js';
 import { log } from '../../runtime.js';
+import { credentialState, markCredentialAccepted, markCredentialRejected } from '../../setup/deploy-secrets.js';
+import { type CredentialState, kubeconfigText } from '../credential-state.js';
 import type { DeployDetail } from '../../store/transitions/deploy.js';
 import type {
   AttemptIntent,
@@ -101,11 +103,16 @@ export interface KubeRuntime {
   engine<T = unknown>(name: string, args?: unknown): Promise<T>;
 }
 
-export const FAILURE_CODES = ['cluster_unreachable', 'location_mismatch', 'forbidden', 'image_pull_failed', 'rollout_timeout', 'port_forward_failed', 'context_not_found', 'kubectl_version_skew'] as const;
+// credential_<state>: the location's deploy credential (its kubeconfig) is
+// not usable (deploy/credential-state.ts); credential_rejected is what the
+// API server answers a token it does not accept (401 Unauthorized).
+export const FAILURE_CODES = ['cluster_unreachable', 'location_mismatch', 'forbidden', 'image_pull_failed', 'rollout_timeout', 'port_forward_failed', 'context_not_found', 'kubectl_version_skew', 'credential_missing', 'credential_unreadable', 'credential_expired', 'credential_rejected'] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
 export interface Failure {
   code: FailureCode;
   reason: string;
+  // credential_*: what the owner does about it.
+  action?: string | null;
   // context_not_found: the kubeconfig's context names (names only, never a
   // cluster's or a user's data); null when they could not be read.
   contexts?: string[] | null;
@@ -145,27 +152,28 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 // credential on one line (`--secret-file`), so a kubeconfig is held either
 // as one line of JSON (kubectl reads JSON kubeconfigs: `kubectl config view
 // --minify --flatten --raw -o json --context <c>`, compacted), or as the
-// base64 of the kubeconfig file; the base64 form is decoded here, in
-// memory, for the call's 0600 file only.
-export function kubeconfigText(held: string): string {
-  const v = held.trim();
-  if (v.startsWith('{')) return v;
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(v)) {
-    const text = Buffer.from(v, 'base64').toString('utf8');
-    if (/\bclusters\b/.test(text) && /\bcontexts\b/.test(text)) return text;
-  }
-  return held;
-}
+// base64 of the kubeconfig file; the base64 form is decoded in memory, for
+// the call's 0600 file only (deploy/credential-state.ts).
+export { kubeconfigText };
+
+// A credential that is not ok as the adapter's failure.
+export const credentialFailure = (c: CredentialState): Failure => ({ code: `credential_${c.state}` as FailureCode, reason: `the deployment credential ${c.ref} is ${c.state}: ${c.reason ?? 'not usable'}`, action: c.action });
 
 // What kubectl's error says of the call: the cluster not reached, a verb
 // refused, an object not found; null for anything else.
-export function failureCodeOf(stderr: string): 'cluster_unreachable' | 'forbidden' | 'not_found' | 'context_not_found' | null {
+export function failureCodeOf(stderr: string): 'cluster_unreachable' | 'forbidden' | 'not_found' | 'context_not_found' | 'credential_rejected' | null {
   if (CONTEXT_MISSING.test(stderr)) return 'context_not_found';
+  // The server did not accept the credential: 401 Unauthorized (an expired,
+  // revoked or foreign token), or the call taken as system:anonymous.
+  if (CREDENTIAL_REJECTED.test(stderr)) return 'credential_rejected';
   if (/\bforbidden\b/i.test(stderr)) return 'forbidden';
   if (/Unable to connect to the server|connection refused|no route to host|i\/o timeout|no such host|TLS handshake timeout|context deadline exceeded|Client\.Timeout|dial tcp|connection reset|server is currently unable/i.test(stderr)) return 'cluster_unreachable';
   if (/\bNotFound\b|\bnot found\b/i.test(stderr)) return 'not_found';
   return null;
 }
+
+// What kubectl says when the API server does not accept the credential.
+export const CREDENTIAL_REJECTED = /You must be logged in to the server|\(Unauthorized\)|\b401\b.*Unauthorized|User "system:anonymous" cannot/i;
 
 // What kubectl says when --context names no context of the kubeconfig.
 export const CONTEXT_MISSING = /cannot locate context|context was not found for specified context|context "[^"\n]*" does not exist/i;
@@ -358,7 +366,10 @@ export class KubernetesAdapter implements DeploymentAdapter {
     } catch (err) {
       return { ok: false, failure: 'unavailable', code: null, detail: `the kubeconfig could not be written for the call: ${(err as Error).message}` };
     }
-    if (file === null) return { ok: false, failure: 'unavailable', code: null, detail: `the kubeconfig ${l.loc.kubeconfig} is not held by this engine (name it with --secret-file at start)` };
+    if (file === null) {
+      const c = credentialState(this.rt.home, l.loc.kubeconfig);
+      return { ok: false, failure: 'unavailable', code: c.state === 'ok' ? null : (`credential_${c.state}` as FailureCode), detail: `the kubeconfig ${l.loc.kubeconfig} is not held by this engine: ${c.reason ?? 'not held'}; ${c.action ?? ''}`.trim() };
+    }
     let r: KubectlResult;
     try {
       r = await runKubectl(l.content.kubectl.path, [...this.prefix(l, file.path, ms, o.namespaced !== false), ...args], {
@@ -380,8 +391,18 @@ export class KubernetesAdapter implements DeploymentAdapter {
         const contexts = await this.contextsOf(l);
         return { ok: false, failure: 'unavailable', code, detail: contextMissing(l, contexts), contexts };
       }
-      return { ok: false, failure: 'unavailable', code, detail: redactText(`kubectl ${args[0] ?? ''} exit ${r.code}: ${firstLine(r.stderr)}`) };
+      const detail = redactText(`kubectl ${args[0] ?? ''} exit ${r.code}: ${firstLine(r.stderr)}`);
+      // The location's credential is then `rejected` until a new value is
+      // registered (setup/deploy-secrets.ts), and every call says so.
+      if (code === 'credential_rejected') {
+        markCredentialRejected(l.loc.kubeconfig, firstLine(r.stderr));
+        const c = credentialState(this.rt.home, l.loc.kubeconfig);
+        return { ok: false, failure: 'unavailable', code, detail: `${detail}; the API server does not accept the credential ${l.loc.kubeconfig}: ${c.action ?? 'register a new kubeconfig'}` };
+      }
+      return { ok: false, failure: 'unavailable', code, detail };
     }
+    // The server answered this credential (a `config` call reaches none).
+    if (args[0] !== 'config') markCredentialAccepted(l.loc.kubeconfig);
     return { ok: true, stdout: r.stdout, stderr: r.stderr };
   }
 
@@ -417,7 +438,11 @@ export class KubernetesAdapter implements DeploymentAdapter {
   // The client's and the server's versions (`kubectl version -o json`).
   async versions(l: Located, signal?: AbortSignal): Promise<{ client: string | null; server: string } | Failure> {
     const v = await this.json(l, ['version'], { namespaced: false, signal });
-    if ('failed' in v) return v.failed.code === 'context_not_found' ? { code: 'context_not_found', reason: v.failed.detail, contexts: v.failed.contexts ?? null } : { code: 'cluster_unreachable', reason: v.failed.detail };
+    if ('failed' in v) {
+      if (v.failed.code === 'context_not_found') return { code: 'context_not_found', reason: v.failed.detail, contexts: v.failed.contexts ?? null };
+      if (v.failed.code !== null && v.failed.code.startsWith('credential_')) return { code: v.failed.code as FailureCode, reason: v.failed.detail, action: credentialState(this.rt.home, l.loc.kubeconfig).action };
+      return { code: 'cluster_unreachable', reason: v.failed.detail };
+    }
     const sv = isObj(v.ok.serverVersion) ? v.ok.serverVersion.gitVersion : null;
     const cv = isObj(v.ok.clientVersion) ? v.ok.clientVersion.gitVersion : null;
     if (typeof sv !== 'string') return { code: 'cluster_unreachable', reason: 'kubectl version read no server version' };
@@ -546,6 +571,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
     const u = await this.kubectl(l, ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'], { namespaced: false, signal });
     if (!u.ok) {
       if (u.code === 'forbidden') return { code: 'forbidden', reason: `reading the kube-system namespace (the cluster's identity) was refused: ${u.detail}` };
+      if (u.code !== null && u.code.startsWith('credential_')) return { code: u.code as FailureCode, reason: u.detail, action: credentialState(this.rt.home, l.loc.kubeconfig).action };
       return { code: 'cluster_unreachable', reason: `the cluster at ${server} was not reached: ${u.detail}` };
     }
     const id = u.stdout.trim();
@@ -1181,18 +1207,21 @@ export class KubernetesAdapter implements DeploymentAdapter {
       qualification_namespace_exists: null,
       permissions: [],
       cluster: null,
+      // The owner's ruling of 2026-10-29: namespace listing stays disabled;
+      // the namespaces are configured explicitly and each read by name.
       namespaces: null,
-      namespaces_refused: null,
+      namespaces_refused: NAMESPACES_EXPLICIT,
+      credential: credentialState(this.rt.home, content.location.kubeconfig),
       failure: null,
       at,
     };
     const pin = this.pinned(content.kubectl);
     if (pin !== null) return { ...answer, failure: { code: 'cluster_unreachable', reason: pin } };
-    if (heldSecret(content.location.kubeconfig) === null) return { ...answer, failure: { code: 'cluster_unreachable', reason: `the kubeconfig ${content.location.kubeconfig} is not held by this engine (register its file, POST /v1/setup/deploy-secrets, or name it with --secret-file at start)` } };
+    if (answer.credential.state !== 'ok' || heldSecret(content.location.kubeconfig) === null) return { ...answer, failure: credentialFailure(answer.credential) };
     answer.contexts = await this.contextsOf(l);
     if (answer.contexts !== null && !answer.contexts.includes(content.location.context)) return { ...answer, failure: { code: 'context_not_found', reason: contextMissing(l, answer.contexts), contexts: answer.contexts } };
     const v = await this.versions(l);
-    if ('code' in v) return { ...answer, failure: v };
+    if ('code' in v) return { ...answer, credential: credentialState(this.rt.home, content.location.kubeconfig), failure: v };
     answer.reachable = true;
     answer.server_version = v.server;
     answer.client_version = v.client;
@@ -1219,12 +1248,9 @@ export class KubernetesAdapter implements DeploymentAdapter {
     answer.namespace_exists = await exists(content.location.namespace);
     if (qns !== null) answer.qualification_namespace_exists = await exists(qns);
     for (const n of neededOf(content.location)) answer.permissions.push({ ...n, allowed: await this.canI(l, n.verb, n.resource, n.namespace) });
-    const list = await this.canI(l, 'list', 'namespaces', null);
-    if (list === true) {
-      const names = await this.kubectl(l, ['get', 'namespaces', '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}'], { namespaced: false });
-      if (names.ok) answer.namespaces = names.stdout.split('\n').map((x) => x.trim()).filter((x) => x !== '');
-      else answer.namespaces_refused = names.detail;
-    } else answer.namespaces_refused = list === false ? 'listing namespaces is not allowed for this identity (list namespaces): the everyday credential needs no namespace list; name the namespace' : 'whether namespaces may be listed could not be read';
+    // What the calls above learnt of the credential (rejected, or accepted).
+    answer.credential = credentialState(this.rt.home, content.location.kubeconfig);
+    if (answer.credential.state !== 'ok' && (answer.failure === null || answer.failure.code === 'cluster_unreachable')) answer.failure = credentialFailure(answer.credential);
     const refused = answer.permissions.filter((p) => p.allowed !== true);
     if (answer.failure === null && refused.length > 0) {
       answer.failure = { code: 'forbidden', reason: `the identity may not ${refused.map((p) => `${p.verb} ${p.resource} ${p.namespace === null ? '(cluster)' : `in ${p.namespace}`}${p.allowed === null ? ' (unread)' : ''}`).join(', ')}` };
@@ -1293,11 +1319,18 @@ export interface ConnectionAnswer {
   qualification_namespace_exists: boolean | null;
   permissions: { verb: string; resource: string; namespace: string | null; why: string; allowed: boolean | null }[];
   cluster: { server: string; ca_sha256: string; id: string } | null;
-  namespaces: string[] | null;
-  namespaces_refused: string | null;
+  // Always null: namespace listing is disabled (the owner's ruling of
+  // 2026-10-29); namespaces_refused says so in a sentence.
+  namespaces: null;
+  namespaces_refused: string;
+  // The location's deploy credential (deploy/credential-state.ts): its
+  // state, reason, action and the token's expiry; never a value.
+  credential: CredentialState;
   failure: Failure | null;
   at: string;
 }
+
+export const NAMESPACES_EXPLICIT = 'Namespaces are configured explicitly: the engine never lists namespaces (the owner\'s ruling of 2026-10-29). Name the deployment namespace and the qualification namespace; each is read by name only (get namespace <name>).';
 
 // `kubectl auth can-i` reads TYPE/NAME as an object's name: a subresource
 // is asked with --subresource (pods/log, pods/portforward), a named object

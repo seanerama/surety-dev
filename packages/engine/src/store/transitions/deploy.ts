@@ -64,6 +64,7 @@ import type { TreeAnswer } from '../../deploy/output-kind.js';
 import { bindTarget, confirmRequired, consumeConfirmation, outsideTarget, targetAnswer, targetBindingOf } from './deploy-target.js';
 import { recordDelegatedAction } from './delegation.js';
 import { recordRestoreEvaluation, restoreFacts, restoreOfAuthorization } from './restore.js';
+import { CREDENTIAL_STATES, type CredentialState, missingCredential } from '../../deploy/credential-state.js';
 
 type Db = Tx['db'];
 
@@ -4486,6 +4487,101 @@ export function recordClusterRead(tx: Tx, args: { environment: string; status?: 
   const next: ClusterRead = { at: tx.at, status: args.status === undefined ? (before?.status ?? null) : args.status, failure: args.failure };
   if (before && canonical({ ...before, at: null }) === canonical({ ...next, at: null })) return;
   tx.db.prepare('UPDATE "environments" SET "cluster_read" = ? WHERE "id" = ?').run(JSON.stringify(next), env.id);
+}
+
+// ---- a location's deploy credential (deploy/credential-state.ts) -----------------------------
+
+// The kubernetes environments whose current configuration names `ref` (or
+// every one, with no ref), with that reference.
+function kubeconfigEnvironments(db: Db, ref?: string): { env: EnvRow; ref: string }[] {
+  const envs = db.prepare(`SELECT * FROM "environments" WHERE "adapter" = 'kubernetes' AND "qualification_run" IS NULL ORDER BY rowid`).all() as EnvRow[];
+  const out: { env: EnvRow; ref: string }[] = [];
+  for (const env of envs) {
+    const c = currentConfig(db, env);
+    const k = c ? (configContent(c).location as { kubeconfig?: unknown } | undefined)?.kubeconfig : undefined;
+    if (typeof k === 'string' && (ref === undefined || k === ref)) out.push({ env, ref: k });
+  }
+  return out;
+}
+
+const credentialPayload = (a: Record<string, unknown>) => ({
+  ref: String(a.ref ?? ''),
+  state: CREDENTIAL_STATES.includes(a.state as never) ? a.state : 'missing',
+  path: typeof a.path === 'string' ? a.path : null,
+  source: typeof a.source === 'string' ? a.source : null,
+  reason: typeof a.reason === 'string' ? a.reason.slice(0, 600) : null,
+  action: typeof a.action === 'string' ? a.action.slice(0, 600) : null,
+  expires_at: typeof a.expires_at === 'string' ? a.expires_at : null,
+});
+
+// A call refused because its location's credential is not usable (or the
+// start that found it so): one event, its subject the environment when one
+// is named or names the reference, never a value. `environment`: an id or a
+// name of `project`.
+export function recordCredentialBlocked(tx: Tx, args: Record<string, unknown>): { recorded: number } {
+  const call = typeof args.call === 'string' ? args.call : 'unknown';
+  const payload = { ...credentialPayload(args), call };
+  const project = typeof args.project === 'string' ? args.project : null;
+  const named = typeof args.environment === 'string' ? args.environment : null;
+  const env = project !== null && named !== null ? environmentByName(tx.db, project, named) : named !== null ? getEnv(tx.db, named) : undefined;
+  if (env) {
+    tx.emit('deploy.credential_blocked', { project: env.project, environment: env.id }, payload);
+    return { recorded: 1 };
+  }
+  tx.emit('deploy.credential_blocked', project !== null ? { project } : {}, { ...payload, ...(named !== null ? { environment_name: named } : {}) });
+  return { recorded: 1 };
+}
+
+// At start: every kubernetes environment whose location's credential is
+// not usable, recorded blocked (`call: start`), and each registered
+// reference not usable that no environment names; the start goes on.
+// `states`: the main thread's credential states by reference (one not
+// there is missing).
+export function recordCredentialsAtStart(tx: Tx, args: { states: Record<string, CredentialState> }): { blocked: string[] } {
+  const states = args.states ?? {};
+  const blocked: string[] = [];
+  const named = new Set<string>();
+  for (const { env, ref } of kubeconfigEnvironments(tx.db)) {
+    named.add(ref);
+    const c = states[ref] ?? missingCredential(ref);
+    if (c.state === 'ok') continue;
+    tx.emit('deploy.credential_blocked', { project: env.project, environment: env.id }, { ...credentialPayload(c as unknown as Record<string, unknown>), call: 'start' });
+    blocked.push(env.id);
+  }
+  for (const [ref, c] of Object.entries(states)) {
+    if (named.has(ref) || c.state === 'ok') continue;
+    tx.emit('deploy.credential_blocked', {}, { ...credentialPayload(c as unknown as Record<string, unknown>), call: 'start' });
+    blocked.push(ref);
+  }
+  return { blocked };
+}
+
+// A kubeconfig registered by its file (POST /v1/setup/deploy-secrets): the
+// reference, path, format, context names and the credential's state; never
+// a byte of it.
+export function recordCredentialRegistered(tx: Tx, args: Record<string, unknown>): { environments: string[] } {
+  const ref = String(args.ref ?? '');
+  const contexts = Array.isArray(args.contexts) ? args.contexts.filter((c): c is string => typeof c === 'string').slice(0, 64) : null;
+  const envs = kubeconfigEnvironments(tx.db, ref).map((e) => e.env.id);
+  tx.emit('deploy.credential_registered', {}, { ...credentialPayload(args), format: typeof args.format === 'string' ? args.format : null, contexts, environments: envs });
+  return { environments: envs };
+}
+
+// The kubeconfig reference a configured environment's location names
+// (null when it is not kubernetes or has no configuration).
+export function kubeconfigRefOf(db: Db, environment: string): string | null {
+  const env = getEnv(db, environment);
+  if (!env || env.adapter !== 'kubernetes') return null;
+  const c = currentConfig(db, env);
+  const k = c ? (configContent(c).location as { kubeconfig?: unknown } | undefined)?.kubeconfig : undefined;
+  return typeof k === 'string' ? k : null;
+}
+
+// The status of an environment's current configuration (null with none).
+export function configStatusOf(db: Db, environment: string): string | null {
+  const env = getEnv(db, environment);
+  const c = env ? currentConfig(db, env) : undefined;
+  return c ? c.status : null;
 }
 
 // The workload of a kubernetes attempt read running by the adapter (its

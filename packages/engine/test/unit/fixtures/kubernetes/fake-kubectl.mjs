@@ -4,7 +4,8 @@
 // shebang naming the test's own node) in a directory of its own, beside
 //   scenario.json  what the "cluster" is and does (read at every call):
 //     clusters: { <server>: { uid, version, reachable, username,
-//                 denied: ["verb resource", ...] } }
+//                 denied: ["verb resource", ...], unauthorized } }
+//                 (unauthorized: every call reaching the server answers 401)
 //     client_version: what `kubectl version` says of the client (default
 //                  v1.36.6, the pinned kubectl's minor)
 //     namespaces: { <name>: <uid> }    (per cluster server: the same map)
@@ -117,6 +118,8 @@ if (rest[0] === 'config' && rest[1] === 'view') {
   process.exit(0);
 }
 if (cluster === null || cluster.reachable === false) fail(`Unable to connect to the server: dial tcp ${server.replace(/^https:\/\//, '')}: i/o timeout`);
+// A credential the server does not accept (an expired or revoked token): 401 on every call.
+if (cluster.unauthorized === true) fail('error: You must be logged in to the server (Unauthorized)');
 const denied = new Set(cluster.denied ?? []);
 const forbidden = (verb, resource, name = '') => fail(`Error from server (Forbidden): ${resource}${name ? ` "${name}"` : ''} is forbidden: User "${cluster.username ?? 'fake'}" cannot ${verb} resource "${resource}"`);
 

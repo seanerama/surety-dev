@@ -25,6 +25,15 @@ import { KUBECTL_SKEW_MAX, KubernetesAdapter, hostKubectl, skewReason, versionSk
 import { type KubernetesContent, checkKubectl, checkLocation, isKubernetes } from './kubernetes-config.js';
 import { tarGzOfManifest } from './tarball.js';
 import type { ManifestEntry } from './artifact.js';
+import { type CredentialCall, requireCredential } from '../setup/deploy-secrets.js';
+
+// A kubernetes location's credential checked before a call that uses it
+// (the owner's ruling of 2026-10-29: a missing or expired credential blocks
+// that location with an actionable explanation): refused credential_<state>
+// (409) with the action, the refusal recorded as deploy.credential_blocked.
+export function locationCredential(rt: Runtime, ref: string, call: CredentialCall, where: { project?: string | null; environment?: string | null } = {}): Promise<unknown> {
+  return requireCredential(rt.home, ref, call, (args) => rt.engine('deploy.credential_blocked', args), where);
+}
 
 // PUT /v1/projects/:p/environments/:e/config (D4 §3.2; Q5): the body is the
 // version's content. Validated, its secret references resolved to digests
@@ -41,6 +50,7 @@ export async function prepareConfig(rt: Runtime, project: string, name: string, 
   // Row M649: a start file and a runtime of different languages, refused
   // before anything is resolved or written.
   if (written) refuseLanguageMismatch(content, hostRuntimes());
+  if (isKubernetes(content)) await locationCredential(rt, content.location.kubeconfig, 'configure', { project, environment: name });
   const digests = secretDigests(rt.home, content);
   // A kubernetes location is bound to the cluster it reaches now (SHAPES.md
   // (kubernetes) §2), before the identity is computed, so the binding is
@@ -87,7 +97,7 @@ export const kubernetesOf = (rt: Runtime): KubernetesAdapter => rt.deploy?.kuber
 // (never the current context of any kubeconfig). A content that carries a
 // binding must name what is read (`location_mismatch` otherwise); one that
 // does not is given it.
-export async function bindLocation(rt: Runtime, content: KubernetesContent): Promise<KubernetesContent> {
+export async function bindLocation(rt: Runtime, content: KubernetesContent, call: CredentialCall = 'configure'): Promise<KubernetesContent> {
   const k = kubernetesOf(rt);
   const pin = k.pinned(content.kubectl);
   if (pin !== null) throw invalid('kubectl', `names ${pin}`);
@@ -102,6 +112,10 @@ export async function bindLocation(rt: Runtime, content: KubernetesContent): Pro
   }
   if (!('ok' in read)) {
     if (read.code === 'unbindable') throw new Refusal(422, 'config_invalid', `The configuration's location cannot be bound: ${read.reason}.`, 'Correct the location (its kubeconfig reference or context), then write the configuration again; no version was written.', { field: 'location.context' });
+    if (read.code.startsWith('credential_')) {
+      await rt.engine('deploy.credential_blocked', { ref: content.location.kubeconfig, state: read.code.slice('credential_'.length), path: null, source: null, reason: read.reason, action: read.action ?? null, expires_at: null, call, project: null, environment: null }).catch(() => undefined);
+      throw new Refusal(409, read.code, `The location ${content.location.name} cannot be bound: ${read.reason}.`, `${read.action ?? 'Register a new kubeconfig (POST /v1/setup/deploy-secrets).'} Then write the configuration again; no version was written.`, { field: 'location.kubeconfig', ref: content.location.kubeconfig, class: read.code });
+    }
     const what = read.code === 'forbidden' ? 'Grant the identity get on the kube-system namespace by name (the binding reads its UID; the proposed ClusterRole surety-namespace-reader), then write the configuration again.' : 'Make the cluster reachable from this host, then write the configuration again; no version was written.';
     throw new Refusal(409, read.code, `The location ${content.location.name} cannot be bound: ${read.reason}.`, what, { field: 'location', class: read.code });
   }
@@ -165,6 +179,7 @@ export async function connectionCheck(rt: Runtime, project: string, name: string
     }
     target = { location, kubectl };
   }
+  await locationCredential(rt, target.location.kubeconfig, 'connection_check', { project, environment: name });
   const answer = await kubernetesOf(rt).connectionCheck(target);
   return answer as unknown as Record<string, unknown>;
 }
@@ -369,6 +384,11 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
       candidate: body.candidate,
       environment: body.environment,
     });
+    // A kubernetes location whose credential is not usable is refused for
+    // that, with its action, before anything else of the request (and
+    // before what its absence also changed: a configuration whose recorded
+    // digest the held value no longer gives).
+    if (isKubernetes(facts.config.content)) await locationCredential(rt, (facts.config.content as KubernetesContent).location.kubeconfig, 'deploy', { project, environment: facts.environment });
     // D4 (DECISIONS item 57): outside the approved brief's target, the
     // owner's decision first (raised now, committed); the request sent again
     // with its preview_hash confirms it. Nothing is sealed before.

@@ -19,7 +19,8 @@ import { projectNotFound } from './transitions/project.js';
 import { effectiveVersion } from './transitions/protected.js';
 import { dispatchBlocker, heldByPlan, requalificationHold } from './transitions/runs.js';
 import { type EnvelopeHold, envelopeHold } from './transitions/envelope.js';
-import { type Automatic, DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, policyAutomatic, previewVerdict, readEnvironment } from './transitions/deploy.js';
+import { type Automatic, DESIGN_PREVIEW_ENV, configStatusOf, deployParts, journalEvents, kubeconfigRefOf, operationInFlight, policyAutomatic, previewVerdict, readEnvironment } from './transitions/deploy.js';
+import { type CredentialState, missingCredential } from '../deploy/credential-state.js';
 import { observedRead, readLogs } from './transitions/observe.js';
 import { projectOptions, projectPolicy } from './transitions/settings.js';
 import { HOLDING_STATUSES, OPEN_ITERATION_STATUSES, currentDeploymentRequest, currentIteration, prototypeBlocker } from './transitions/prototype.js';
@@ -731,7 +732,12 @@ function environmentRows(db: Db, project: string) {
 // The deployment compatibility a read serves, and the build's readiness to
 // deploy (deploy/compatibility.ts): unknown with the reason when the store
 // cannot be read for it, never a default.
-function deployFacts(db: Db, project: string, trees: TreeAnswer[]): { compatibility: Compatibility; complete: boolean | null; readiness: ReturnType<typeof readinessOf>['readiness']; now: ReadinessForNow } {
+// `credentials`: the deploy credentials' states the main thread read for
+// this read (setup/deploy-secrets.ts credentialStates); absent (a caller
+// that names none), no credential is judged.
+type Credentials = Record<string, CredentialState> | undefined;
+
+function deployFacts(db: Db, project: string, trees: TreeAnswer[], credentials?: Credentials): { compatibility: Compatibility; complete: boolean | null; readiness: ReturnType<typeof readinessOf>['readiness']; now: ReadinessForNow } {
   const at = nowIso();
   let compatibility: Compatibility;
   try {
@@ -758,7 +764,7 @@ function deployFacts(db: Db, project: string, trees: TreeAnswer[]): { compatibil
     complete,
     compatibility,
     serving,
-    () => (block = withAuthoring(db, project, compatibility, admissionBlock(db, project, compatibility, serving))),
+    () => (block = withAuthoring(db, project, compatibility, admissionBlock(db, project, compatibility, serving, credentials))),
     () => requestPath(db, project, compatibility, serving),
   );
   // Row M652: what the configured service's checks say is to be done next.
@@ -804,13 +810,42 @@ function automaticOf(db: Db, project: string, env: EnvironmentCompatibility | nu
 //   nothing here;
 // - the current candidate's checks still to run or running (refused
 //   CHECK_NOT_PASSED until they pass).
+// A kubernetes location's deploy credential not usable, or its
+// configuration `secrets_changed`, comes first (the owner's ruling of
+// 2026-10-29; `credential_unusable`, `config_secrets_changed`).
 // Unreadable facts are said so (`checks_unread`), never taken as none.
 // A static site in static mode whose serving check is neither present nor
 // proposed reads the required check missing (kind:post_deploy_serving),
 // never `ready` (M616 (e) amended, superseding the `ready` with
 // `serving_check_proposal` of the owner's ruling of 2026-10-29).
-function admissionBlock(db: Db, project: string, compatibility: Compatibility, serving: ServingCheck | null): AdmissionBlock | null {
+function admissionBlock(db: Db, project: string, compatibility: Compatibility, serving: ServingCheck | null, credentials?: Credentials): AdmissionBlock | null {
   const env = deploymentEnvironment(compatibility);
+  // The location's deploy credential not usable (the owner's ruling of
+  // 2026-10-29): a deployment would be refused credential_<state>.
+  if (env !== null && env.adapter === 'kubernetes') {
+    const ref = credentials !== undefined ? kubeconfigRefOf(db, env.environment) : null;
+    if (ref !== null) {
+      const c = credentials![ref] ?? missingCredential(ref);
+      if (c.state !== 'ok') {
+        return {
+          clause: `the location's deployment credential ${ref} is ${c.state} (${(c.reason ?? '').replace(/\.\s*$/, '')}): ${c.action ?? 'register it again'}`.replace(/\.\s*$/, ''),
+          decision: null,
+          blocker: { what: 'credential_unusable', subject: ref },
+          credential: c,
+        };
+      }
+    }
+    // A configuration whose recorded secret digests the held values no
+    // longer give (RV5; the kubeconfig registered again with another
+    // value): refused config_secrets_changed until written again.
+    if (configStatusOf(db, env.environment) === 'secrets_changed') {
+      return {
+        clause: `the configuration of ${env.name} records a secret value other than the one the engine holds now (secrets_changed): write it again, POST /v1/projects/${project}/environments/${env.name}/config/resolve-secrets`,
+        decision: null,
+        blocker: { what: 'config_secrets_changed', subject: null },
+      };
+    }
+  }
   const staticMode = compatibility.output_kind === 'static_site' && env?.mode === 'static';
   if (staticMode) {
     const pending = servingPendingBlock(serving);
@@ -1012,13 +1047,13 @@ function buildFact(db: Db, project: string, deploy: () => ReturnType<typeof depl
   }
 }
 
-function projectSummary(db: Db, project: string, trees: TreeAnswer[] = []) {
-  return projectRead(db, project, trees).summary;
+function projectSummary(db: Db, project: string, trees: TreeAnswer[] = [], credentials?: Credentials) {
+  return projectRead(db, project, trees, credentials).summary;
 }
 
-function projectRead(db: Db, project: string, trees: TreeAnswer[]) {
+function projectRead(db: Db, project: string, trees: TreeAnswer[], credentials?: Credentials) {
   let facts: ReturnType<typeof deployFacts> | null = null;
-  const deploy = () => (facts ??= deployFacts(db, project, trees));
+  const deploy = () => (facts ??= deployFacts(db, project, trees, credentials));
   const runs = executionRuns(db, project);
   const decisions = openDecisionCount(db, project);
   let now;
@@ -1071,18 +1106,18 @@ function projectRead(db: Db, project: string, trees: TreeAnswer[]) {
 // `trees`: the current candidates' trees the main thread read for this
 // read (deploy/compatibility-eval.ts treesForRead), when no current
 // evaluation records them.
-export function listProjects(db: Db, args: { trees?: TreeAnswer[] } = {}) {
+export function listProjects(db: Db, args: { trees?: TreeAnswer[]; credentials?: Record<string, CredentialState> } = {}) {
   const head = envelope(db);
   const ids = (db.prepare('SELECT "id" FROM "projects" ORDER BY rowid, "id"').all() as { id: string }[]).map((r) => r.id);
-  return { ...head, projects: ids.map((id) => projectSummary(db, id, args.trees ?? [])) };
+  return { ...head, projects: ids.map((id) => projectSummary(db, id, args.trees ?? [], args.credentials)) };
 }
 
 // GET /v1/projects/:p
-export function readProject(db: Db, args: { project: string; trees?: TreeAnswer[] }) {
+export function readProject(db: Db, args: { project: string; trees?: TreeAnswer[]; credentials?: Record<string, CredentialState> }) {
   mustProject(db, args.project);
   const head = envelope(db);
   const row = db.prepare('SELECT "id", "name", "tier", "paused", "registration_state" FROM "projects" WHERE "id" = ?').get(args.project) as Record<string, unknown>;
-  const read = projectRead(db, args.project, args.trees ?? []);
+  const read = projectRead(db, args.project, args.trees ?? [], args.credentials);
   const deploy = read.deploy();
   return {
     ...head,
@@ -1341,7 +1376,7 @@ export function readOperations(db: Db, args: { project: string }) {
 // the configuration in force beside what the running service was launched
 // with, the generation and the operation in flight, all as stored. A read:
 // no adapter call, no record written, no observation's age refreshed.
-export function readOneEnvironment(db: Db, args: { project: string; environment: string; trees?: TreeAnswer[] }) {
+export function readOneEnvironment(db: Db, args: { project: string; environment: string; trees?: TreeAnswer[]; credentials?: Record<string, CredentialState> }) {
   mustProject(db, args.project);
   const read = readEnvironment(db, args);
   // The deployment compatibility as the project read serves it, this
@@ -1356,7 +1391,12 @@ export function readOneEnvironment(db: Db, args: { project: string; environment:
   // The engine's file-serving check beside it, as the project read's entry
   // serves it (DECISIONS item 42; M626).
   const serving_check = servingCheckStatus(db, args.project, read.environment.id, compatibility.output_kind);
-  return { ...envelope(db), ...read, environment: { ...read.environment, serving_check, deployment_compatibility: { ...compatibility, environments: own }, restored: restoredOf(db, read.environment.id) } };
+  // A kubernetes location's deploy credential (the owner's ruling of
+  // 2026-10-29): its state, reason, action and the token's expiry, as the
+  // main thread read them for this read; null when none was given.
+  const ref = read.environment.adapter === 'kubernetes' ? kubeconfigRefOf(db, read.environment.id) : null;
+  const credential = ref === null || args.credentials === undefined ? null : (args.credentials[ref] ?? missingCredential(ref));
+  return { ...envelope(db), ...read, environment: { ...read.environment, ...(read.environment.adapter === 'kubernetes' ? { credential } : {}), serving_check, deployment_compatibility: { ...compatibility, environments: own }, restored: restoredOf(db, read.environment.id) } };
 }
 
 // GET /v1/projects/:p/environments/:e/logs (D4 §6.1, A.8; SEAM.md §294):

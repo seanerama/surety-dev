@@ -55,7 +55,7 @@ import { ensureFixtureProject } from '../trust/fixture.js';
 import { type Capability, type DeployCapability, type IdentityRead, type TargetExpectation, type TargetInventory, effectCall, readCall } from './adapter.js';
 import { KubernetesAdapter, hostKubectl, located } from './adapters/kubernetes.js';
 import { homeFreeBytes, sealArtifact } from './artifact.js';
-import { bindLocation } from './commands.js';
+import { bindLocation, locationCredential } from './commands.js';
 import { configIdentity, homeHash, secretDigests, validateConfig } from './config.js';
 import { type KubernetesContent, checkLocation } from './kubernetes-config.js';
 import { MANAGED_BY, apiPath, objectBase, objectsOf } from './kubernetes-objects.js';
@@ -126,6 +126,9 @@ export class KubernetesQualification {
       throw new Refusal(409, 'qualification_not_allowed', `The location ${given.name} names no qualification_namespace: the qualification runs only in a namespace the owner made for it, never in the deployment namespace, and the engine creates none.`, 'Make the qualification namespace and bind the everyday Role there (QUALIFICATION-BOOTSTRAP.md), name it in location.qualification_namespace, then ask again.', { location: given.name });
     }
     this.namespace = given.qualification_namespace;
+    // The location's credential usable (the owner's ruling of 2026-10-29):
+    // otherwise refused credential_<state> with its action, nothing made.
+    await locationCredential(this.rt, given.kubeconfig, 'qualify');
     const host = this.body.kubectl === undefined ? await hostKubectl(this.rt.home) : null;
     const kubectl = this.body.kubectl ?? (host?.path && host.sha256 ? { path: host.path, sha256: host.sha256 } : undefined);
     const content = validateConfig({
@@ -142,7 +145,7 @@ export class KubernetesQualification {
       identity_method: 'tree_digest',
     }) as KubernetesContent;
     secretDigests(this.rt.home, content);
-    const bound = await bindLocation(this.rt, content);
+    const bound = await bindLocation(this.rt, content, 'qualify');
     // The namespace is the owner's: it must exist; the engine never makes it.
     const ns = await this.k.kubectl(located(bound, null), ['get', 'namespace', this.namespace, '-o', 'jsonpath={.metadata.name}'], { namespaced: false });
     if (!ns.ok || ns.stdout.trim() !== this.namespace) {

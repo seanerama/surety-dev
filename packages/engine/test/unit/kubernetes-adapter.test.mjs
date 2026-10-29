@@ -334,12 +334,18 @@ test('the connection check: reachable with every permission; unreachable; forbid
   assert.ok(ok.permissions.every((p) => p.allowed === true));
   assert.deepEqual(ok.permissions.filter((p) => p.namespace === null).map((p) => `${p.verb} ${p.resource}`), ['get namespaces/kube-system', 'get namespaces/surety-alpha']);
   assert.ok(!ok.permissions.some((p) => /watch|events|secrets/.test(`${p.verb} ${p.resource}`) || (p.resource === 'pods' && p.verb === 'delete') || p.resource === 'namespaces'), 'no watch, events, secrets, pod deletion or namespace verbs');
-  assert.deepEqual(ok.namespaces, ['kube-system', 'default', 'surety-alpha']);
+  // The owner's ruling of 2026-10-29: namespace listing stays disabled; namespaces are configured explicitly.
+  assert.equal(ok.namespaces, null);
+  assert.match(ok.namespaces_refused, /^Namespaces are configured explicitly: the engine never lists namespaces/);
+  assert.ok(!f.calls().some((c) => (c.argv.includes('can-i') && c.argv.includes('list') && c.argv.includes('namespaces')) || (c.argv.includes('get') && c.argv[c.argv.indexOf('get') + 1] === 'namespaces')), 'no namespace is ever listed, nor whether it may be');
+  assert.ok(f.calls().some((c) => c.argv.includes('get') && c.argv[c.argv.indexOf('get') + 1] === 'namespace' && c.argv[c.argv.indexOf('get') + 2] === 'surety-alpha'), 'the configured namespace is read by name');
+  assert.equal(ok.credential.state, 'ok');
+  assert.deepEqual([ok.credential.ref, ok.credential.source, ok.credential.path, ok.credential.expires_at, ok.credential.expires_in_days], ['deploy/kube_alpha', 'secret_file_flag', null, null, null], 'a token that is not a JWT has no expiry read');
   assert.equal(ok.failure, null);
   assert.equal(ok.client_version, 'v1.36.6');
   assert.deepEqual(ok.version_skew, { client: 'v1.36.6', server: 'v1.36.5+k3s1', minor_versions: 0, supported: true });
   assert.deepEqual(ok.contexts, ['alpha-ctx', 'somewhere-else'], 'context names only');
-  assert.deepEqual(Object.keys(ok).sort(), ['at', 'client_version', 'cluster', 'contexts', 'failure', 'identity', 'namespace_exists', 'namespaces', 'namespaces_refused', 'permissions', 'qualification_namespace', 'qualification_namespace_exists', 'reachable', 'server_version', 'version_skew']);
+  assert.deepEqual(Object.keys(ok).sort(), ['at', 'client_version', 'cluster', 'contexts', 'credential', 'failure', 'identity', 'namespace_exists', 'namespaces', 'namespaces_refused', 'permissions', 'qualification_namespace', 'qualification_namespace_exists', 'reachable', 'server_version', 'version_skew']);
   assert.ok(!JSON.stringify(ok).includes('fake-token-not-a-credential'), 'no credential in the answer');
   f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'limited', denied: ['create deployments.apps', 'create pods/portforward', 'list namespaces'] } } });
   const no = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
@@ -347,7 +353,7 @@ test('the connection check: reachable with every permission; unreachable; forbid
   assert.match(no.failure.reason, /create deployments\.apps in surety-alpha/);
   assert.match(no.failure.reason, /create pods\/portforward in surety-alpha/);
   assert.equal(no.namespaces, null);
-  assert.match(no.namespaces_refused, /not allowed/);
+  assert.match(no.namespaces_refused, /configured explicitly/);
   f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: false } } });
   const down = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
   assert.equal(down.reachable, false);
@@ -751,4 +757,101 @@ test('the kubectl suggestions (the console\'s finding K2): each candidate by pat
   assert.ok(c.filter((x) => x.source === 'system_path').length <= 1);
   assert.deepEqual(await hostKubectl(home, tools), { path: pinned[0].path, sha256: pinned[0].sha256, version: 'v1.36.6' }, 'a location naming none is filled with the first');
   assert.match(KUBECTL_SKEW_RULE, /within 1 minor version of its cluster's server version/);
+});
+
+// ---- the owner's ruling of 2026-10-29: a missing or expired credential blocks the location -------
+
+const { credentialState, registerDeploySecret } = await import(join(dist, 'setup', 'deploy-secrets.js'));
+const { tokenExpiry, expiryFacts, ROTATE_WARNING_DAYS } = await import(join(dist, 'deploy', 'credential-state.js'));
+// A synthetic ServiceAccount-shaped JWT (unsigned; never a credential) whose payload carries `exp`.
+const jwt = (exp) => `${Buffer.from('{"alg":"RS256","kid":"synthetic"}').toString('base64url')}.${Buffer.from(JSON.stringify({ iss: 'synthetic', sub: 'system:serviceaccount:surety-alpha:surety-deployer', exp })).toString('base64url')}.c2lnbmF0dXJl`;
+const kubeconfigWith = (token) =>
+  JSON.stringify({
+    apiVersion: 'v1',
+    kind: 'Config',
+    clusters: [{ name: 'alpha', cluster: { server: SERVER, 'certificate-authority-data': CA.toString('base64') } }],
+    contexts: [{ name: 'alpha-ctx', context: { cluster: 'alpha', user: 'deployer' } }],
+    users: [{ name: 'deployer', user: { token } }],
+  });
+
+test('a token the API server rejects (401): the connection check says credential_rejected with the new-token action, every call after it says so, and registering the file again clears it', async (t) => {
+  const f = fixture(t);
+  assert.equal(failureCodeOf('error: You must be logged in to the server (Unauthorized)'), 'credential_rejected');
+  assert.equal(failureCodeOf('Error from server (Forbidden): pods is forbidden: User "system:anonymous" cannot list resource "pods"'), 'credential_rejected');
+  assert.equal(failureCodeOf('Error from server (Forbidden): pods is forbidden: User "surety-deployer" cannot list resource "pods"'), 'forbidden', 'a refused verb of a known identity stays forbidden');
+  f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'surety-deployer', unauthorized: true } } });
+  const chk = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
+  assert.equal(chk.reachable, false);
+  assert.equal(chk.failure.code, 'credential_rejected', JSON.stringify(chk.failure));
+  assert.match(chk.failure.action, /^Create a new token and register the file again: .*POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_alpha"/);
+  assert.equal(chk.credential.state, 'rejected');
+  assert.match(chk.credential.reason, /the API server rejected the credential at .*Unauthorized/);
+  assert.equal(credentialState(f.home, 'deploy/kube_alpha').state, 'rejected');
+  const b = await f.k.bound(f.loc);
+  assert.equal(b.code, 'credential_rejected', 'every call: the binding read says so');
+  const receipt = await f.k.deploy(f.cap(1), ac());
+  assert.equal(receipt.result, 'not_issued');
+  assert.equal(f.state().objects.length, 0, 'nothing was created');
+  // A second check is not run against the server: the state answers it.
+  const before = f.calls().length;
+  const again = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
+  assert.equal(again.failure.code, 'credential_rejected');
+  assert.equal(f.calls().length, before, 'no kubectl call while the credential is rejected');
+  // The owner registers a new kubeconfig file for the same reference: rejected no more.
+  f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'surety-deployer' } } });
+  const file = join(f.base, 'rotated.kubeconfig');
+  writeFileSync(file, kubeconfigWith('fresh-token-not-a-credential'), { mode: 0o600 });
+  const reg = registerDeploySecret(f.home, { ref: 'deploy/kube_alpha', path: file, format: 'kubeconfig' });
+  assert.equal(reg.secret.state, 'ok');
+  const ok = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
+  assert.equal(ok.failure, null, JSON.stringify(ok.failure));
+  assert.equal(ok.credential.state, 'ok');
+  assert.ok(!JSON.stringify([chk, again, ok, reg]).includes('fresh-token-not-a-credential') && !JSON.stringify([chk, again, ok]).includes('fake-token-not-a-credential'), 'never a token');
+});
+
+test('a ServiceAccount token past its exp: expired before any call, its expiry served (never the token or its claims); one under 14 days from expiry warns "rotate"; a token that is not a JWT has none', async (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  const past = jwt(Math.floor(now / 1000) - 3600);
+  holdSecret('deploy/kube_old', kubeconfigWith(past));
+  const loc = { ...f.content.location, kubeconfig: 'deploy/kube_old' };
+  const before = f.calls().length;
+  const chk = await f.k.connectionCheck({ location: loc, kubectl: f.content.kubectl });
+  assert.equal(chk.failure.code, 'credential_expired');
+  assert.equal(chk.credential.state, 'expired');
+  assert.match(chk.credential.reason, /^the token in the kubeconfig deploy\/kube_old expired at \d{4}-\d\d-\d\dT/);
+  assert.match(chk.credential.action, /^Create a new token and register the file again: .*--duration=/);
+  assert.equal(chk.credential.expires_at, new Date((Math.floor(now / 1000) - 3600) * 1000).toISOString());
+  assert.ok(chk.credential.expires_in_days < 0);
+  assert.equal(f.calls().length, before, 'an expired token is not sent to the server');
+  const text = JSON.stringify(chk);
+  assert.ok(!text.includes(past) && !text.includes(past.split('.')[1]) && !text.includes('system:serviceaccount'), 'neither the token nor its claims');
+  // Ten days and an hour left: ok, with the rotation warning.
+  const soon = Math.floor(now / 1000) + 10 * 86400 + 3600;
+  holdSecret('deploy/kube_soon', kubeconfigWith(jwt(soon)));
+  const c = credentialState(f.home, 'deploy/kube_soon', now);
+  assert.equal(c.state, 'ok');
+  assert.equal(c.expires_in_days, 10);
+  assert.match(c.warning, /^the token of deploy\/kube_soon expires in 10 days \(.*\): rotate it\./);
+  assert.match(c.action, /^Create a new token and register the file again/);
+  const sooner = await f.k.connectionCheck({ location: { ...loc, kubeconfig: 'deploy/kube_soon' }, kubectl: f.content.kubectl });
+  assert.equal(sooner.failure, null, JSON.stringify(sooner.failure));
+  assert.equal(sooner.credential.expires_in_days, 10);
+  assert.match(sooner.credential.warning, /rotate it/);
+  // Ninety days left: no warning.
+  assert.equal(expiryFacts('deploy/x', null, new Date(now + 90 * 86_400_000), now).warning, null);
+  assert.equal(ROTATE_WARNING_DAYS, 14);
+  assert.equal(tokenExpiry(kubeconfigWith('fake-token-not-a-credential')), null);
+  assert.equal(tokenExpiry('users:\n- name: a\n  user:\n    id-token: a.eyJleHAiOjF9.b\n'), null, 'an id-token is not the bearer token');
+  assert.equal(tokenExpiry(`users:\n- name: a\n  user:\n    token: ${jwt(1900000000)}\n`).toISOString(), new Date(1900000000 * 1000).toISOString(), 'YAML as JSON');
+});
+
+test('a kubeconfig the engine does not hold: the connection check names credential_missing and how to register it, and no call is made', async (t) => {
+  const f = fixture(t);
+  const before = f.calls().length;
+  const chk = await f.k.connectionCheck({ location: { ...f.content.location, kubeconfig: 'deploy/kube_never' }, kubectl: f.content.kubectl });
+  assert.equal(chk.failure.code, 'credential_missing');
+  assert.equal(chk.credential.state, 'missing');
+  assert.match(chk.credential.action, /^Register the kubeconfig: POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_never", "path": "<absolute path of the kubeconfig file, mode 600>", "format": "kubeconfig"\}\.$/);
+  assert.equal(f.calls().length, before);
 });

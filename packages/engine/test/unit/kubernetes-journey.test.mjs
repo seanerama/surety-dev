@@ -104,6 +104,10 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.ok(read.body.deferred.includes('image build') && read.body.deferred.includes('image publish (registry)'), JSON.stringify(read.body.deferred));
   assert.match(read.body.description, /^static-site Kubernetes preview: .*image build and publish are deferred$/);
   assert.equal(read.body.kubectl.supported_skew_minor_versions, 1);
+  // The owner's ruling of 2026-10-29: credential states and namespace listing disabled, said.
+  assert.deepEqual(read.body.credential.states, ['ok', 'missing', 'unreadable', 'expired', 'rejected']);
+  assert.equal(read.body.credential.rotate_warning_days, 14);
+  assert.match(read.body.namespaces, /^Namespaces are configured explicitly/);
   // The console's finding K2: every candidate with the version the engine read, and the skew rule.
   assert.ok(Array.isArray(read.body.kubectl_candidates));
   for (const c of read.body.kubectl_candidates) assert.deepEqual(Object.keys(c).sort(), ['path', 'sha256', 'source', 'version']);
@@ -152,7 +156,9 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   const written = await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {});
   assert.equal(written.status, 200, written.text);
   assert.equal(written.body.failure, null, written.text);
-  assert.deepEqual(written.body.namespaces, ['kube-system', 'surety-alpha', 'surety-qual']);
+  assert.equal(written.body.namespaces, null, 'namespace listing is disabled (the owner\'s ruling of 2026-10-29)');
+  assert.match(written.body.namespaces_refused, /^Namespaces are configured explicitly/);
+  assert.equal(written.body.credential.state, 'ok');
 
   // The location is bound to the cluster it reached at the write.
   const content = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "content" FROM "environment_configs" WHERE "id" = ?').get(ctx.config.id).content));
@@ -204,6 +210,8 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.equal(er.location.qualification_namespace, 'surety-qual');
   assert.deepEqual(er.location.kubectl, { path: pinned.path, sha256: pinned.sha256, version: 'v1.36.6' });
   assert.ok(!JSON.stringify(er).includes('fake-token'), 'nothing of the kubeconfig\'s content');
+  // The owner's ruling of 2026-10-29: the location's credential, its state served.
+  assert.deepEqual(er.credential, { state: 'ok', ref: 'deploy/kube_alpha', path: null, source: 'secret_file_flag', reason: null, action: null, expires_at: null, expires_in_days: null, warning: null });
 
   // The observation job (D4 §6.2): the workload read healthy through the
   // adapter's status and identity reads.
@@ -258,6 +266,59 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   const qcalls = readFileSync(join(bin, 'calls.jsonl'), 'utf8');
   assert.ok(!qcalls.includes('surety-qual-') && !/kind: Namespace/.test(qcalls) && !/"create","namespace/.test(qcalls), 'no namespace was made');
 
+  // The owner's ruling of 2026-10-29: a credential that is not usable blocks
+  // its location, with the action, never the engine and never silently.
+  const blockedEvents = () => withStore(fx.home, (db) => db.prepare(`SELECT "subject", "payload" FROM "events" WHERE "type" = 'deploy.credential_blocked' ORDER BY "seq"`).all().map((r) => ({ subject: JSON.parse(r.subject), ...JSON.parse(r.payload) })));
+  const none = await engine.post(`/v1/projects/${project}/environments/beta/connection-check`, { location: { kubeconfig: 'deploy/kube_none', context: 'alpha-ctx', namespace: 'surety-alpha' }, kubectl: pinned });
+  assertRefused(none, 409, 'credential_missing', 'a kubeconfig the engine does not hold');
+  assert.match(none.body.what_to_do, /^Register the kubeconfig: POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_none"/);
+  assertRefused(await engine.post('/v1/adapters/kubernetes/qualify', { location: { ...location, kubeconfig: 'deploy/kube_none', allow_qualification: true }, kubectl: pinned, images: IMAGES }), 409, 'credential_missing', 'a qualification without the credential');
+  assert.deepEqual(blockedEvents().map((e) => [e.ref, e.state, e.call]), [['deploy/kube_none', 'missing', 'connection_check'], ['deploy/kube_none', 'missing', 'qualify']]);
+  // The API server rejects the token (401): the check says so, then the location is blocked.
+  const sc401 = JSON.parse(readFileSync(join(bin, 'scenario.json'), 'utf8'));
+  sc401.clusters[SERVER].unauthorized = true;
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify(sc401));
+  const rej = await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {});
+  assert.equal(rej.status, 200, rej.text);
+  assert.equal(rej.body.failure.code, 'credential_rejected', rej.text);
+  assert.equal(rej.body.credential.state, 'rejected');
+  const blockedRead = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
+  assert.equal(blockedRead.credential.state, 'rejected');
+  assert.match(blockedRead.credential.action, /^Create a new token and register the file again/);
+  const readiness = (await engine.get(`/v1/projects/${project}`)).body.project.build.deploy_readiness;
+  if (readiness.state !== 'not_complete') {
+    assert.equal(readiness.state, 'blocked', JSON.stringify(readiness));
+    assert.match(readiness.reason, /deployment credential deploy\/kube_alpha is rejected/);
+    assert.equal(readiness.credential.state, 'rejected');
+  }
+  const refusedDeploy = await engine.post(`/v1/projects/${project}/deployments`, { candidate: ctx.candidate.id, environment: 'alpha' });
+  assertRefused(refusedDeploy, 409, 'credential_rejected', 'a deployment while the server rejects the credential');
+  assert.match(refusedDeploy.body.what_to_do, /^Create a new token and register the file again/);
+  assertRefused(await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {}), 409, 'credential_rejected', 'the check itself, until a new value is registered');
+  assert.deepEqual(blockedEvents().slice(2).map((e) => [e.ref, e.state, e.call, e.subject.environment ?? null]), [['deploy/kube_alpha', 'rejected', 'deploy', env], ['deploy/kube_alpha', 'rejected', 'connection_check', env]]);
+  assert.ok(!JSON.stringify(blockedEvents()).includes('fake-token'));
+  // Rotation: a new kubeconfig file registered for the same reference.
+  delete sc401.clusters[SERVER].unauthorized;
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify(sc401));
+  const rotated = join(fx.root, 'rotated.kubeconfig');
+  writeFileSync(rotated, readFileSync(kubeconfig, 'utf8').replace('fake-token', 'fake-token-rotated'), { mode: 0o600 });
+  const rereg = await engine.post('/v1/setup/deploy-secrets', { ref: 'deploy/kube_alpha', path: rotated, format: 'kubeconfig' });
+  assert.equal(rereg.status, 200, rereg.text);
+  assert.equal(rereg.body.secret.state, 'ok');
+  const registered = withStore(fx.home, (db) => db.prepare(`SELECT "payload" FROM "events" WHERE "type" = 'deploy.credential_registered' ORDER BY "seq"`).all().map((r) => JSON.parse(r.payload)));
+  assert.deepEqual(registered.map((r) => [r.ref, r.state, r.path, r.environments]), [['deploy/kube_yaml', 'ok', yamlConfig, []], ['deploy/kube_alpha', 'ok', rotated, [env]]]);
+  assert.ok(!JSON.stringify(registered).includes('fake-token'));
+  const rechecked = await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {});
+  assert.equal(rechecked.status, 200, rechecked.text);
+  assert.equal(rechecked.body.failure, null, rechecked.text);
+  // A changed kubeconfig is a changed configuration, said at once: written again by resolve-secrets.
+  const changedRead = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
+  assert.equal(changedRead.credential.state, 'ok');
+  assert.equal(changedRead.config.status, 'secrets_changed');
+  const resolved = await engine.post(`/v1/projects/${project}/environments/alpha/config/resolve-secrets`, {});
+  assert.ok([200, 201].includes(resolved.status), resolved.text);
+  assert.equal((await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment.config.status, 'current');
+
   // Teardown: our three objects gone; the foreign object and the namespace remain.
   const td = await engine.post(`/v1/projects/${project}/environments/alpha/teardown`, {});
   assert.equal(td.status, 202, td.text);
@@ -275,4 +336,22 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   }
   assert.ok(!calls.some((c) => c.argv.includes('delete') && c.argv.some((a) => /\/namespaces\/[^/]+$/.test(a))), 'the namespace is never deleted');
   assert.equal(existsSync(join(fx.home, 'run')) ? (await import('node:fs')).readdirSync(join(fx.home, 'run')).filter((n) => n.endsWith('.kubeconfig')).length : 0, 0, 'no kubeconfig file left');
+
+  // A registered file gone before a start: the engine starts all the same
+  // (the owner's ruling of 2026-10-29), records the credential blocked at
+  // the start, and says what to do; nothing stops.
+  const goneFile = join(fx.root, 'gone.kubeconfig');
+  writeFileSync(goneFile, readFileSync(yamlConfig, 'utf8'), { mode: 0o600 });
+  assert.equal((await engine.post('/v1/setup/deploy-secrets', { ref: 'deploy/kube_gone', path: goneFile, format: 'kubeconfig' })).status, 200);
+  await engine.stop();
+  (await import('node:fs')).rmSync(goneFile);
+  const again = await fx.start({ args: ['--secret-file', `deploy/kube_alpha=${kubeconfig}`] });
+  const health = await again.get('/v1/setup/deploy-secrets');
+  assert.equal(health.status, 200, health.text);
+  const gone = health.body.secrets.find((x) => x.ref === 'deploy/kube_gone');
+  assert.deepEqual([gone.loaded, gone.state], [false, 'missing']);
+  assert.match(gone.action, /^Put the kubeconfig file back at .*gone\.kubeconfig \(mode 600\) or write a new one, then register it again: POST \/v1\/setup\/deploy-secrets/);
+  const atStart = withStore(fx.home, (db) => db.prepare(`SELECT "subject", "payload" FROM "events" WHERE "type" = 'deploy.credential_blocked' ORDER BY "seq"`).all().map((r) => ({ subject: JSON.parse(r.subject), ...JSON.parse(r.payload) }))).filter((e) => e.call === 'start');
+  assert.deepEqual(atStart.map((e) => [e.ref, e.state, JSON.stringify(e.subject)]), [['deploy/kube_gone', 'missing', '{}']]);
+  assertRefused(await again.post(`/v1/projects/${project}/environments/beta/connection-check`, { location: { kubeconfig: 'deploy/kube_gone', context: 'alpha-ctx', namespace: 'surety-alpha' }, kubectl: pinned }), 409, 'credential_missing', 'the location of a gone file');
 });
