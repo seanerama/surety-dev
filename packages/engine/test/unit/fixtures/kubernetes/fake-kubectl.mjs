@@ -5,6 +5,8 @@
 //   scenario.json  what the "cluster" is and does (read at every call):
 //     clusters: { <server>: { uid, version, reachable, username,
 //                 denied: ["verb resource", ...] } }
+//     client_version: what `kubectl version` says of the client (default
+//                  v1.36.6, the pinned kubectl's minor)
 //     namespaces: { <name>: <uid> }    (per cluster server: the same map)
 //     rollout: "available" | "progressing" | "image_pull" | "deadline"
 //     apply_fails: null | "after_configmap" (the ConfigMap made, then the
@@ -19,10 +21,12 @@
 //                  replaced by <kubeconfig>), the kubeconfig file's mode, the
 //                  context and namespace, its standard input
 //
-// It REFUSES (exit 2) any call without `--kubeconfig=` and `--context=`, so
-// a test proves the adapter never relies on a current context; the
-// kubeconfig is read as JSON (kubectl reads JSON kubeconfigs) and its
-// `current-context` is never used.
+// It REFUSES (exit 2) any call without `--kubeconfig=` and `--context=`
+// (but `config get-contexts -o name`, which reads the file's context names
+// only and needs no context), so a test proves the adapter never relies on
+// a current context; the kubeconfig is read as JSON (kubectl reads JSON
+// kubeconfigs) or as YAML of kubectl's own shape, and its `current-context`
+// is never used.
 
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -71,17 +75,30 @@ const fail = (msg, code = 1) => {
   process.exit(code);
 };
 
+const CLIENT = scenario.client_version ?? 'v1.36.6';
 if (rest[0] === 'version' && rest.includes('--client')) {
-  out(`${JSON.stringify({ clientVersion: { gitVersion: 'v1.34.2-fake' } })}\n`);
+  out(`${JSON.stringify({ clientVersion: { gitVersion: CLIENT } })}\n`);
+  process.exit(0);
+}
+const loadKubeconfig = () => {
+  const text = readFileSync(kubeconfig, 'utf8');
+  try {
+    return JSON.parse(text);
+  } catch {
+    try {
+      return parseYaml(text)[0];
+    } catch {
+      return fail(`error: error loading config file "${kubeconfig}": neither JSON nor YAML`);
+    }
+  }
+};
+if (rest[0] === 'config' && rest[1] === 'get-contexts') {
+  if (!kubeconfig) fail('fake kubectl refuses: get-contexts names --kubeconfig=', 2);
+  out((loadKubeconfig().contexts ?? []).map((c) => `${c.name}\n`).join(''));
   process.exit(0);
 }
 if (!kubeconfig || !context) fail('fake kubectl refuses: every call must name --kubeconfig= and --context= (the current context is never used)', 2);
-let kc;
-try {
-  kc = JSON.parse(readFileSync(kubeconfig, 'utf8'));
-} catch {
-  fail(`error: error loading config file "${kubeconfig}": not JSON`);
-}
+const kc = loadKubeconfig();
 const ctx = (kc.contexts ?? []).find((c) => c.name === context);
 if (!ctx) fail(`error: context "${context}" does not exist`);
 const clusterEntry = (kc.clusters ?? []).find((c) => c.name === ctx.context.cluster);
@@ -122,7 +139,7 @@ const ns = scenario.namespaces ?? {};
 
 // ---- version, auth ----
 if (rest[0] === 'version') {
-  out(`${JSON.stringify({ clientVersion: { gitVersion: 'v1.34.2-fake' }, serverVersion: { gitVersion: cluster.version ?? 'v1.36.5+k3s1' } })}\n`);
+  out(`${JSON.stringify({ clientVersion: { gitVersion: CLIENT }, serverVersion: { gitVersion: cluster.version ?? 'v1.36.5+k3s1' } })}\n`);
   process.exit(0);
 }
 if (rest[0] === 'auth' && rest[1] === 'whoami') {
@@ -141,7 +158,7 @@ if (rest[0] === 'auth' && rest[1] === 'can-i') {
 
 // ---- namespaces ----
 if (rest[0] === 'get' && (rest[1] === 'namespace' || rest[1] === 'namespaces') && rest[2] && !rest[2].startsWith('-')) {
-  if (denied.has('get namespaces')) forbidden('get', 'namespaces', rest[2]);
+  if (denied.has('get namespaces') || denied.has(`get namespaces/${rest[2]}`)) forbidden('get', 'namespaces', rest[2]);
   const id = ns[rest[2]];
   if (id === undefined) fail(`Error from server (NotFound): namespaces "${rest[2]}" not found`);
   const o = rest[rest.indexOf('-o') + 1] ?? '';

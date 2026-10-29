@@ -21,7 +21,7 @@ import { hostRuntimes } from './host-runtimes.js';
 import { checkServingEntry, checkStaticEntry, servingSpec, staticSpec } from './static-site.js';
 import { type ServingProposal, prepareServingProposal } from './serving-install.js';
 import { confirmRequired } from '../store/transitions/deploy-target.js';
-import { KubernetesAdapter, hostKubectl } from './adapters/kubernetes.js';
+import { KUBECTL_SKEW_MAX, KubernetesAdapter, hostKubectl, skewReason, versionSkew } from './adapters/kubernetes.js';
 import { type KubernetesContent, checkKubectl, checkLocation, isKubernetes } from './kubernetes-config.js';
 import { tarGzOfManifest } from './tarball.js';
 import type { ManifestEntry } from './artifact.js';
@@ -91,10 +91,18 @@ export async function bindLocation(rt: Runtime, content: KubernetesContent): Pro
   const k = kubernetesOf(rt);
   const pin = k.pinned(content.kubectl);
   if (pin !== null) throw invalid('kubectl', `names ${pin}`);
-  const read = await k.readCluster({ config: null, content, loc: content.location, namespace: content.location.namespace });
+  const l = { config: null, content, loc: content.location, namespace: content.location.namespace };
+  const read = await k.readCluster(l);
+  if (!('ok' in read) && read.code === 'context_not_found') {
+    throw new Refusal(422, 'context_not_found', `The configuration's location names a context its kubeconfig does not hold: ${read.reason}.`, 'Name one of the kubeconfig\'s contexts in location.context (or register the kubeconfig that holds it), then write the configuration again; no version was written.', {
+      field: 'location.context',
+      context: content.location.context,
+      contexts: read.contexts ?? null,
+    });
+  }
   if (!('ok' in read)) {
     if (read.code === 'unbindable') throw new Refusal(422, 'config_invalid', `The configuration's location cannot be bound: ${read.reason}.`, 'Correct the location (its kubeconfig reference or context), then write the configuration again; no version was written.', { field: 'location.context' });
-    const what = read.code === 'forbidden' ? 'Grant the identity get on namespaces (the binding reads the kube-system namespace UID), then write the configuration again.' : 'Make the cluster reachable from this host, then write the configuration again; no version was written.';
+    const what = read.code === 'forbidden' ? 'Grant the identity get on the kube-system namespace by name (the binding reads its UID; the proposed ClusterRole surety-namespace-reader), then write the configuration again.' : 'Make the cluster reachable from this host, then write the configuration again; no version was written.';
     throw new Refusal(409, read.code, `The location ${content.location.name} cannot be bound: ${read.reason}.`, what, { field: 'location', class: read.code });
   }
   const given = content.location.cluster;
@@ -109,7 +117,24 @@ export async function bindLocation(rt: Runtime, content: KubernetesContent): Pro
       });
     }
   }
-  return { ...content, location: { ...content.location, cluster: read.ok } };
+  // The pinned kubectl's version, read from the binary, recorded with the
+  // pin; the location refused when it is outside the supported skew of the
+  // server it reaches (the owner's ruling of 2026-10-29: pin a compatible
+  // kubectl).
+  const v = await k.versions(l);
+  if ('code' in v) throw new Refusal(409, v.code, `The location ${content.location.name} cannot be bound: ${v.reason}.`, 'Make the cluster reachable from this host, then write the configuration again; no version was written.', { field: 'location', class: v.code });
+  if (v.client === null) throw invalid('kubectl', `names ${content.kubectl.path}, whose client version could not be read`);
+  if (content.kubectl.version !== undefined && content.kubectl.version !== v.client) throw invalid('kubectl.version', `is ${content.kubectl.version}, but the pinned binary says it is ${v.client}`);
+  const skew = versionSkew(v.client, v.server);
+  if (skew === null || skew > KUBECTL_SKEW_MAX) {
+    throw new Refusal(422, 'kubectl_version_skew', `The pinned kubectl cannot be used with this cluster: ${skew === null ? `the versions ${v.client} and ${v.server} could not be compared` : skewReason(v.client, v.server, skew)}.`, `Pin a kubectl of the server's minor version (${v.server}) or one either side, then write the configuration again; no version was written.`, {
+      field: 'kubectl',
+      client_version: v.client,
+      server_version: v.server,
+      skew: skew === null || !Number.isFinite(skew) ? null : skew,
+    });
+  }
+  return { ...content, kubectl: { ...content.kubectl, version: v.client }, location: { ...content.location, cluster: read.ok } };
 }
 
 // POST /v1/projects/:p/environments/:e/connection-check (SHAPES.md
@@ -122,7 +147,7 @@ export async function connectionCheck(rt: Runtime, project: string, name: string
   if (body !== undefined && body !== null && !isObject(body)) throw new Refusal(400, 'invalid_value', 'The request body must be a JSON object.', 'Send {} or {"location": {...}}.', { field: null });
   const b = (body ?? {}) as Record<string, unknown>;
   for (const k of Object.keys(b)) if (k !== 'location' && k !== 'kubectl') throw new Refusal(400, 'unknown_field', `"${k}" is not a field of this command.`, 'Send {} or {"location": {...}, "kubectl": {...}}.', { field: k });
-  let target: { location: KubernetesContent['location']; kubectl: { path: string; sha256: string } };
+  let target: { location: KubernetesContent['location']; kubectl: { path: string; sha256: string; version?: string } };
   if (b.location === undefined) {
     if (b.kubectl !== undefined) throw new Refusal(400, 'invalid_value', '"kubectl" is given only with "location".', 'Send {} or {"location": {...}, "kubectl": {...}}.', { field: 'kubectl' });
     const content = await rt.read<ConfigContent | null>('environment.config_content', { project, name });
@@ -131,7 +156,7 @@ export async function connectionCheck(rt: Runtime, project: string, name: string
   } else {
     const loc = isObject(b.location) ? { name: 'check', ...b.location } : b.location;
     const location = checkLocation(loc);
-    let kubectl: { path: string; sha256: string };
+    let kubectl: { path: string; sha256: string; version?: string };
     if (b.kubectl !== undefined) kubectl = checkKubectl(b.kubectl);
     else {
       const host = await hostKubectl(rt.home);

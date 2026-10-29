@@ -26,6 +26,10 @@ export interface AdapterCapabilities {
   default_mode: string;
   modes: Record<string, AdapterMode>;
   outputs: { kind: Exclude<OutputKind, 'unknown'>; hosted: boolean; downloadable?: boolean }[];
+  // What this release of the adapter is, when it is a first slice of it,
+  // and what it does not do yet (the owner's ruling of 2026-10-29).
+  label?: string;
+  deferred?: readonly string[];
 }
 
 export const ADAPTER_CAPABILITIES: Readonly<Record<string, AdapterCapabilities>> = Object.freeze({
@@ -42,13 +46,17 @@ export const ADAPTER_CAPABILITIES: Readonly<Record<string, AdapterCapabilities>>
   },
   // SHAPES.md (kubernetes) §1: static sites only in this release, served by
   // the engine's static server in a pod; a Node service needs an image
-  // build and a registry (not yet supported).
+  // build and a registry (deferred). The owner's ruling of 2026-10-29:
+  // "Label this first slice static-site Kubernetes preview, since image
+  // build/publish remains deferred."
   kubernetes: {
     default_mode: 'static',
     modes: {
-      static: { hosts: 'static_site', what: "serves the artifact's files with the engine's static server in a pod" },
+      static: { hosts: 'static_site', what: "serves the artifact's files with the engine's static server in a pod (a static-site Kubernetes preview; image build and publish are deferred)" },
     },
     outputs: [{ kind: 'static_site', hosted: true, downloadable: true }],
+    label: 'static-site Kubernetes preview',
+    deferred: Object.freeze(['image build', 'image publish (registry)', 'node services']),
   },
 });
 

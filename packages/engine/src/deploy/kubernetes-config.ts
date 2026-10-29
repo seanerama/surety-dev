@@ -4,8 +4,9 @@
 //
 //   { adapter: 'kubernetes', adapter_version, mode: 'static', targets: [one],
 //     location: { name, kubeconfig: 'deploy/<name>', context, namespace,
-//                 cluster?: { server, ca_sha256, id }, allow_qualification? },
-//     kubectl: { path, sha256 },
+//                 cluster?: { server, ca_sha256, id }, allow_qualification?,
+//                 qualification_namespace? },
+//     kubectl: { path, sha256, version? },
 //     images: { init: '<ref>@sha256:<hex>', runtime: '<ref>@sha256:<hex>' },
 //     node_selector?, resources?, port, static?, access: { method:
 //     'port_forward', local_port }, env?, secrets? (empty), check_secrets?,
@@ -51,7 +52,12 @@ export const RESOURCES_DEFAULT: Readonly<{ cpu: string; memory: string }> = Obje
 // ConfigMap holds at most 1 MiB, the server and the manifest beside it.
 export const ARTIFACT_MAX_DEFAULT = 921_600;
 export const ARTIFACT_MAX_LIMIT = 1_000_000;
-export const NODE_SERVICE_UNSUPPORTED = 'kubernetes hosts static sites in this release; a Node service needs an image build and registry, not yet supported';
+// What this slice of the adapter is (the owner's ruling of 2026-10-29: "Label
+// this first slice static-site Kubernetes preview, since image build/publish
+// remains deferred"): every place the adapter describes itself says so.
+export const KUBERNETES_SLICE = 'static-site Kubernetes preview';
+export const KUBERNETES_SLICE_TEXT = `${KUBERNETES_SLICE}: a static site served by the engine's static server in a pod, from pinned public images and the sealed artifact carried in a ConfigMap; image build and publish are deferred`;
+export const NODE_SERVICE_UNSUPPORTED = `kubernetes is a ${KUBERNETES_SLICE} in this release: it hosts static sites only; a Node service needs an image build and publish (registry), which are deferred`;
 
 export interface KubernetesLocation {
   name: string;
@@ -60,12 +66,16 @@ export interface KubernetesLocation {
   namespace: string;
   cluster?: { server: string; ca_sha256: string; id: string };
   allow_qualification?: boolean;
+  // The namespace the owner made for the adapter qualification (QUALIFICATION-
+  // BOOTSTRAP.md): the qualification acts there, never in `namespace`, and
+  // never creates or deletes a namespace.
+  qualification_namespace?: string;
 }
 
 export interface KubernetesContent extends ConfigContent {
   adapter: 'kubernetes';
   location: KubernetesLocation;
-  kubectl: { path: string; sha256: string };
+  kubectl: { path: string; sha256: string; version?: string };
   images: { init: string; runtime: string };
   node_selector: Record<string, string>;
   resources: { cpu: string; memory: string };
@@ -102,7 +112,7 @@ export function checkImage(field: string, v: unknown): string {
 // The location's fields, one string split: a lone string literal naming the
 // binding field would read, to M74's lexical inspection, as Node's process
 // module of that name (test/acceptance/harness/launch-lint.mjs).
-const LOCATION_FIELDS = 'name kubeconfig context namespace cluster allow_qualification'.split(' ');
+const LOCATION_FIELDS = 'name kubeconfig context namespace cluster allow_qualification qualification_namespace'.split(' ');
 
 export function checkLocation(v: unknown, field = 'location'): KubernetesLocation {
   if (!isObject(v)) throw invalid(field, 'must be {"name", "kubeconfig": "deploy/<name>", "context", "namespace"}');
@@ -132,14 +142,33 @@ export function checkLocation(v: unknown, field = 'location'): KubernetesLocatio
     if (typeof v.allow_qualification !== 'boolean') throw invalid(`${field}.allow_qualification`, 'must be true or false');
     out.allow_qualification = v.allow_qualification;
   }
+  if (v.qualification_namespace !== undefined) {
+    if (typeof v.qualification_namespace !== 'string' || !NAMESPACE.test(v.qualification_namespace)) throw invalid(`${field}.qualification_namespace`, 'must be a namespace name (a DNS-1123 label): the namespace the owner made for the adapter qualification');
+    if (v.qualification_namespace === v.namespace) throw invalid(`${field}.qualification_namespace`, 'must not be the deployment namespace: the qualification acts in a namespace of its own');
+    out.qualification_namespace = v.qualification_namespace;
+  }
   return out;
 }
 
-export function checkKubectl(v: unknown): { path: string; sha256: string } {
-  if (!isObject(v) || typeof v.path !== 'string' || !v.path.startsWith('/') || v.path.includes('\0') || typeof v.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(v.sha256) || Object.keys(v).some((k) => k !== 'path' && k !== 'sha256')) {
-    throw invalid('kubectl', 'must be {"path": <absolute path>, "sha256": <64 lower-case hex>}');
+// A kubectl version as `kubectl version` prints it (v1.36.6, v1.36.5+k3s1).
+export const KUBECTL_VERSION = /^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,4}(?:[-+][0-9A-Za-z.+-]{1,64})?$/;
+
+// The pinned kubectl: its path and SHA-256, and its client version, which
+// the engine reads from the binary at the write (a carried one must agree).
+export function checkKubectl(v: unknown): { path: string; sha256: string; version?: string } {
+  if (
+    !isObject(v) ||
+    typeof v.path !== 'string' ||
+    !v.path.startsWith('/') ||
+    v.path.includes('\0') ||
+    typeof v.sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(v.sha256) ||
+    (v.version !== undefined && (typeof v.version !== 'string' || !KUBECTL_VERSION.test(v.version))) ||
+    Object.keys(v).some((k) => k !== 'path' && k !== 'sha256' && k !== 'version')
+  ) {
+    throw invalid('kubectl', 'must be {"path": <absolute path>, "sha256": <64 lower-case hex>, "version"?: <its client version, e.g. v1.36.6>}');
   }
-  return { path: v.path, sha256: v.sha256 };
+  return { path: v.path, sha256: v.sha256, ...(typeof v.version === 'string' ? { version: v.version } : {}) };
 }
 
 export function checkImages(v: unknown): { init: string; runtime: string } {

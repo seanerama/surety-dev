@@ -23,7 +23,7 @@ import { gunzipSync } from 'node:zlib';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = join(root, 'dist');
-const { KubernetesAdapter, located, rolloutOf, failureCodeOf, kubeconfigText, META_TEMPLATE } = await import(join(dist, 'deploy', 'adapters', 'kubernetes.js'));
+const { KubernetesAdapter, located, rolloutOf, failureCodeOf, kubeconfigText, versionSkew, neededOf, META_TEMPLATE } = await import(join(dist, 'deploy', 'adapters', 'kubernetes.js'));
 const { validateConfig } = await import(join(dist, 'deploy', 'config.js'));
 const { objectsOf, objectBase, parseObject, ownObject, manifestsOf, toYaml, kubernetesStart } = await import(join(dist, 'deploy', 'kubernetes-objects.js'));
 const { tarGzOfManifest, tarOfManifest } = await import(join(dist, 'deploy', 'tarball.js'));
@@ -154,6 +154,11 @@ const kcFiles = (home) => (existsSync(join(home, 'run')) ? readdirSync(join(home
 const everyCallNamed = (calls) => {
   for (const c of calls) {
     if (c.argv.includes('--client')) continue;
+    // The context names of the kubeconfig, read from the file only: no context is used.
+    if (c.argv.includes('get-contexts')) {
+      assert.ok(c.argv.includes('--kubeconfig=<kubeconfig>') && c.kubeconfig_mode === '600', `get-contexts reads the call's 0600 file: ${c.argv.join(' ')}`);
+      continue;
+    }
     assert.ok(c.argv.includes('--kubeconfig=<kubeconfig>'), `--kubeconfig on ${c.argv.join(' ')}`);
     assert.ok(c.argv.includes('--context=alpha-ctx'), `--context on ${c.argv.join(' ')}`);
     assert.equal(c.kubeconfig_mode, '600', 'the kubeconfig file is 0600 for the call');
@@ -324,15 +329,23 @@ test('the connection check: reachable with every permission; unreachable; forbid
   assert.deepEqual(ok.identity, { username: 'surety-deployer' });
   assert.equal(ok.namespace_exists, true);
   assert.deepEqual(ok.cluster, { server: SERVER, ca_sha256: sha(CA), id: KS_UID });
-  assert.ok(ok.permissions.length >= 19 && ok.permissions.every((p) => p.allowed === true));
+  // Exactly the everyday verbs: two cluster-scoped reads by name, nineteen in the namespace.
+  assert.equal(ok.permissions.length, 21);
+  assert.ok(ok.permissions.every((p) => p.allowed === true));
+  assert.deepEqual(ok.permissions.filter((p) => p.namespace === null).map((p) => `${p.verb} ${p.resource}`), ['get namespaces/kube-system', 'get namespaces/surety-alpha']);
+  assert.ok(!ok.permissions.some((p) => /watch|events|secrets/.test(`${p.verb} ${p.resource}`) || (p.resource === 'pods' && p.verb === 'delete') || p.resource === 'namespaces'), 'no watch, events, secrets, pod deletion or namespace verbs');
   assert.deepEqual(ok.namespaces, ['kube-system', 'default', 'surety-alpha']);
   assert.equal(ok.failure, null);
-  assert.deepEqual(Object.keys(ok).sort(), ['at', 'cluster', 'failure', 'identity', 'namespace_exists', 'namespaces', 'namespaces_refused', 'permissions', 'reachable', 'server_version']);
+  assert.equal(ok.client_version, 'v1.36.6');
+  assert.deepEqual(ok.version_skew, { client: 'v1.36.6', server: 'v1.36.5+k3s1', minor_versions: 0, supported: true });
+  assert.deepEqual(ok.contexts, ['alpha-ctx', 'somewhere-else'], 'context names only');
+  assert.deepEqual(Object.keys(ok).sort(), ['at', 'client_version', 'cluster', 'contexts', 'failure', 'identity', 'namespace_exists', 'namespaces', 'namespaces_refused', 'permissions', 'qualification_namespace', 'qualification_namespace_exists', 'reachable', 'server_version', 'version_skew']);
+  assert.ok(!JSON.stringify(ok).includes('fake-token-not-a-credential'), 'no credential in the answer');
   f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'limited', denied: ['create deployments.apps', 'create pods/portforward', 'list namespaces'] } } });
   const no = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
   assert.equal(no.failure.code, 'forbidden');
-  assert.match(no.failure.reason, /create deployments\.apps/);
-  assert.match(no.failure.reason, /create pods\/portforward/);
+  assert.match(no.failure.reason, /create deployments\.apps in surety-alpha/);
+  assert.match(no.failure.reason, /create pods\/portforward in surety-alpha/);
   assert.equal(no.namespaces, null);
   assert.match(no.namespaces_refused, /not allowed/);
   f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: false } } });
@@ -636,3 +649,79 @@ test('judgeKubernetesReconcile: absent, partial, unknown while progressing, conf
 });
 
 void META_TEMPLATE;
+
+
+// ---- the owner's rulings of 2026-10-29: least privilege, the context, the kubectl pin ------------
+
+test('the everyday permissions are exactly what the operations use; a location naming a qualification namespace is checked there too, with the same verbs and no namespace verb', async (t) => {
+  const f = fixture(t, { namespaces: { 'kube-system': KS_UID, 'surety-alpha': 'a1a1a1a1-0000-0000-0000-000000000000', 'surety-qual': 'b2b2b2b2-0000-0000-0000-000000000000' } });
+  const loc = { ...f.content.location, qualification_namespace: 'surety-qual' };
+  const needed = neededOf(loc);
+  assert.equal(needed.length, 2 + 19 + 1 + 19);
+  assert.deepEqual([...new Set(needed.map((n) => n.verb))].sort(), ['create', 'delete', 'get', 'list', 'patch']);
+  assert.ok(!needed.some((n) => n.resource === 'namespaces' || (n.resource.startsWith('namespaces/') && n.verb !== 'get')), 'namespaces: get by name only');
+  const ok = await f.k.connectionCheck({ location: loc, kubectl: f.content.kubectl });
+  assert.equal(ok.failure, null, JSON.stringify(ok.failure));
+  assert.equal(ok.qualification_namespace, 'surety-qual');
+  assert.equal(ok.qualification_namespace_exists, true);
+  assert.equal(ok.permissions.filter((p) => p.namespace === 'surety-qual').length, 19);
+  // The namespace reader refused for kube-system: forbidden, naming that read.
+  f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'scoped', denied: ['get namespaces/kube-system', 'list namespaces'] } } });
+  const no = await f.k.connectionCheck({ location: loc, kubectl: f.content.kubectl });
+  assert.equal(no.failure.code, 'forbidden', JSON.stringify(no.failure));
+  assert.match(no.failure.reason, /get namespaces\/kube-system \(cluster\)/);
+  assert.equal(no.namespaces, null);
+  // A qualification namespace the owner has not made: said, never created.
+  f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'scoped', denied: [] } }, namespaces: { 'kube-system': KS_UID, 'surety-alpha': 'a1a1a1a1-0000-0000-0000-000000000000' } });
+  const missing = await f.k.connectionCheck({ location: loc, kubectl: f.content.kubectl });
+  assert.equal(missing.qualification_namespace_exists, false);
+  assert.equal(missing.failure.code, 'forbidden');
+  assert.match(missing.failure.reason, /qualification namespace surety-qual does not exist; the engine never creates it/);
+  assert.ok(!f.calls().some((c) => ['apply', 'delete', 'create', 'patch'].includes(c.argv.find((a) => !a.startsWith('--')))), 'the checks wrote nothing');
+});
+
+test('a context the kubeconfig does not hold is context_not_found, naming its contexts (names only), at the check and on every call; nothing is issued', async (t) => {
+  const f = fixture(t);
+  const loc = { ...f.content.location, context: 'mini-k3s' };
+  const chk = await f.k.connectionCheck({ location: loc, kubectl: f.content.kubectl });
+  assert.equal(chk.failure.code, 'context_not_found');
+  assert.deepEqual(chk.failure.contexts, ['alpha-ctx', 'somewhere-else']);
+  assert.match(chk.failure.reason, /holds no context "mini-k3s"; its contexts are "alpha-ctx", "somewhere-else"/);
+  assert.ok(!chk.failure.reason.includes(SERVER) && !chk.failure.reason.includes('fake-token'), 'no cluster or user data in the refusal');
+  const l = located({ ...f.content, location: loc }, 'envc_1');
+  const b = await f.k.bound(l);
+  assert.equal(b.code, 'context_not_found');
+  const c = await f.k.kubectl(l, ['get', 'pods']);
+  assert.equal(c.code, 'context_not_found', 'any call');
+  assert.deepEqual(c.contexts, ['alpha-ctx', 'somewhere-else']);
+  // A deploy against such a location issues nothing.
+  f.reads['deploy.kubernetes_target'] = () => ({ environment: ENV, project: 'proj_x', adapter: 'kubernetes', current: 'envc_1', running: null, current_generation: null, units: {}, configs: { envc_1: { ...f.content, location: loc } } });
+  const receipt = await f.k.deploy(f.cap(1), ac());
+  assert.equal(receipt.result, 'not_issued');
+  assert.equal(receipt.steps[0].step, 'context_not_found');
+  assert.equal(f.state().objects.length, 0);
+  assert.equal(failureCodeOf('error: context "x" does not exist'), 'context_not_found');
+  assert.equal(failureCodeOf('Error in configuration: context was not found for specified context: x'), 'context_not_found');
+  assert.equal(failureCodeOf('error: cannot locate context x'), 'context_not_found');
+});
+
+test('the pinned kubectl within one minor version of its server: a v1.34 client against a v1.36 server is kubectl_version_skew at the check and before every call acts', async (t) => {
+  assert.equal(versionSkew('v1.36.6', 'v1.36.5+k3s1'), 0);
+  assert.equal(versionSkew('v1.35.0', 'v1.36.5+k3s1'), 1);
+  assert.equal(versionSkew('v1.34.2', 'v1.36.5+k3s1'), 2);
+  assert.equal(versionSkew('v2.0.0', 'v1.36.5'), Number.POSITIVE_INFINITY);
+  assert.equal(versionSkew(null, 'v1.36.5'), null);
+  const f = fixture(t, { client_version: 'v1.34.2' });
+  const chk = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
+  assert.equal(chk.reachable, true);
+  assert.equal(chk.failure.code, 'kubectl_version_skew');
+  assert.deepEqual(chk.version_skew, { client: 'v1.34.2', server: 'v1.36.5+k3s1', minor_versions: 2, supported: false });
+  assert.match(chk.failure.reason, /kubectl v1\.34\.2 is 2 minor versions from the server v1\.36\.5\+k3s1/);
+  const b = await f.k.bound(f.loc);
+  assert.equal(b.code, 'kubectl_version_skew');
+  const receipt = await f.k.deploy(f.cap(1), ac());
+  assert.equal(receipt.result, 'not_issued');
+  assert.equal(f.state().objects.length, 0, 'nothing was created');
+  f.setScenario({ client_version: 'v1.35.9' });
+  assert.equal(await f.k.bound(f.loc), null, 'one minor version apart is supported');
+});

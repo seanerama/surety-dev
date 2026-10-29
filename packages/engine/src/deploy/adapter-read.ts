@@ -21,8 +21,8 @@ import { SERVING_COMMAND, SERVING_DESCRIPTION, SERVING_KIND } from '../checks/sc
 import { SERVING_STATEMENT } from '../store/transitions/serving.js';
 import { servedRuntimes } from './host-runtimes.js';
 import { serviceFilesystem } from './service-profile.js';
-import { hostKubectl } from './adapters/kubernetes.js';
-import { ARTIFACT_MAX_DEFAULT, NODE_SELECTOR_DEFAULT, RESOURCES_DEFAULT } from './kubernetes-config.js';
+import { KUBECTL_SKEW_MAX, hostKubectl } from './adapters/kubernetes.js';
+import { ARTIFACT_MAX_DEFAULT, KUBERNETES_SLICE_TEXT, NODE_SELECTOR_DEFAULT, RESOURCES_DEFAULT } from './kubernetes-config.js';
 
 // The outputs local_service hosts, and those the engine also packages: the
 // adapter capabilities table's (deploy/capabilities.ts), the one source the
@@ -43,11 +43,22 @@ export async function adapterRead(rt: Runtime, adapter: string): Promise<Record<
     const v = rt.config.values as unknown as Record<string, unknown>;
     const init = typeof v.kubernetes_image_init === 'string' ? v.kubernetes_image_init : null;
     const runtime = typeof v.kubernetes_image_runtime === 'string' ? v.kubernetes_image_runtime : null;
+    const caps = ADAPTER_CAPABILITIES[adapter];
     return {
       adapter,
       adapter_version: adapterVersion(adapter),
+      // The owner's ruling of 2026-10-29: this slice is a static-site
+      // Kubernetes preview; image build and publish are deferred.
+      label: caps?.label ?? null,
+      description: KUBERNETES_SLICE_TEXT,
+      deferred: [...(caps?.deferred ?? [])],
       qualification,
-      kubectl: await hostKubectl(rt.home),
+      // The kubectl found on this host's system path (a suggestion only: a
+      // location pins its own by path and SHA-256, and its version must be
+      // within one minor version of the cluster's, kubectl_version_skew).
+      kubectl: { ...(await hostKubectl(rt.home)), supported_skew_minor_versions: KUBECTL_SKEW_MAX },
+      // What a location names for its credential and its qualification.
+      credential: { kubeconfig: 'deploy/<name>', register: 'POST /v1/setup/deploy-secrets {"ref": "deploy/<name>", "path": <a kubeconfig file, mode 0600, owned by the engine user>, "format": "kubeconfig"}', qualification: 'location.qualification_namespace: a namespace the owner made; the same everyday credential, no namespace verbs' },
       modes: modesOf(adapter) ?? [],
       static: { server: { path: server.path, sha256: server.sha256 }, entry_default: STATIC_ENTRY_DEFAULT },
       outputs: (ADAPTER_CAPABILITIES[adapter]?.outputs ?? []).map((o) => ({ ...o })),

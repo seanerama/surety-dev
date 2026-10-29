@@ -2,10 +2,18 @@
 // §1): `POST /v1/adapters/kubernetes/qualify {location, kubectl, images,
 // node_selector?, resources?}`, by the operator's command only. It mutates
 // the cluster, so it is refused `qualification_not_allowed` unless the
-// location says `allow_qualification: true` (the owner's word), and it acts
-// only in a disposable namespace of its own, `surety-qual-<12 hex>`, made
-// for the run (labelled with it) and deleted at its end, by name and UID,
-// only while it carries the run's label.
+// location says `allow_qualification: true` (the owner's word) and names
+// `qualification_namespace`, a namespace THE OWNER made for it
+// (QUALIFICATION-BOOTSTRAP.md; the owner's ruling of 2026-10-29: "Prepare a
+// separate qualification bootstrap procedure without broadening the
+// everyday deployment credential"). The run uses the location's everyday
+// credential, bound there by a second RoleBinding of the same Role: it
+// creates no namespace and deletes none, and no verb beyond the everyday
+// ones is used. In that namespace it makes only labelled objects (its
+// environment's generations, and one object of its own, `surety-qual-
+// foreign-<hex>`, labelled with the run, which teardown must leave) and
+// deletes exactly them: the environment's by its teardown, the run's own
+// object at its end, by name and UID, only while it carries the run's label.
 //
 // D4 §2.6's nine cases, through the same attempt, frozen intent, capability
 // check (`effectCall`), reconcile reads, observation and teardown as any
@@ -20,7 +28,8 @@
 //   late_launcher     (kubernetes: a late effect) a capability whose operation
 //                     ended is refused before any call, nothing made (control:
 //                     a current capability was accepted)
-//   out_of_band       the running pod deleted by hand (owned, by UID): the
+//   out_of_band       the running pod replaced by hand (a restart patched onto
+//                     its Deployment's pod template, an everyday verb): the
 //                     observation records the restart (control: none before)
 //   unreadable        the cluster unreachable: every read unknown, never
 //                     empty (control: the same reads complete)
@@ -49,7 +58,7 @@ import { homeFreeBytes, sealArtifact } from './artifact.js';
 import { bindLocation } from './commands.js';
 import { configIdentity, homeHash, secretDigests, validateConfig } from './config.js';
 import { type KubernetesContent, checkLocation } from './kubernetes-config.js';
-import { MANAGED_BY, objectBase, objectsOf } from './kubernetes-objects.js';
+import { MANAGED_BY, apiPath, objectBase, objectsOf } from './kubernetes-objects.js';
 import { adapterVersion } from './qualification.js';
 import { ADAPTER_QUALIFICATION_CASES, type AdapterQualificationCase, type CaseResult } from './qualify-cases.js';
 import type { ReleaseOperator } from './release-operator.js';
@@ -79,14 +88,15 @@ export class KubernetesQualification {
   private env = '';
   private prefix = '';
   private project = '';
-  private namespace = `surety-qual-${randomBytes(6).toString('hex')}`;
+  private namespace = '';
+  private readonly foreign = `surety-qual-foreign-${randomBytes(6).toString('hex')}`;
   private content: KubernetesContent | null = null;
   private artifacts: { A: { digest: string; path: string; manifest: unknown[] }; B: { digest: string; path: string; manifest: unknown[] } } | null = null;
   private lastApplied: { operation: string; attempt: string; generation: number } | null = null;
   private acceptedCapability = false;
   private readonly identityReads: { case: string; duration_ms: number; match: string; generation: unknown }[] = [];
   private readonly started = mono();
-  private namespaceMade = false;
+  private foreignMade = false;
 
   constructor(
     private readonly rt: Runtime,
@@ -103,21 +113,26 @@ export class KubernetesQualification {
     return this.ro.kubernetes;
   }
 
-  // The run's content: the owner's location (allow_qualification required),
-  // its namespace replaced by the run's own, bound to its cluster.
+  // The run's content: the owner's location (allow_qualification and
+  // qualification_namespace required), acting in the qualification
+  // namespace with the location's own credential, bound to its cluster.
   private async prepare(): Promise<KubernetesContent> {
     const loc = this.body.location;
     const given = checkLocation(typeof loc === 'object' && loc !== null ? { name: 'qualify', namespace: 'placeholder', ...(loc as Record<string, unknown>) } : loc);
     if (given.allow_qualification !== true) {
-      throw new Refusal(409, 'qualification_not_allowed', `The location ${given.name} does not allow an adapter qualification: it creates and deletes a namespace and objects in the cluster.`, 'Set "allow_qualification": true in the location to allow it (the owner\'s decision), then ask again.', { location: given.name });
+      throw new Refusal(409, 'qualification_not_allowed', `The location ${given.name} does not allow an adapter qualification: it creates and deletes objects in the cluster.`, 'Set "allow_qualification": true in the location to allow it (the owner\'s decision), then ask again.', { location: given.name });
     }
+    if (given.qualification_namespace === undefined) {
+      throw new Refusal(409, 'qualification_not_allowed', `The location ${given.name} names no qualification_namespace: the qualification runs only in a namespace the owner made for it, never in the deployment namespace, and the engine creates none.`, 'Make the qualification namespace and bind the everyday Role there (QUALIFICATION-BOOTSTRAP.md), name it in location.qualification_namespace, then ask again.', { location: given.name });
+    }
+    this.namespace = given.qualification_namespace;
     const host = this.body.kubectl === undefined ? await hostKubectl(this.rt.home) : null;
     const kubectl = this.body.kubectl ?? (host?.path && host.sha256 ? { path: host.path, sha256: host.sha256 } : undefined);
     const content = validateConfig({
       adapter: 'kubernetes',
       adapter_version: adapterVersion('kubernetes'),
       targets: ['app'],
-      location: { ...given, namespace: this.namespace },
+      location: { ...given, namespace: this.namespace, qualification_namespace: undefined }, // the run's namespace is the owner's qualification namespace
       kubectl,
       images: this.body.images,
       ...(this.body.node_selector !== undefined ? { node_selector: this.body.node_selector } : {}),
@@ -127,7 +142,14 @@ export class KubernetesQualification {
       identity_method: 'tree_digest',
     }) as KubernetesContent;
     secretDigests(this.rt.home, content);
-    return bindLocation(this.rt, content);
+    const bound = await bindLocation(this.rt, content);
+    // The namespace is the owner's: it must exist; the engine never makes it.
+    const ns = await this.k.kubectl(located(bound, null), ['get', 'namespace', this.namespace, '-o', 'jsonpath={.metadata.name}'], { namespaced: false });
+    if (!ns.ok || ns.stdout.trim() !== this.namespace) {
+      const missing = !ns.ok && ns.code === 'not_found';
+      throw new Refusal(409, missing ? 'qualification_namespace_missing' : ns.ok ? 'cluster_unreachable' : (ns.code ?? 'cluster_unreachable'), missing ? `The qualification namespace ${this.namespace} does not exist; the engine never creates a namespace.` : `Whether the qualification namespace ${this.namespace} exists could not be read: ${ns.ok ? 'no name read' : ns.detail}.`, 'Make it and bind the everyday Role in it (QUALIFICATION-BOOTSTRAP.md), then ask again; nothing was made.', { namespace: this.namespace });
+    }
+    return bound;
   }
 
   async execute(): Promise<string> {
@@ -151,7 +173,7 @@ export class KubernetesQualification {
     const entries = new Map<AdapterQualificationCase, Entry>();
     const record = (e: Entry) => entries.set(e.case, e);
     try {
-      await this.makeNamespace();
+      await this.makeForeign();
       await this.seal();
       await this.cases(record);
     } catch (err) {
@@ -160,9 +182,9 @@ export class KubernetesQualification {
       this.k.unreachable.delete(this.env);
       const teardown = await this.teardownCase().catch((err): Entry => ({ case: 'teardown', result: err instanceof NotExercised ? 'not_exercised' : 'failed', control: 'not_exercised', detail: { reason: (err as Error).message } }));
       if (!entries.has('teardown')) record(this.signal.aborted ? { case: 'teardown', result: 'not_exercised', control: 'not_exercised', detail: { reason: 'the engine stopped during the qualification', cleanup: teardown.detail } } : teardown);
-      const ns = await this.deleteNamespace().catch((err) => ({ deleted: false, detail: (err as Error).message }));
+      const foreign = await this.removeForeign().catch((err) => ({ deleted: false, detail: (err as Error).message }));
       const t = entries.get('teardown')!;
-      t.detail = { ...t.detail, namespace: { name: this.namespace, ...ns } };
+      t.detail = { ...t.detail, namespace: { name: this.namespace, made: false, deleted: false, detail: "the owner's; never made or deleted by the engine" }, run_object: { name: this.foreign, ...foreign } };
     }
     const interrupted = this.signal.aborted;
     const cases = ADAPTER_QUALIFICATION_CASES.map((c): Entry => {
@@ -204,34 +226,33 @@ export class KubernetesQualification {
     return this.run;
   }
 
-  // ---- the run's namespace -----------------------------------------------------------------
+  // ---- the run's own object in the owner's namespace ------------------------------------------
 
   private loc() {
     return located(this.content!, null);
   }
 
-  private async makeNamespace(): Promise<void> {
-    const yaml = `apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ${this.namespace}\n  labels:\n    ${JSON.stringify(MANAGED_BY)}: surety\n    ${JSON.stringify(L_QUAL)}: ${JSON.stringify(this.run)}\n`;
-    const r = await this.k.kubectl(this.loc(), ['apply', '--server-side', '--field-manager=surety', '-f', '-', '-o', 'name'], { input: yaml, namespaced: false });
-    if (!r.ok) throw new NotExercised(`the run's namespace ${this.namespace} could not be made: ${r.detail}`);
-    this.namespaceMade = true;
-    // An object of the run's own in it, not the engine's: what teardown must leave.
-    const foreign = `apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: surety-qual-foreign\n  namespace: ${this.namespace}\n  labels:\n    app: not-the-engines\ndata:\n  note: left by teardown\n`;
-    const f = await this.k.kubectl(this.loc(), ['apply', '--server-side', '--field-manager=surety-qualification', '-f', '-', '-o', 'name'], { input: foreign });
-    if (!f.ok) throw new NotExercised(`the run's foreign object could not be made: ${f.detail}`);
+  // An object of the run's own, not the engine's (no managed-by label, no
+  // environment label): what teardown must leave. Labelled with the run so
+  // that only this run deletes it at its end.
+  private async makeForeign(): Promise<void> {
+    const foreign = `apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ${this.foreign}\n  namespace: ${this.namespace}\n  labels:\n    app: not-the-engines\n    ${JSON.stringify(L_QUAL)}: ${JSON.stringify(this.run)}\ndata:\n  note: left by teardown, removed by the qualification at its end\n`;
+    const f = await this.k.kubectl(this.loc(), ['apply', '--server-side', '--field-manager=surety', '-f', '-', '-o', 'name'], { input: foreign });
+    if (!f.ok) throw new NotExercised(`the run's own object could not be made in ${this.namespace}: ${f.detail}`);
+    this.foreignMade = true;
   }
 
-  // The namespace deleted by name, only while it carries this run's label,
-  // the delete's precondition its UID.
-  private async deleteNamespace(): Promise<{ deleted: boolean; detail: string }> {
-    if (!this.namespaceMade) return { deleted: false, detail: 'never made' };
-    const r = await this.k.kubectl(this.loc(), ['get', 'namespace', this.namespace, '-o', 'json'], { namespaced: false });
+  // The run's own object deleted by name, only while it carries this run's
+  // label, the delete's precondition its UID. Nothing else of the namespace.
+  private async removeForeign(): Promise<{ deleted: boolean; detail: string }> {
+    if (!this.foreignMade) return { deleted: false, detail: 'never made' };
+    const r = await this.k.kubectl(this.loc(), ['get', 'configmaps', this.foreign, '-o', 'json']);
     if (!r.ok) return { deleted: false, detail: r.detail };
-    const ns = JSON.parse(r.stdout) as { metadata?: { uid?: string; labels?: Record<string, string> } };
-    if (ns.metadata?.labels?.[L_QUAL] !== this.run) return { deleted: false, detail: `${this.namespace} does not carry ${L_QUAL}=${this.run}: left alone` };
-    const body = JSON.stringify({ apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: ns.metadata.uid }, propagationPolicy: 'Background' });
-    const d = await this.k.kubectl(this.loc(), ['delete', '--raw', `/api/v1/namespaces/${this.namespace}`, '-f', '-'], { input: body, namespaced: false });
-    return d.ok ? { deleted: true, detail: `${this.namespace} deleted (uid ${ns.metadata.uid})` } : { deleted: false, detail: d.detail };
+    const cm = JSON.parse(r.stdout) as { metadata?: { uid?: string; labels?: Record<string, string> } };
+    if (cm.metadata?.labels?.[L_QUAL] !== this.run) return { deleted: false, detail: `${this.foreign} does not carry ${L_QUAL}=${this.run}: left alone` };
+    const body = JSON.stringify({ apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: cm.metadata.uid }, propagationPolicy: 'Background' });
+    const d = await this.k.kubectl(this.loc(), ['delete', '--raw', apiPath('configmap', this.namespace, this.foreign), '-f', '-'], { input: body, namespaced: false });
+    return d.ok ? { deleted: true, detail: `configmap/${this.foreign} deleted (uid ${cm.metadata.uid})` } : { deleted: false, detail: d.detail };
   }
 
   // ---- the fixture artifacts: two static sites ------------------------------------------------
@@ -562,14 +583,18 @@ export class KubernetesQualification {
     const before = (await facts()).changes;
     const mark = before.reduce((n, c) => Math.max(n, c.seq), 0);
     const quiet = before.filter((c) => c.resource === unit && (c.change === 'restarted' || c.change === 'stopped'));
-    // The running pod deleted by hand: by name and UID, ours by its labels.
+    // The running pod replaced by hand, with the everyday credential's own
+    // verbs (no pod deletion is granted): a restart annotation patched onto
+    // the generation's Deployment's pod template, so its ReplicaSet makes a
+    // new pod and the old one ends. Ours by its labels, read first.
     const l = this.loc();
     const pods = await this.k.kubectl(l, ['get', 'pods', '-l', `surety.dev/environment=${this.env},surety.dev/generation=${running.generation}`, '-o', 'json']);
     if (!pods.ok) throw new NotExercised(pods.detail);
     const pod = (JSON.parse(pods.stdout) as { items: { metadata: { name: string; uid: string; labels: Record<string, string> } }[] }).items[0];
     if (!pod || pod.metadata.labels[MANAGED_BY] !== 'surety') throw new NotExercised('no pod of the running generation');
-    const del = await this.k.kubectl(l, ['delete', '--raw', `/api/v1/namespaces/${this.namespace}/pods/${pod.metadata.name}`, '-f', '-'], { input: JSON.stringify({ apiVersion: 'v1', kind: 'DeleteOptions', preconditions: { uid: pod.metadata.uid } }), namespaced: false });
-    if (!del.ok) throw new NotExercised(`the pod could not be deleted: ${del.detail}`);
+    const patch = JSON.stringify({ spec: { template: { metadata: { annotations: { 'surety.dev/qualification-restart': this.run } } } } });
+    const restart = await this.k.kubectl(l, ['patch', 'deployments.apps', objectBase(this.env, running.generation), '--type=merge', '--field-manager=surety-qualification', '-p', patch, '-o', 'name']);
+    if (!restart.ok) throw new NotExercised(`the pod could not be replaced: ${restart.detail}`);
     // The replacement ready, then an observation with its identity read.
     const until = mono() + 120_000;
     let changes: { change: string; resource: string; seq: number }[] = [];
@@ -588,7 +613,7 @@ export class KubernetesQualification {
   }
 
   private async teardownCase(): Promise<Entry> {
-    if (this.env === '' || !this.namespaceMade) throw new NotExercised('no environment or namespace was made');
+    if (this.env === '' || !this.foreignMade) throw new NotExercised('no environment or run object was made');
     const operation = await this.intend('teardown');
     let outcome = 'unknown';
     try {
@@ -600,14 +625,14 @@ export class KubernetesQualification {
       await this.end(operation, { teardown: true }).catch(() => undefined);
     }
     const s = await this.status();
-    const all = await this.k.kubectl(this.loc(), ['get', 'configmaps', 'surety-qual-foreign', '-o', 'jsonpath={.metadata.name}']);
+    const all = await this.k.kubectl(this.loc(), ['get', 'configmaps', this.foreign, '-o', 'jsonpath={.metadata.name}']);
     return this.judged(
       'teardown',
       [
         { what: 'the reconcile read answers applied', held: outcome === 'applied', read: outcome },
         { what: "nothing of the environment's is left", held: !('failure' in s) && s.complete && s.inventory.length === 0, read: this.names(s) },
       ],
-      [{ what: "the run's own object, not the engine's, is left and read present", held: all.ok && all.stdout.trim() === 'surety-qual-foreign', read: all.ok ? all.stdout : all.detail }],
+      [{ what: "the run's own object, not the engine's, is left and read present", held: all.ok && all.stdout.trim() === this.foreign, read: all.ok ? all.stdout : all.detail }],
     );
   }
 }

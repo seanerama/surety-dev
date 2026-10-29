@@ -47,7 +47,7 @@ import { join } from 'node:path';
 
 import { nowMs } from '../../clock.js';
 import { runKubectl, startKubectl, type KubectlResult } from '../../invoke/kubectl.js';
-import { heldSecret } from '../../records/redact.js';
+import { heldSecret, redactText } from '../../records/redact.js';
 import { log } from '../../runtime.js';
 import type { DeployDetail } from '../../store/transitions/deploy.js';
 import type {
@@ -100,12 +100,32 @@ export interface KubeRuntime {
   engine<T = unknown>(name: string, args?: unknown): Promise<T>;
 }
 
-export const FAILURE_CODES = ['cluster_unreachable', 'location_mismatch', 'forbidden', 'image_pull_failed', 'rollout_timeout', 'port_forward_failed'] as const;
+export const FAILURE_CODES = ['cluster_unreachable', 'location_mismatch', 'forbidden', 'image_pull_failed', 'rollout_timeout', 'port_forward_failed', 'context_not_found', 'kubectl_version_skew'] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
 export interface Failure {
   code: FailureCode;
   reason: string;
+  // context_not_found: the kubeconfig's context names (names only, never a
+  // cluster's or a user's data); null when they could not be read.
+  contexts?: string[] | null;
 }
+
+// kubectl's supported version skew against its server: one minor version
+// either way (the Kubernetes version skew policy). Outside it the client is
+// not a tool the adapter's reads can be trusted through (D4 §2.1: a read
+// returns the target's own state or unread), so the location is refused
+// at its write and every call answers kubectl_version_skew, never acting.
+export const KUBECTL_SKEW_MAX = 1;
+export function versionSkew(client: string | null, server: string | null): number | null {
+  const m = (v: string | null) => (v === null ? null : /^v?([0-9]+)\.([0-9]+)\./.exec(v));
+  const c = m(client);
+  const s = m(server);
+  if (!c || !s) return null;
+  if (c[1] !== s[1]) return Number.POSITIVE_INFINITY;
+  return Math.abs(Number(c[2]) - Number(s[2]));
+}
+export const skewReason = (client: string, server: string, skew: number): string =>
+  `kubectl ${client} is ${Number.isFinite(skew) ? `${skew} minor versions` : 'a different major version'} from the server ${server}; kubectl is supported within one minor version of its server: pin a kubectl of the server's minor version (or one either side)`;
 
 // The metadata of every object of the three kinds in the namespace: kind,
 // name, uid, deletionTimestamp, labels. Never a ConfigMap's data.
@@ -138,16 +158,20 @@ export function kubeconfigText(held: string): string {
 
 // What kubectl's error says of the call: the cluster not reached, a verb
 // refused, an object not found; null for anything else.
-export function failureCodeOf(stderr: string): 'cluster_unreachable' | 'forbidden' | 'not_found' | null {
+export function failureCodeOf(stderr: string): 'cluster_unreachable' | 'forbidden' | 'not_found' | 'context_not_found' | null {
+  if (CONTEXT_MISSING.test(stderr)) return 'context_not_found';
   if (/\bforbidden\b/i.test(stderr)) return 'forbidden';
   if (/Unable to connect to the server|connection refused|no route to host|i\/o timeout|no such host|TLS handshake timeout|context deadline exceeded|Client\.Timeout|dial tcp|connection reset|server is currently unable/i.test(stderr)) return 'cluster_unreachable';
   if (/\bNotFound\b|\bnot found\b/i.test(stderr)) return 'not_found';
   return null;
 }
 
+// What kubectl says when --context names no context of the kubeconfig.
+export const CONTEXT_MISSING = /cannot locate context|context was not found for specified context|context "[^"\n]*" does not exist/i;
+
 const firstLine = (s: string): string => s.trim().split('\n')[0]?.slice(0, 300) ?? '';
 
-type Call = { ok: true; stdout: string; stderr: string } | { ok: false; failure: 'unavailable' | 'deadline' | 'output_exceeded'; code: FailureCode | 'not_found' | null; detail: string };
+type Call = { ok: true; stdout: string; stderr: string } | { ok: false; failure: 'unavailable' | 'deadline' | 'output_exceeded'; code: FailureCode | 'not_found' | null; detail: string; contexts?: string[] | null };
 
 interface TargetInfo {
   environment: string;
@@ -171,6 +195,11 @@ export interface Located {
 }
 
 export const located = (content: KubernetesContent, config: string | null = null): Located => ({ config, content, loc: content.location, namespace: content.location.namespace });
+
+// The refusal's words when the location's context is not in its kubeconfig:
+// the context names it holds, names only.
+export const contextMissing = (l: Located, contexts: string[] | null): string =>
+  `the kubeconfig ${l.loc.kubeconfig} holds no context ${JSON.stringify(l.loc.context)}; ${contexts === null ? 'its context names could not be read' : contexts.length === 0 ? 'it holds no context' : `its contexts are ${contexts.map((c) => JSON.stringify(c)).join(', ')}`}`;
 
 interface ObjectRead {
   unit: string;
@@ -341,9 +370,67 @@ export class KubernetesAdapter implements DeploymentAdapter {
     } finally {
       file.remove();
     }
-    if (!r.ok) return { ok: false, failure: r.failure, code: r.failure === 'deadline' ? 'cluster_unreachable' : null, detail: r.detail };
-    if (r.code !== 0) return { ok: false, failure: 'unavailable', code: failureCodeOf(r.stderr), detail: `kubectl ${args[0] ?? ''} exit ${r.code}: ${firstLine(r.stderr)}` };
+    if (!r.ok) return { ok: false, failure: r.failure, code: r.failure === 'deadline' ? 'cluster_unreachable' : null, detail: redactText(r.detail) };
+    if (r.code !== 0) {
+      const code = failureCodeOf(r.stderr);
+      // On every call: a context the kubeconfig does not hold is said so,
+      // with the names it does hold (names only).
+      if (code === 'context_not_found' && args[0] !== 'config') {
+        const contexts = await this.contextsOf(l);
+        return { ok: false, failure: 'unavailable', code, detail: contextMissing(l, contexts), contexts };
+      }
+      return { ok: false, failure: 'unavailable', code, detail: redactText(`kubectl ${args[0] ?? ''} exit ${r.code}: ${firstLine(r.stderr)}`) };
+    }
     return { ok: true, stdout: r.stdout, stderr: r.stderr };
+  }
+
+  // The context names of the location's kubeconfig (`kubectl config
+  // get-contexts -o name`, which reads the file only and prints names only).
+  // null: not read.
+  async contextsOf(l: Located): Promise<string[] | null> {
+    const pin = this.pinned(l.content.kubectl);
+    if (pin !== null) return null;
+    let file: { path: string; remove: () => void } | null;
+    try {
+      file = this.kubeconfigFile(l.loc.kubeconfig);
+    } catch {
+      return null;
+    }
+    if (file === null) return null;
+    try {
+      const r = await runKubectl(l.content.kubectl.path, [`--kubeconfig=${file.path}`, 'config', 'get-contexts', '-o', 'name'], { home: this.kubectlHome(), timeoutMs: this.readMs + 2000, outputBytes: 65536 });
+      if (!r.ok || r.code !== 0) return null;
+      return r.stdout.split('\n').map((x) => x.trim()).filter((x) => x !== '');
+    } finally {
+      file.remove();
+    }
+  }
+
+  // null while the location's context is one of its kubeconfig's.
+  async contextFailure(l: Located): Promise<Failure | null> {
+    const contexts = await this.contextsOf(l);
+    if (contexts === null) return null; // not read here: the call that follows says what it finds
+    return contexts.includes(l.loc.context) ? null : { code: 'context_not_found', reason: contextMissing(l, contexts), contexts };
+  }
+
+  // The client's and the server's versions (`kubectl version -o json`).
+  async versions(l: Located, signal?: AbortSignal): Promise<{ client: string | null; server: string } | Failure> {
+    const v = await this.json(l, ['version'], { namespaced: false, signal });
+    if ('failed' in v) return v.failed.code === 'context_not_found' ? { code: 'context_not_found', reason: v.failed.detail, contexts: v.failed.contexts ?? null } : { code: 'cluster_unreachable', reason: v.failed.detail };
+    const sv = isObj(v.ok.serverVersion) ? v.ok.serverVersion.gitVersion : null;
+    const cv = isObj(v.ok.clientVersion) ? v.ok.clientVersion.gitVersion : null;
+    if (typeof sv !== 'string') return { code: 'cluster_unreachable', reason: 'kubectl version read no server version' };
+    return { client: typeof cv === 'string' ? cv : null, server: sv };
+  }
+
+  // The skew between this location's kubectl and its server: null within
+  // the supported skew, a Failure outside it or when it cannot be read.
+  async skewFailure(l: Located, signal?: AbortSignal): Promise<Failure | null> {
+    const v = await this.versions(l, signal);
+    if ('code' in v) return v;
+    const skew = versionSkew(v.client, v.server);
+    if (skew === null) return { code: 'kubectl_version_skew', reason: `the versions of kubectl (${v.client ?? 'unread'}) and its server (${v.server}) could not be compared` };
+    return skew > KUBECTL_SKEW_MAX ? { code: 'kubectl_version_skew', reason: skewReason(v.client!, v.server, skew) } : null;
   }
 
   private async json(l: Located, args: string[], o: { signal?: AbortSignal | undefined; namespaced?: boolean } = {}): Promise<{ ok: Record<string, unknown> } | { failed: Call & { ok: false } }> {
@@ -414,7 +501,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
       void exited.then((code) => {
         clearTimeout(timer);
         const inUse = /address already in use/i.test(err);
-        resolve({ why: `kubectl port-forward ended (exit ${code ?? 'signal'}): ${firstLine(err) || 'no message'}`, ...(inUse ? { inUse: true } : {}) });
+        resolve({ why: redactText(`kubectl port-forward ended (exit ${code ?? 'signal'}): ${firstLine(err) || 'no message'}`), ...(inUse ? { inUse: true } : {}) });
       });
     });
     if ('why' in ready) {
@@ -439,6 +526,8 @@ export class KubernetesAdapter implements DeploymentAdapter {
   // What the location reaches now: the cluster's server, its certificate
   // authority's SHA-256 and the kube-system namespace's UID.
   async readCluster(l: Located, signal?: AbortSignal): Promise<{ ok: { server: string; ca_sha256: string; id: string } } | Failure | { code: 'unbindable'; reason: string }> {
+    const ctx = await this.contextFailure(l);
+    if (ctx !== null) return ctx;
     const v = await this.kubectl(l, ['config', 'view', '--minify', '--raw', '-o', `jsonpath=${CLUSTER_TEMPLATE}`], { namespaced: false, signal });
     if (!v.ok) {
       if (v.failure === 'unavailable' && v.code === null && /context|does not exist|not found/i.test(v.detail)) return { code: 'unbindable', reason: `the kubeconfig names no context ${JSON.stringify(l.loc.context)} (${v.detail})` };
@@ -463,10 +552,14 @@ export class KubernetesAdapter implements DeploymentAdapter {
     return { ok: { server, ca_sha256: sha(caBytes), id } };
   }
 
-  // The binding re-read before a call acts: null while it holds.
+  // The binding re-read before a call acts: null while it holds. Every call:
+  // the context is the kubeconfig's, the cluster the one bound, and kubectl
+  // within the supported skew of its server.
   async bound(l: Located, signal?: AbortSignal): Promise<Failure | null> {
     const c = await this.readCluster(l, signal);
     if (!('ok' in c)) return c.code === 'unbindable' ? { code: 'location_mismatch', reason: c.reason } : c;
+    const skew = await this.skewFailure(l, signal);
+    if (skew !== null) return skew;
     const b = l.loc.cluster;
     if (!b) return { code: 'location_mismatch', reason: 'the location was never bound to a cluster' };
     const diff = (['server', 'ca_sha256', 'id'] as const).filter((k) => b[k] !== c.ok[k]);
@@ -1071,22 +1164,43 @@ export class KubernetesAdapter implements DeploymentAdapter {
 
   // ---- the connection and permission check (SHAPES.md §4) ----------------------------------
 
-  async connectionCheck(content: { location: KubernetesLocation; kubectl: { path: string; sha256: string } }): Promise<ConnectionAnswer> {
+  async connectionCheck(content: { location: KubernetesLocation; kubectl: { path: string; sha256: string; version?: string } }): Promise<ConnectionAnswer> {
     const l = located({ location: content.location, kubectl: content.kubectl } as KubernetesContent);
     const at = new Date().toISOString();
-    const answer: ConnectionAnswer = { reachable: false, server_version: null, identity: null, namespace_exists: null, permissions: [], cluster: null, namespaces: null, namespaces_refused: null, failure: null, at };
+    const qns = content.location.qualification_namespace ?? null;
+    const answer: ConnectionAnswer = {
+      reachable: false,
+      server_version: null,
+      client_version: null,
+      version_skew: null,
+      identity: null,
+      contexts: null,
+      namespace_exists: null,
+      qualification_namespace: qns,
+      qualification_namespace_exists: null,
+      permissions: [],
+      cluster: null,
+      namespaces: null,
+      namespaces_refused: null,
+      failure: null,
+      at,
+    };
     const pin = this.pinned(content.kubectl);
     if (pin !== null) return { ...answer, failure: { code: 'cluster_unreachable', reason: pin } };
-    if (heldSecret(content.location.kubeconfig) === null) return { ...answer, failure: { code: 'cluster_unreachable', reason: `the kubeconfig ${content.location.kubeconfig} is not held by this engine (name it with --secret-file at start)` } };
-    const v = await this.json(l, ['version'], { namespaced: false });
-    if ('failed' in v) return { ...answer, failure: { code: 'cluster_unreachable', reason: v.failed.detail } };
-    const sv = isObj(v.ok.serverVersion) ? v.ok.serverVersion.gitVersion : null;
-    if (typeof sv !== 'string') return { ...answer, failure: { code: 'cluster_unreachable', reason: 'kubectl version read no server version' } };
+    if (heldSecret(content.location.kubeconfig) === null) return { ...answer, failure: { code: 'cluster_unreachable', reason: `the kubeconfig ${content.location.kubeconfig} is not held by this engine (register its file, POST /v1/setup/deploy-secrets, or name it with --secret-file at start)` } };
+    answer.contexts = await this.contextsOf(l);
+    if (answer.contexts !== null && !answer.contexts.includes(content.location.context)) return { ...answer, failure: { code: 'context_not_found', reason: contextMissing(l, answer.contexts), contexts: answer.contexts } };
+    const v = await this.versions(l);
+    if ('code' in v) return { ...answer, failure: v };
     answer.reachable = true;
-    answer.server_version = sv;
+    answer.server_version = v.server;
+    answer.client_version = v.client;
+    const skew = versionSkew(v.client, v.server);
+    answer.version_skew = { client: v.client, server: v.server, minor_versions: skew === null || !Number.isFinite(skew) ? null : skew, supported: skew !== null && skew <= KUBECTL_SKEW_MAX };
+    if (skew === null || skew > KUBECTL_SKEW_MAX) answer.failure = { code: 'kubectl_version_skew', reason: skew === null ? `the versions of kubectl (${v.client ?? 'unread'}) and its server (${v.server}) could not be compared` : skewReason(v.client!, v.server, skew) };
     const c = await this.readCluster(l);
     if ('ok' in c) answer.cluster = c.ok;
-    else if (c.code !== 'forbidden') answer.failure = { code: c.code === 'unbindable' ? 'location_mismatch' : c.code, reason: c.reason };
+    else if (c.code !== 'forbidden' && answer.failure === null) answer.failure = { code: c.code === 'unbindable' ? 'location_mismatch' : c.code, reason: c.reason };
     if ('ok' in c && content.location.cluster) {
       const b = content.location.cluster;
       const diff = (['server', 'ca_sha256', 'id'] as const).filter((k) => b[k] !== c.ok[k]);
@@ -1097,26 +1211,32 @@ export class KubernetesAdapter implements DeploymentAdapter {
       const ui = isObj(who.ok.status) && isObj(who.ok.status.userInfo) ? who.ok.status.userInfo : null;
       answer.identity = ui && typeof ui.username === 'string' ? { username: ui.username } : null;
     }
-    const ns = await this.kubectl(l, ['get', 'namespace', content.location.namespace, '-o', 'jsonpath={.metadata.name}'], { namespaced: false });
-    answer.namespace_exists = ns.ok ? ns.stdout.trim() === content.location.namespace : ns.code === 'not_found' ? false : null;
-    for (const [verb, resource] of NEEDED) answer.permissions.push({ verb, resource, allowed: await this.canI(l, verb, resource) });
-    const list = await this.canI(l, 'list', 'namespaces', false);
+    const exists = async (name: string): Promise<boolean | null> => {
+      const r = await this.kubectl(l, ['get', 'namespace', name, '-o', 'jsonpath={.metadata.name}'], { namespaced: false });
+      return r.ok ? r.stdout.trim() === name : r.code === 'not_found' ? false : null;
+    };
+    answer.namespace_exists = await exists(content.location.namespace);
+    if (qns !== null) answer.qualification_namespace_exists = await exists(qns);
+    for (const n of neededOf(content.location)) answer.permissions.push({ ...n, allowed: await this.canI(l, n.verb, n.resource, n.namespace) });
+    const list = await this.canI(l, 'list', 'namespaces', null);
     if (list === true) {
       const names = await this.kubectl(l, ['get', 'namespaces', '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}'], { namespaced: false });
       if (names.ok) answer.namespaces = names.stdout.split('\n').map((x) => x.trim()).filter((x) => x !== '');
       else answer.namespaces_refused = names.detail;
-    } else answer.namespaces_refused = list === false ? 'listing namespaces is not allowed for this identity (list namespaces)' : 'whether namespaces may be listed could not be read';
+    } else answer.namespaces_refused = list === false ? 'listing namespaces is not allowed for this identity (list namespaces): the everyday credential needs no namespace list; name the namespace' : 'whether namespaces may be listed could not be read';
     const refused = answer.permissions.filter((p) => p.allowed !== true);
     if (answer.failure === null && refused.length > 0) {
-      answer.failure = { code: 'forbidden', reason: `the identity may not ${refused.map((p) => `${p.verb} ${p.resource}${p.allowed === null ? ' (unread)' : ''}`).join(', ')} in ${content.location.namespace}` };
+      answer.failure = { code: 'forbidden', reason: `the identity may not ${refused.map((p) => `${p.verb} ${p.resource} ${p.namespace === null ? '(cluster)' : `in ${p.namespace}`}${p.allowed === null ? ' (unread)' : ''}`).join(', ')}` };
     }
     if (answer.failure === null && answer.namespace_exists === false) answer.failure = { code: 'forbidden', reason: `the namespace ${content.location.namespace} does not exist; the engine never creates it` };
+    if (answer.failure === null && qns !== null && answer.qualification_namespace_exists === false) answer.failure = { code: 'forbidden', reason: `the qualification namespace ${qns} does not exist; the engine never creates it (the owner makes it: QUALIFICATION-BOOTSTRAP.md)` };
     return answer;
   }
 
   // `kubectl auth can-i`, read from its printed answer whatever its exit
-  // status: true, false, or null (not read).
-  private async canI(l: Located, verb: string, resource: string, namespaced = true): Promise<boolean | null> {
+  // status: true, false, or null (not read). `namespace` null: a cluster-
+  // scoped question.
+  private async canI(l: Located, verb: string, resource: string, namespace: string | null): Promise<boolean | null> {
     const pin = this.pinned(l.content.kubectl);
     if (pin !== null) return null;
     let file: { path: string; remove: () => void } | null;
@@ -1127,7 +1247,8 @@ export class KubernetesAdapter implements DeploymentAdapter {
     }
     if (file === null) return null;
     try {
-      const r = await runKubectl(l.content.kubectl.path, [...this.prefix(l, file.path, this.readMs, namespaced), 'auth', 'can-i', verb, resource], { home: this.kubectlHome(), timeoutMs: this.readMs + 2000, outputBytes: 65536 });
+      const at = namespace === null ? l : { ...l, namespace };
+      const r = await runKubectl(l.content.kubectl.path, [...this.prefix(at, file.path, this.readMs, namespace !== null), 'auth', 'can-i', verb, resource], { home: this.kubectlHome(), timeoutMs: this.readMs + 2000, outputBytes: 65536 });
       if (!r.ok) return null;
       const said = r.stdout.trim();
       return said === 'yes' ? true : said === 'no' ? false : null;
@@ -1159,9 +1280,17 @@ export class KubernetesAdapter implements DeploymentAdapter {
 export interface ConnectionAnswer {
   reachable: boolean;
   server_version: string | null;
+  // The pinned kubectl's client version and its skew against the server
+  // (supported within one minor version either way).
+  client_version: string | null;
+  version_skew: { client: string | null; server: string; minor_versions: number | null; supported: boolean } | null;
   identity: { username: string } | null;
+  // The kubeconfig's context names (names only), null when not read.
+  contexts: string[] | null;
   namespace_exists: boolean | null;
-  permissions: { verb: string; resource: string; allowed: boolean | null }[];
+  qualification_namespace: string | null;
+  qualification_namespace_exists: boolean | null;
+  permissions: { verb: string; resource: string; namespace: string | null; why: string; allowed: boolean | null }[];
   cluster: { server: string; ca_sha256: string; id: string } | null;
   namespaces: string[] | null;
   namespaces_refused: string | null;
@@ -1169,14 +1298,42 @@ export interface ConnectionAnswer {
   at: string;
 }
 
-// The verbs the adapter needs in the namespace (names only; SHAPES.md §4).
-export const NEEDED: readonly (readonly [string, string])[] = [
-  ...['create', 'get', 'list', 'patch', 'delete'].flatMap((v) => ['configmaps', 'deployments.apps', 'services'].map((r) => [v, r] as const)),
-  ['get', 'pods'],
-  ['list', 'pods'],
-  ['get', 'pods/log'],
-  ['create', 'pods/portforward'],
+// What the everyday operations need, and nothing more (the owner's ruling
+// of 2026-10-29: the scoped ServiceAccount is the everyday credential). In
+// the deployment namespace: the generation's ConfigMap, Deployment and
+// Service made (server-side apply: create, patch), read (get, list) and
+// deleted by UID (delete); its pods read (get, list), their logs (get
+// pods/log) and the port-forward of the relay, the identity read and the
+// post-deploy link (create pods/portforward). Cluster-scoped, by name only:
+// the kube-system namespace (its UID is the cluster's identity, bound at
+// the location's write and re-read on every call) and the deployment
+// namespace itself (whether it exists). No watch, no events, no secrets, no
+// pod deletion, no namespace create, list or delete. The qualification
+// namespace, when the location names one, needs the same namespaced verbs
+// and its own name: the qualification runs with this same credential there.
+export const NAMESPACED_NEEDED: readonly (readonly [string, string, string])[] = [
+  ...['create', 'get', 'list', 'patch', 'delete'].flatMap((v) => ['configmaps', 'deployments.apps', 'services'].map((r) => [v, r, v === 'create' || v === 'patch' ? 'deploy (server-side apply)' : v === 'delete' ? 'replace and teardown (by UID)' : 'reconcile, status and teardown reads'] as const)),
+  ['get', 'pods', 'rollout and identity reads'],
+  ['list', 'pods', 'rollout and identity reads'],
+  ['get', 'pods/log', 'logs'],
+  ['create', 'pods/portforward', 'relay, identity read and post-deploy link'],
 ];
+// The names only (SHAPES.md §4's first list), kept for the developer tests.
+export const NEEDED: readonly (readonly [string, string])[] = NAMESPACED_NEEDED.map(([v, r]) => [v, r] as const);
+
+export function neededOf(loc: KubernetesLocation): { verb: string; resource: string; namespace: string | null; why: string }[] {
+  const out: { verb: string; resource: string; namespace: string | null; why: string }[] = [
+    { verb: 'get', resource: 'namespaces/kube-system', namespace: null, why: "the cluster's identity (kube-system UID), bound at the write and re-read on every call" },
+    { verb: 'get', resource: `namespaces/${loc.namespace}`, namespace: null, why: 'whether the deployment namespace exists' },
+    ...NAMESPACED_NEEDED.map(([verb, resource, why]) => ({ verb, resource, namespace: loc.namespace, why })),
+  ];
+  const q = loc.qualification_namespace;
+  if (q !== undefined) {
+    out.push({ verb: 'get', resource: `namespaces/${q}`, namespace: null, why: 'whether the qualification namespace exists' });
+    for (const [verb, resource, why] of NAMESPACED_NEEDED) out.push({ verb, resource, namespace: q, why: `the adapter qualification: ${why}` });
+  }
+  return out;
+}
 
 // A Deployment's progressDeadlineSeconds from the effect deadline: the
 // rollout fails (`rollout_timeout`) within the deploy effect's own bound
