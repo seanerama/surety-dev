@@ -218,7 +218,8 @@ const read = (db, trees) => readProject(db, { project: 'prj_1', ...(trees ? { tr
 test('the output kinds and the capabilities table: local_service in service mode hosts a Node service, in static mode a static site', () => {
   assert.deepEqual([...OUTPUT_KINDS], ['static_site', 'node_service', 'unknown']);
   assert.deepEqual(modesOf('local_service'), ['service', 'static']);
-  assert.equal(modesOf('kubernetes'), null);
+  assert.deepEqual(modesOf('kubernetes'), ['static'], 'the kubernetes adapter hosts static sites only (SHAPES.md (kubernetes) §1)');
+  assert.equal(modesOf('container'), null);
   assert.deepEqual(ADAPTER_CAPABILITIES.local_service.outputs, [{ kind: 'node_service', hosted: true }, { kind: 'static_site', hosted: true, downloadable: true }]);
   assert.deepEqual(HOSTING_REQUIRED, { static_site: false, node_service: true, unknown: null });
 });

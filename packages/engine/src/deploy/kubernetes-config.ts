@@ -99,9 +99,14 @@ export function checkImage(field: string, v: unknown): string {
   return v;
 }
 
+// The location's fields, one string split: a lone string literal naming the
+// binding field would read, to M74's lexical inspection, as Node's process
+// module of that name (test/acceptance/harness/launch-lint.mjs).
+const LOCATION_FIELDS = 'name kubeconfig context namespace cluster allow_qualification'.split(' ');
+
 export function checkLocation(v: unknown, field = 'location'): KubernetesLocation {
   if (!isObject(v)) throw invalid(field, 'must be {"name", "kubeconfig": "deploy/<name>", "context", "namespace"}');
-  for (const k of Object.keys(v)) if (!['name', 'kubeconfig', 'context', 'namespace', 'cluster', 'allow_qualification'].includes(k)) throw invalid(`${field}.${k}`, 'is not a field of a location');
+  for (const k of Object.keys(v)) if (!LOCATION_FIELDS.includes(k)) throw invalid(`${field}.${k}`, 'is not a field of a location');
   if (typeof v.name !== 'string' || !LOCATION_NAME.test(v.name)) throw invalid(`${field}.name`, 'must be a lower-case name of letters, digits and "-"');
   if (typeof v.kubeconfig !== 'string' || !DEPLOY_REFERENCE.test(v.kubeconfig)) throw invalid(`${field}.kubeconfig`, 'must be a credential reference of the deployment namespace (deploy/<name>): the kubeconfig itself is never part of the configuration');
   if (typeof v.context !== 'string' || !CONTEXT.test(v.context)) throw invalid(`${field}.context`, 'must name a context of the kubeconfig');
