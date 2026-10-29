@@ -23,7 +23,7 @@ import { gunzipSync } from 'node:zlib';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = join(root, 'dist');
-const { KubernetesAdapter, located, rolloutOf, failureCodeOf, META_TEMPLATE } = await import(join(dist, 'deploy', 'adapters', 'kubernetes.js'));
+const { KubernetesAdapter, located, rolloutOf, failureCodeOf, kubeconfigText, META_TEMPLATE } = await import(join(dist, 'deploy', 'adapters', 'kubernetes.js'));
 const { validateConfig } = await import(join(dist, 'deploy', 'config.js'));
 const { objectsOf, objectBase, parseObject, ownObject, manifestsOf, toYaml, kubernetesStart } = await import(join(dist, 'deploy', 'kubernetes-objects.js'));
 const { tarGzOfManifest, tarOfManifest } = await import(join(dist, 'deploy', 'tarball.js'));
@@ -305,6 +305,13 @@ test('a changed cluster behind the same location is location_mismatch: the kube-
   assert.equal(receipt.result, 'not_issued');
   assert.equal(f.state().objects.length, 0, 'nothing was created');
   assert.equal(f.engineCalls.find((x) => x.name === 'deploy.cluster_read')?.args.failure.code, 'location_mismatch');
+});
+
+test('a kubeconfig is held on one line (a secret file holds one line): compact JSON as it is, or the base64 of the file, decoded for the call', () => {
+  const yaml = 'apiVersion: v1\nclusters:\n- cluster:\n    server: https://x\n  name: c\ncontexts:\n- context: {cluster: c, user: u}\n  name: ctx\n';
+  assert.equal(kubeconfigText(Buffer.from(yaml).toString('base64')), yaml);
+  assert.equal(kubeconfigText('{"clusters":[],"contexts":[]}'), '{"clusters":[],"contexts":[]}');
+  assert.equal(kubeconfigText('not-a-kubeconfig'), 'not-a-kubeconfig', 'anything else is passed as held, and kubectl refuses it');
 });
 
 // ---- the connection and permission check (SHAPES.md §4) -------------------------------------------

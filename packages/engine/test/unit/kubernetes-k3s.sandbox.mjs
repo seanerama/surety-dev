@@ -102,12 +102,16 @@ test('a static site on a disposable k3s cluster through the engine: connection c
   assert.equal(kc('-n', 'surety-sandbox', 'create', 'configmap', 'someone-elses', '--from-literal=a=b').status, 0);
   log('cluster ready; namespace surety-sandbox and a foreign ConfigMap made');
 
-  await fx.start({ args: ['--secret-file', `deploy/k3s=${kubeconfig}`] });
+  // The deploy secret holds its credential on one line: the kubeconfig's base64.
+  const secret = join(fx.root, 'k3s.b64');
+  writeFileSync(secret, `${readFileSync(kubeconfig).toString('base64')}\n`, { mode: 0o600 });
+  await fx.start({ args: ['--secret-file', `deploy/k3s=${secret}`] });
   const engine = fx.engine;
   const location = { name: 'sandbox', kubeconfig: 'deploy/k3s', context: 'default', namespace: 'surety-sandbox' };
   const pinned = { path: KUBECTL, sha256: sha(readFileSync(KUBECTL)) };
   const localPort = await freePort();
   const ctx = await deployable(fx, {
+    policy: { observation_cadence: 10, identity_observation_every: 1 },
     files: SITE,
     name: 'alpha',
     qualify: false,
@@ -135,6 +139,13 @@ test('a static site on a disposable k3s cluster through the engine: connection c
   const er = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
   log('environment read', JSON.stringify({ status: er.status, conditions: er.conditions, supervision: er.supervision, observed: er.observed?.condition ?? er.observed }));
   assert.equal(er.status.phase, 'available');
+  let observed = null;
+  for (let i = 0; i < 40 && observed?.condition !== 'healthy'; i++) {
+    await sleep(1000);
+    await engine.post(`/v1/projects/${project}/tick`, {}).catch(() => null);
+    observed = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment.observed;
+  }
+  log('observed', JSON.stringify(observed));
   log('objects', kc('-n', 'surety-sandbox', 'get', 'configmaps,deployments.apps,services', '--show-labels', '--no-headers').stdout.trim());
 
   const relay = await engine.post(`/v1/projects/${project}/environments/alpha/relay`, {});
@@ -150,8 +161,8 @@ test('a static site on a disposable k3s cluster through the engine: connection c
 
   assert.equal((await engine.post(`/v1/projects/${project}/environments/alpha/logs`, {})).status, 202);
   const logs = await tickUntil(engine, project, async () => {
-    const r = await engine.get(`/v1/projects/${project}/environments/alpha/logs`);
-    return r.body?.logs?.record ?? r.body?.record ? r.body : undefined;
+    const r = (await engine.get(`/v1/projects/${project}/environments/alpha/logs`)).body;
+    return r.state === 'collected' || r.state === 'refused' ? r : undefined;
   }, { max: 6, what: 'the logs collected' }).catch((e) => ({ error: e.message }));
   log('logs', JSON.stringify(logs).slice(0, 400));
 

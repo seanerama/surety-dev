@@ -112,7 +112,7 @@ test('a static site to a kubernetes location through the engine: bound at the wr
     images: IMAGES,
     access: { method: 'port_forward', local_port: await freePort() },
   };
-  const ctx = await deployable(fx, { files: SITE, config, name: 'alpha', qualify: false });
+  const ctx = await deployable(fx, { files: SITE, config, name: 'alpha', qualify: false, policy: { observation_cadence: 10, identity_observation_every: 1 } });
   const project = ctx.project;
 
   // The connection check: of a location before it is written, then of the written one.
@@ -159,6 +159,24 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.deepEqual(er.conditions, []);
   assert.equal(er.location.namespace, 'surety-alpha');
   assert.equal(er.location.kubeconfig, 'deploy/kube_alpha', 'the reference only, never the kubeconfig');
+
+  // The observation job (D4 §6.2): the workload read healthy through the
+  // adapter's status and identity reads.
+  let observed = null;
+  for (let i = 0; i < 30 && observed?.condition !== 'healthy'; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    await engine.post(`/v1/projects/${project}/tick`, {}).catch(() => null);
+    observed = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment.observed;
+  }
+  assert.equal(observed?.condition, 'healthy', JSON.stringify(observed));
+
+  // The logs, collected through the adapter and the redactor.
+  assert.equal((await engine.post(`/v1/projects/${project}/environments/alpha/logs`, {})).status, 202);
+  const logs = await tickUntil(engine, project, async () => {
+    const r = (await engine.get(`/v1/projects/${project}/environments/alpha/logs`)).body;
+    return r.state === 'collected' || r.state === 'refused' ? r : undefined;
+  }, { max: 6, what: 'the logs collected' });
+  assert.equal(logs.state, 'collected', JSON.stringify(logs));
 
   // The relay: the engine's port-forward to the Service.
   const relay = await engine.post(`/v1/projects/${project}/environments/alpha/relay`, {});

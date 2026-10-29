@@ -120,6 +120,22 @@ const sha = (b: Buffer | string): string => createHash('sha256').update(b).diges
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
+// The kubeconfig a held deploy secret carries. A secret file holds its
+// credential on one line (`--secret-file`), so a kubeconfig is held either
+// as one line of JSON (kubectl reads JSON kubeconfigs: `kubectl config view
+// --minify --flatten --raw -o json --context <c>`, compacted), or as the
+// base64 of the kubeconfig file; the base64 form is decoded here, in
+// memory, for the call's 0600 file only.
+export function kubeconfigText(held: string): string {
+  const v = held.trim();
+  if (v.startsWith('{')) return v;
+  if (/^[A-Za-z0-9+/]+={0,2}$/.test(v)) {
+    const text = Buffer.from(v, 'base64').toString('utf8');
+    if (/\bclusters\b/.test(text) && /\bcontexts\b/.test(text)) return text;
+  }
+  return held;
+}
+
 // What kubectl's error says of the call: the cluster not reached, a verb
 // refused, an object not found; null for anything else.
 export function failureCodeOf(stderr: string): 'cluster_unreachable' | 'forbidden' | 'not_found' | null {
@@ -287,8 +303,9 @@ export class KubernetesAdapter implements DeploymentAdapter {
   // The held kubeconfig, written for one call (0600, exclusive), and its
   // removal. null: the engine does not hold it.
   private kubeconfigFile(ref: string): { path: string; remove: () => void } | null {
-    const value = heldSecret(ref);
-    if (value === null) return null;
+    const held = heldSecret(ref);
+    if (held === null) return null;
+    const value = kubeconfigText(held);
     const run = join(this.rt.home, 'run');
     mkdirSync(run, { recursive: true, mode: 0o700 });
     const path = join(run, `kc-${randomBytes(8).toString('hex')}.kubeconfig`);
