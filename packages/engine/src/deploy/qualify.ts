@@ -49,8 +49,9 @@ import { adapterVersion } from './qualification.js';
 import { ADAPTER_QUALIFICATION_CASES, type AdapterQualificationCase, type CaseResult } from './qualify-cases.js';
 import type { ReleaseOperator } from './release-operator.js';
 import { ServiceHost } from './service-host.js';
+import { KubernetesQualification } from './kubernetes-qualify.js';
 
-export const QUALIFIABLE = ['local_service'] as const;
+export const QUALIFIABLE = ['local_service', 'kubernetes'] as const;
 
 interface Entry {
   case: AdapterQualificationCase;
@@ -131,11 +132,13 @@ export class AdapterQualifier {
   // One run, to its end (SEAM.md §322). Returns the run's id; refusals are
   // the begin transition's (409 `qualification_running`, 409
   // `qualification_left_units`).
-  async run(adapter: string): Promise<string> {
-    if (!(QUALIFIABLE as readonly string[]).includes(adapter)) throw new Refusal(404, 'not_found', `No adapter ${adapter} is qualified by this engine.`, 'Name local_service.', { adapter });
+  async run(adapter: string, body: Record<string, unknown> = {}): Promise<string> {
+    if (!(QUALIFIABLE as readonly string[]).includes(adapter)) throw new Refusal(404, 'not_found', `No adapter ${adapter} is qualified by this engine.`, 'Name local_service or kubernetes.', { adapter });
     if (this.running !== null) throw new Refusal(409, 'qualification_running', `A qualification of ${adapter} is running.`, 'Wait for it to end, then ask again.', { adapter });
     if (this.ac.signal.aborted) throw new Refusal(503, 'engine_stopping', 'The engine is stopping: no qualification begins.', 'Start the engine and ask again.', { adapter });
-    const p = new Run(this.rt, adapter, this.ac.signal, this.hard.signal).execute();
+    // The kubernetes adapter's run (deploy/kubernetes-qualify.ts): in a
+    // disposable namespace of the location the request names.
+    const p = adapter === 'kubernetes' ? new KubernetesQualification(this.rt, body, this.ac.signal).execute() : new Run(this.rt, adapter, this.ac.signal, this.hard.signal).execute();
     this.running = p;
     try {
       return await p;

@@ -98,7 +98,7 @@ const RUN_NAME = /^env_[0-9A-HJKMNP-TV-Z]{26}-g[1-9][0-9]*$/;
 // of its ULID), the frozen generation and the check domain (its last 10), so
 // the inventory can attribute it to an environment and a generation without
 // reading the store, and the start sweep can tell it from anything else.
-const LINK_NAME = /^lk-[0-9a-z]{8}-g[1-9][0-9]*-[0-9a-z]{10}\.sock$/;
+export const LINK_NAME = /^lk-[0-9a-z]{8}-g[1-9][0-9]*-[0-9a-z]{10}\.sock$/;
 export const linkSocketName = (environment: string, generation: number, checkDomain: string): string =>
   `lk-${environment.slice(-8).toLowerCase()}-g${generation}-${checkDomain.slice(-10).toLowerCase()}.sock`;
 // The link sockets of one environment, with the generation captured.
@@ -224,11 +224,11 @@ export interface LinkLimits {
   logMaxBytes: number;
 }
 
-type LinkBinding = { execution: string; round: string; operation: string; attempt: string; generation: number; instance: { pid: number; start_time: number } | null };
+export type LinkBinding = { execution: string; round: string; operation: string; attempt: string; generation: number; instance: { pid: number; start_time: number } | null };
 
 // One entry of a link's `service_link_log` record (SEAM.md §268), one per
 // connection the link received, in order.
-interface LinkEntry extends LinkBinding {
+export interface LinkEntry extends LinkBinding {
   decision: 'accepted' | 'refused';
   reason: string | null;
   limit: { key: string; value: number } | null;
