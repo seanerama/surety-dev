@@ -39,9 +39,10 @@
 // its file's bytes as they are; no index, no frame, no banner, no raw path,
 // no table of mockups read.
 
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import http from 'node:http';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SIMULATION_SENTENCE = 'Not native behaviour: back, safe areas, permissions, gestures, window chrome and menus are drawn, not exercised.';
@@ -173,20 +174,56 @@ const UNKNOWN_SIMULATION: Simulates = { target: 'a target the engine could not d
 
 // The plain mode's arguments, or null when the program is the preview's.
 // `--static` with `--root=` and `--entry=`, each once, each a plain relative
-// path (`.` for the root); anything else is refused (exit 2).
-export function staticArgs(argv: readonly string[]): { root: string; entry: string } | null | 'invalid' {
+// path (`.` for the root); optionally `--identity` (GET /__surety/identity,
+// the kubernetes adapter's identity read, SHAPES.md (kubernetes) §3) and
+// `--host=` 127.0.0.1 (the default) or 0.0.0.0 (in a pod, where the
+// readiness probe and the Service reach the pod's address); anything else
+// is refused (exit 2).
+export function staticArgs(argv: readonly string[]): { root: string; entry: string; identity?: true; host?: '127.0.0.1' | '0.0.0.0' } | null | 'invalid' {
   if (!argv.includes('--static')) return argv.length === 0 ? null : 'invalid';
   let root: string | null = null;
   let entry: string | null = null;
+  let identity = false;
+  let host: string | null = null;
   const plain = (p: string): boolean => p !== '' && !p.startsWith('/') && !p.includes('\\') && !p.includes('\0') && p.split('/').every((x) => x !== '' && x !== '.' && x !== '..');
   for (const a of argv) {
     if (a === '--static') continue;
     if (a.startsWith('--root=') && root === null) root = a.slice('--root='.length);
     else if (a.startsWith('--entry=') && entry === null) entry = a.slice('--entry='.length);
+    else if (a === '--identity' && !identity) identity = true;
+    else if (a.startsWith('--host=') && host === null) host = a.slice('--host='.length);
     else return 'invalid';
   }
   if (root === null || entry === null || (root !== '.' && !plain(root)) || !plain(entry)) return 'invalid';
-  return { root, entry };
+  if (host !== null && host !== '127.0.0.1' && host !== '0.0.0.0') return 'invalid';
+  return { root, entry, ...(identity ? { identity: true as const } : {}), ...(host !== null ? { host: host as '127.0.0.1' | '0.0.0.0' } : {}) };
+}
+
+// The identity path (SHAPES.md (kubernetes) §3) and what it answers: the
+// served tree's manifest digest as the engine's artifact digest is computed
+// (deploy/artifact.ts: sha256 of the JSON of the sorted [path, 'file',
+// mode class, size, sha256] list), and its file count, read once at start
+// from the working directory (the whole artifact, whatever the root). A
+// link or a special file is listed as such, so a tree holding one never
+// matches a sealed artifact.
+export const IDENTITY_PATH = '/__surety/identity';
+export function treeIdentity(top: string): { manifest_digest: string; files: number } {
+  const entries: (string | number)[][] = [];
+  const walk = (dir: string, rel: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const p = join(dir, name);
+      const r = rel === '' ? name : `${rel}/${name}`;
+      const st = lstatSync(p);
+      if (st.isDirectory()) walk(p, r);
+      else if (st.isFile()) {
+        const bytes = readFileSync(p);
+        entries.push([r, 'file', st.mode & 0o111 ? '100755' : '100644', bytes.length, createHash('sha256').update(bytes).digest('hex')]);
+      } else entries.push([r, st.isSymbolicLink() ? 'link' : 'special', '0', 0, '']);
+    }
+  };
+  walk(top, '');
+  entries.sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : String(a[0]) > String(b[0]) ? 1 : 0));
+  return { manifest_digest: `sha256:${createHash('sha256').update(JSON.stringify(entries)).digest('hex')}`, files: entries.length };
 }
 
 // A path of the tree as a file under the root, or null: no empty, `.` or
@@ -227,7 +264,7 @@ function portOrExit(what: string): number {
 }
 
 // The plain mode (SHAPES.md §2): a static site's bytes, nothing added.
-function serveStatic(args: { root: string; entry: string }): void {
+function serveStatic(args: { root: string; entry: string; identity?: true; host?: '127.0.0.1' | '0.0.0.0' }): void {
   const port = portOrExit('static site server');
   const top = realpathSync(process.cwd());
   let root: string;
@@ -241,6 +278,7 @@ function serveStatic(args: { root: string; entry: string }): void {
     process.stderr.write(`the static root ${args.root} is outside the artifact\n`);
     process.exit(2);
   }
+  const identity = args.identity === true ? Buffer.from(`${JSON.stringify(treeIdentity(top))}\n`) : null;
   http
     .createServer((req, res) => {
       const head = req.method === 'HEAD';
@@ -259,6 +297,10 @@ function serveStatic(args: { root: string; entry: string }): void {
         text(400, 'bad path');
         return;
       }
+      if (identity !== null && path === IDENTITY_PATH) {
+        answer(200, { 'content-type': 'application/json' }, identity);
+        return;
+      }
       const rel = path === '/' ? args.entry : path.slice(1);
       const file = fileUnder(root, rel);
       if (file === null) {
@@ -275,7 +317,7 @@ function serveStatic(args: { root: string; entry: string }): void {
       const type = typeOf(rel);
       answer(200, { 'content-type': type, ...(type === 'image/svg+xml' ? { 'content-security-policy': 'sandbox' } : {}) }, body);
     })
-    .listen(port, '127.0.0.1');
+    .listen(port, args.host ?? '127.0.0.1');
 }
 
 function serve(): void {
