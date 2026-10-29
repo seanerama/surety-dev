@@ -4451,8 +4451,29 @@ function kubernetesRead(db: Db, env: EnvRow, config: ConfigRow | null): { status
   return {
     status: read?.status ?? null,
     failure: read?.failure ?? null,
-    location: loc ? { name: loc.name ?? null, kubeconfig: loc.kubeconfig ?? null, context: loc.context ?? null, namespace: loc.namespace ?? null, cluster: loc.cluster ?? null, access: content?.access ?? null } : null,
+    location: loc
+      ? {
+          name: loc.name ?? null,
+          kubeconfig: loc.kubeconfig ?? null,
+          context: loc.context ?? null,
+          namespace: loc.namespace ?? null,
+          qualification_namespace: loc.qualification_namespace ?? null,
+          cluster: loc.cluster ?? null,
+          access: content?.access ?? null,
+          // The pinned kubectl as written: path, SHA-256 and the client version
+          // the engine read from it at the write (null when the version predates
+          // that record). Never the kubeconfig's content: it is a reference.
+          kubectl: kubectlOf(content?.kubectl),
+        }
+      : null,
   };
+}
+
+function kubectlOf(v: unknown): { path: string | null; sha256: string | null; version: string | null } | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const k = v as Record<string, unknown>;
+  const str = (x: unknown): string | null => (typeof x === 'string' ? x : null);
+  return { path: str(k.path), sha256: str(k.sha256), version: str(k.version) };
 }
 
 // The adapter's latest read of an environment's cluster, recorded (the
