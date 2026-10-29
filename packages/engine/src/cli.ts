@@ -13,6 +13,7 @@ import { closeInheritedDescriptors } from './invoke/descriptors.js';
 import { SecretFileRefused, holdSecretFiles, parseRefValue } from './invoke/keys.js';
 import { Refusal } from './refusal.js';
 import { loadSavedCredentials } from './setup/credentials.js';
+import { loadSavedDeploySecrets } from './setup/deploy-secrets.js';
 import { parseQualify, sendQualify } from './trust/qualify-command.js';
 import { parseEnv, sendEnv } from './deploy/env-command.js';
 import { designExport, designVerdicts, parseDesignCommand, parseDesignExport, parseDesignVerdicts } from './design/design-command.js';
@@ -324,6 +325,12 @@ try {
 try {
   loadSavedCredentials(home, secretFiles.map(f => f.ref));
   holdSecretFiles(secretFiles, providerCaps, home);
+  // Kubeconfig files the owner registered (setup/deploy-secrets.ts): one
+  // that can no longer be used is held as nothing and said so; the start
+  // goes on (a --secret-file of the same reference wins).
+  for (const r of loadSavedDeploySecrets(home, secretFiles.map((f) => f.ref))) {
+    process.stderr.write(`${JSON.stringify({ code: 'deploy_secret_not_loaded', reason: `The registered kubeconfig for ${r.ref} was not loaded: ${r.refused}.`, what_to_do: 'Register its file again (POST /v1/setup/deploy-secrets) once it is a protected file of your own.', subject: { ref: r.ref } })}\n`);
+  }
 } catch (err) {
   if (err instanceof Refusal) { process.stderr.write(`${JSON.stringify(err.body())}\n`); process.exit(EXIT.config); }
   if (!(err instanceof SecretFileRefused)) throw err;

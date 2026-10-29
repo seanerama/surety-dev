@@ -99,6 +99,27 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.equal(read.body.images, null, 'no images suggested: the engine never resolves a tag itself');
   assert.deepEqual(read.body.node_selector_default, { 'kubernetes.io/arch': 'amd64' });
   assert.deepEqual(read.body.resources_default, { cpu: '100m', memory: '128Mi' });
+  // The owner's ruling of 2026-10-29: this slice says what it is.
+  assert.equal(read.body.label, 'static-site Kubernetes preview');
+  assert.ok(read.body.deferred.includes('image build') && read.body.deferred.includes('image publish (registry)'), JSON.stringify(read.body.deferred));
+  assert.match(read.body.description, /^static-site Kubernetes preview: .*image build and publish are deferred$/);
+  assert.equal(read.body.kubectl.supported_skew_minor_versions, 1);
+
+  // A kubeconfig registered by its protected file (YAML, many lines): the
+  // engine encodes it itself; nothing of it is answered.
+  const yamlConfig = join(fx.root, 'alpha.kubeconfig');
+  const TOKEN = 'synthetic-journey-token-0123456789abcdef';
+  writeFileSync(
+    yamlConfig,
+    `apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    certificate-authority-data: ${CA.toString('base64')}\n    server: ${SERVER}\n  name: alpha\ncontexts:\n- context:\n    cluster: alpha\n    user: deployer\n  name: alpha-ctx\ncurrent-context: alpha-ctx\nusers:\n- name: deployer\n  user:\n    token: ${TOKEN}\n`,
+    { mode: 0o600 },
+  );
+  const reg = await engine.post('/v1/setup/deploy-secrets', { ref: 'deploy/kube_yaml', path: yamlConfig, format: 'kubeconfig' });
+  assert.equal(reg.status, 200, reg.text);
+  assert.deepEqual(reg.body.secret.contexts, ['alpha-ctx']);
+  const listed = await engine.get('/v1/setup/deploy-secrets');
+  assert.deepEqual(listed.body.secrets.map((x) => [x.ref, x.source, x.loaded]), [['deploy/kube_alpha', 'secret_file_flag', true], ['deploy/kube_yaml', 'registered_file', true]]);
+  assert.ok(!reg.text.includes(TOKEN) && !listed.text.includes(TOKEN) && !listed.text.includes(Buffer.from(TOKEN).toString('base64').slice(0, 20)));
 
   const location = { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha' };
   const pinned = { path: kubectl, sha256: sha(readFileSync(kubectl)) };
@@ -116,9 +137,11 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   const project = ctx.project;
 
   // The connection check: of a location before it is written, then of the written one.
-  const pre = await engine.post(`/v1/projects/${project}/environments/beta/connection-check`, { location: { kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha' }, kubectl: pinned });
+  const pre = await engine.post(`/v1/projects/${project}/environments/beta/connection-check`, { location: { kubeconfig: 'deploy/kube_yaml', context: 'alpha-ctx', namespace: 'surety-alpha' }, kubectl: pinned });
   assert.equal(pre.status, 200, pre.text);
-  assert.equal(pre.body.reachable, true);
+  assert.equal(pre.body.reachable, true, 'the registered file reaches the cluster');
+  assert.equal(pre.body.failure, null, pre.text);
+  assert.ok(!pre.text.includes(TOKEN));
   assert.deepEqual(pre.body.cluster, { server: SERVER, ca_sha256: sha(CA), id: KS_UID });
   assertRefused(await engine.post(`/v1/projects/${project}/environments/beta/connection-check`, {}), 404, 'not_found', 'no location written for beta');
   const written = await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {});
@@ -129,6 +152,19 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   // The location is bound to the cluster it reached at the write.
   const content = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "content" FROM "environment_configs" WHERE "id" = ?').get(ctx.config.id).content));
   assert.deepEqual(content.location.cluster, { server: SERVER, ca_sha256: sha(CA), id: KS_UID });
+  assert.equal(content.kubectl.version, 'v1.36.6', 'the pinned kubectl\'s version is recorded with the pin');
+  // A context the kubeconfig does not hold: refused at the write, naming its contexts (names only).
+  const { version: _v, ...pin } = content.kubectl;
+  const noCtx = await putConfig(engine, project, 'gamma', { ...content, kubectl: pin, location: { ...location, context: 'mini-k3s' } });
+  assertRefused(noCtx, 422, 'context_not_found', 'a context the kubeconfig does not hold');
+  assert.deepEqual(noCtx.body.subject.contexts, ['alpha-ctx', 'not-this-one']);
+  // A kubectl two minor versions from its server: refused at the write.
+  const sc = JSON.parse(readFileSync(join(bin, 'scenario.json'), 'utf8'));
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify({ ...sc, client_version: 'v1.34.2' }));
+  const skewed = await putConfig(engine, project, 'gamma', { ...content, kubectl: pin, location });
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify(sc));
+  assertRefused(skewed, 422, 'kubectl_version_skew', 'a kubectl outside the supported skew');
+  assert.deepEqual([skewed.body.subject.client_version, skewed.body.subject.server_version, skewed.body.subject.skew], ['v1.34.2', 'v1.36.5+k3s1', 2]);
   // A binding that names another cluster is refused location_mismatch.
   const mismatch = await putConfig(engine, project, 'gamma', { ...content, location: { ...content.location, cluster: { ...content.location.cluster, id: '99999999-2fa1-11d2-883f-0016d3cca427' } } });
   assertRefused(mismatch, 409, 'location_mismatch', 'a binding to another cluster');
@@ -201,10 +237,17 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   scenario.clusters[SERVER].reachable = true;
   writeFileSync(join(bin, 'scenario.json'), JSON.stringify(scenario));
 
-  // The adapter qualification mutates the cluster: refused unless the location allows it.
+  // The adapter qualification mutates the cluster: refused unless the location allows it,
+  // names the qualification namespace the owner made, and that namespace exists.
   const q = await engine.post('/v1/adapters/kubernetes/qualify', { location, kubectl: pinned, images: IMAGES });
   assertRefused(q, 409, 'qualification_not_allowed', 'a location without allow_qualification');
-  assert.ok(!readFileSync(join(bin, 'calls.jsonl'), 'utf8').includes('surety-qual-'), 'no namespace was made');
+  const q2 = await engine.post('/v1/adapters/kubernetes/qualify', { location: { ...location, allow_qualification: true }, kubectl: pinned, images: IMAGES });
+  assertRefused(q2, 409, 'qualification_not_allowed', 'a location naming no qualification_namespace');
+  assert.match(q2.body.reason, /qualification_namespace/);
+  const q3 = await engine.post('/v1/adapters/kubernetes/qualify', { location: { ...location, allow_qualification: true, qualification_namespace: 'surety-qualification' }, kubectl: pinned, images: IMAGES });
+  assertRefused(q3, 409, 'qualification_namespace_missing', 'a qualification namespace the owner has not made');
+  const qcalls = readFileSync(join(bin, 'calls.jsonl'), 'utf8');
+  assert.ok(!qcalls.includes('surety-qual-') && !/kind: Namespace/.test(qcalls) && !/"create","namespace/.test(qcalls), 'no namespace was made');
 
   // Teardown: our three objects gone; the foreign object and the namespace remain.
   const td = await engine.post(`/v1/projects/${project}/environments/alpha/teardown`, {});
@@ -215,6 +258,10 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   const calls = readFileSync(join(bin, 'calls.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   for (const c of calls) {
     if (c.argv.includes('--client')) continue;
+    if (c.argv.includes('get-contexts')) {
+      assert.ok(c.argv.includes('--kubeconfig=<kubeconfig>'), 'get-contexts reads the call\'s file');
+      continue;
+    }
     assert.ok(c.argv.includes('--kubeconfig=<kubeconfig>') && c.argv.includes('--context=alpha-ctx'), `every call names the kubeconfig and the context: ${c.argv.join(' ')}`);
   }
   assert.ok(!calls.some((c) => c.argv.includes('delete') && c.argv.some((a) => /\/namespaces\/[^/]+$/.test(a))), 'the namespace is never deleted');

@@ -34,6 +34,9 @@ export const heldProviderCaps = (): Record<string, number> => Object.fromEntries
 // (D2 §2.5); null when none is held.
 export const heldSecret = (ref: string): string | null => secrets.get(ref)?.toString('utf8') ?? null;
 
+// The references held under a prefix (names only, never a value), sorted.
+export const heldReferences = (prefix: string): string[] => [...secrets.keys()].filter((r) => r.startsWith(prefix)).sort();
+
 export function registerDetector(name: string, pattern: string): void {
   detectors.set(name, new RegExp(pattern));
 }

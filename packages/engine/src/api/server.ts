@@ -26,6 +26,7 @@ import { prepareBootstrap, preparePolicy, prepareRebind } from '../projects/comm
 import { withIdeaText } from '../projects/idea-text.js';
 import { defaultProjectsDirectory, defaultProjectsDirectoryExists, prepareNewProject } from '../setup/projects.js';
 import { credentialStatus, registerCredential } from '../setup/credentials.js';
+import { deploySecretStatus, registerDeploySecret } from '../setup/deploy-secrets.js';
 import { policyDefaults } from '../setup/policy-defaults.js';
 import { resolveInstallation } from '../trust/fixture.js';
 import { join } from 'node:path';
@@ -306,6 +307,15 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
     }
     if (s.length === 3 && s[1] === 'setup' && s[2] === 'credentials' && post) {
       return { kind: 'local', handler: async b => ({ status: 200, body: registerCredential(state.home, b) }) };
+    }
+    // The owner's ruling of 2026-10-29: a kubeconfig is registered by its
+    // protected file's path and encoded by the engine itself
+    // (setup/deploy-secrets.ts); its content is never sent or answered.
+    if (s.length === 3 && s[1] === 'setup' && s[2] === 'deploy-secrets' && post) {
+      return { kind: 'local', handler: async b => ({ status: 200, body: registerDeploySecret(state.home, b) }) };
+    }
+    if (s.length === 3 && s[1] === 'setup' && s[2] === 'deploy-secrets' && get) {
+      return { kind: 'direct', handler: async () => ({ status: 200, body: deploySecretStatus(state.home) }) };
     }
     if (s.length === 3 && s[1] === 'projects' && s[2] === 'new' && post) {
       return { kind: 'prepared', name: 'project.create', prepare: b => prepareNewProject(runtime(), b) };
