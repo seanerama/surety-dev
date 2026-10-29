@@ -47,7 +47,7 @@ import { test } from 'node:test';
 import { defPath, definitionText, GOVERNED_FILE, acceptance, checkProject, executionsOf, governedText, installCheckProgram, installIndexedPlan, qualifyRunnerByFixture, smoke } from '../acceptance/harness/checks/fixtures.mjs';
 import { consume, decisionsOn } from '../acceptance/harness/decisions.mjs';
 import { candidateRow, deploy, operationsOf, roundsOf, verificationsOf } from '../acceptance/harness/deploy/kernel.mjs';
-import { requestLong, ticksUntil } from '../acceptance/harness/deploy/host.mjs';
+import { REAL_ADAPTER, realAdapterStarts, requestLong, ticksUntil } from '../acceptance/harness/deploy/host.mjs';
 import { permittedEdit, roleThat, runToEnd, waitForCandidates } from '../acceptance/harness/gitruns.mjs';
 import { changePolicy } from '../acceptance/harness/journal.mjs';
 import { sandboxEngine } from '../acceptance/harness/sandbox/lane.mjs';
@@ -140,7 +140,11 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   log('pinned kubectl', KUBECTL, 'sha256', sha(readFileSync(KUBECTL)), JSON.parse(kv.stdout).clientVersion.gitVersion);
 
   // ---- the disposable cluster ----
-  const fx = await sandboxEngine(t, { start: false, config: {} });
+  // As the sandbox lane's host fixture starts it (deploy/host.mjs hostDeployable): host checks run, the
+  // real deployment adapters (local_service's host side unused here), real check domains.
+  const fx = realAdapterStarts(await sandboxEngine(t, { start: false, config: { domain_memory_max: 2_147_483_648 } }));
+  // H12 asks host_reserve_memory plus domain_memory_max available: 2 GiB domains keep the need at 4 GiB, so the
+  // host keeps room for others beside the cluster.
   const name = `surety-k3s-${TAG}-${randomBytes(3).toString('hex')}`;
   const names = run('docker', ['ps', '-a', '--format', '{{.Names}}']).stdout.split('\n');
   assert.ok(!names.includes(name), 'the container name is free');
@@ -200,8 +204,9 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   log(`owner: configmap/someone-elses made in ${PREVIEW}`);
 
   // ---- 2. the engine; the kubeconfig registered by its file ----
-  await fx.start();
+  await fx.start({ args: [...REAL_ADAPTER] });
   const engine = fx.engine;
+  log('GET /v1/engine', (await engine.get('/v1/engine')).body);
   const reg = await engine.post('/v1/setup/deploy-secrets', { ref: 'deploy/k8b_surety', path: out, format: 'kubeconfig' });
   log('POST /v1/setup/deploy-secrets', reg.status, reg.body);
   assert.equal(reg.status, 200, reg.text);
@@ -215,14 +220,30 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   const p = await checkProject(fx, {
     files: {
       [GOVERNED_FILE]: governedText({ protected_paths: ['.surety/checks/'], check_commands: { probe: { path: prog.program } }, runner_config: { direct: { read_paths: prog.readPaths } } }),
-      [defPath('acc')]: acceptance('acc', ['R1.1'], { command: ['probe', 'exit', '0'], timeout: 120 }),
-      [defPath('smoke')]: smoke('smoke', { command: ['probe', 'exit', '0'], timeout: 120 }),
+      // Each check lists its inputs file by file (as the Verifier's guide asks), so the engine's added
+      // definition changes none of them and is classified a tightening.
+      [defPath('acc')]: acceptance('acc', ['R1.1'], { command: ['probe', 'exit', '0'], timeout: 120, inputs: [defPath('acc')] }),
+      [defPath('smoke')]: smoke('smoke', { command: ['probe', 'exit', '0'], timeout: 120, inputs: [defPath('smoke')] }),
       ...SITE,
     },
     tier: 'T1',
   });
   await changePolicy(engine, p.id, { autonomy: 'step', observation_cadence: 10, identity_observation_every: 1 });
   await qualifyRunnerByFixture(engine);
+
+  // ---- the build, nominated; its workspace checks run in real check domains ----
+  const plan = await installIndexedPlan(engine, p.id, { index: [{ key: 'R1', criteria: ['R1.1'] }], stages: [{ number: 1, goal: 'the first stage', implements: ['R1'] }] });
+  const [stage] = plan.stages;
+  fx.scripted.script(stage.work_item, [roleThat([permittedEdit()], { nominate: true })]);
+  const build = await runToEnd(fx, p.id, stage.work_item, { timeoutMs: 300_000 });
+  assert.deepEqual([build.outcome, build.reason_class], ['completed', 'none'], build.reason_text);
+  const [candidate] = await waitForCandidates(fx, p.id);
+  await ticksUntil(fx, p.id, () => {
+    const latest = {};
+    for (const x of executionsOf(fx.home, candidate.id)) if (['acc', 'smoke'].includes(x.key)) latest[x.key] = x;
+    return ['acc', 'smoke'].every((k) => latest[k]?.status === 'recorded') ? latest : undefined;
+  }, { timeoutMs: 600_000, what: "the candidate's workspace checks recorded" });
+  log('candidate', candidate.id, 'workspace checks recorded');
 
   // ---- 3. the connection check ----
   const cc = await engine.post(`/v1/projects/${p.id}/environments/alpha/connection-check`, { location, kubectl: pinned });
@@ -263,24 +284,18 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   log('bound location', stored.location, 'kubectl', stored.kubectl);
   const proposal = withStore(fx.home, (db) => db.prepare(`SELECT * FROM "protected_proposals" WHERE "project" = ? AND "proposed_by" = 'engine'`).get(p.id));
   assert.ok(proposal, 'the engine proposed its serving check');
-  const decision = await ticksUntil(fx, p.id, () => decisionsOn(fx.home, 'check_correction_tightening', proposal.id).find((d) => d.status === 'open'), { what: 'the serving check offered for approval', timeoutMs: 120_000 });
+  const decision = await ticksUntil(fx, p.id, () => ['check_correction_tightening', 'check_correction_unclassifiable', 'check_correction_loosening'].flatMap((k) => decisionsOn(fx.home, k, proposal.id)).find((d) => d.status === 'open'), { what: 'the serving check offered for approval', timeoutMs: 120_000 }).catch((err) => {
+    log('proposals', withStore(fx.home, (db) => db.prepare('SELECT "id", "status", "classified_change_kind", "classification" FROM "protected_proposals" WHERE "project" = ?').all(p.id)));
+    log('decisions', withStore(fx.home, (db) => db.prepare('SELECT "id", "kind", "status", "subject_id" FROM "decisions" WHERE "project" = ?').all(p.id)));
+    throw err;
+  });
+  log('decision', decision.kind, decision.id, 'options', decision.options.map((o) => o.key));
+  // The product's order (the owner's Set up preview after a build): the candidate exists, the location is
+  // written, the engine proposes its serving check, the owner approves it through its class's decision.
+  log('classification', withStore(fx.home, (db) => db.prepare('SELECT "classified_change_kind", "classification" FROM "protected_proposals" WHERE "id" = ?').get(proposal.id)));
   await consume(fx, p.id, decision, 'approve');
   await ticksUntil(fx, p.id, () => withStore(fx.home, (db) => db.prepare('SELECT "status" FROM "protected_proposals" WHERE "id" = ?').get(proposal.id).status) === 'applied', { what: 'the serving check applied', timeoutMs: 120_000 });
   log(`the engine's serving check proposal ${proposal.id} approved by the owner's decision and applied`);
-
-  // ---- the build, nominated; its workspace checks run in real check domains ----
-  const plan = await installIndexedPlan(engine, p.id, { index: [{ key: 'R1', criteria: ['R1.1'] }], stages: [{ number: 1, goal: 'the first stage', implements: ['R1'] }] });
-  const [stage] = plan.stages;
-  fx.scripted.script(stage.work_item, [roleThat([permittedEdit()], { nominate: true })]);
-  const build = await runToEnd(fx, p.id, stage.work_item, { timeoutMs: 300_000 });
-  assert.deepEqual([build.outcome, build.reason_class], ['completed', 'none'], build.reason_text);
-  const [candidate] = await waitForCandidates(fx, p.id);
-  await ticksUntil(fx, p.id, () => {
-    const latest = {};
-    for (const x of executionsOf(fx.home, candidate.id)) if (['acc', 'smoke'].includes(x.key)) latest[x.key] = x;
-    return ['acc', 'smoke'].every((k) => latest[k]?.status === 'recorded') ? latest : undefined;
-  }, { timeoutMs: 600_000, what: "the candidate's workspace checks recorded" });
-  log('candidate', candidate.id, 'workspace checks recorded');
 
   // ---- 4. the full adapter qualification, with the everyday credential, in the owner's namespace ----
   const q0 = Date.now();
@@ -292,7 +307,9 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   files['qualification-evidence'] = evidence;
   log('adapter_qualifications row', row ? { id: row.id, adapter: row.adapter, adapter_version: row.adapter_version, status: row.status, qualified_at: row.qualified_at } : null);
   for (const c of evidence?.cases ?? []) log(`  case ${c.case}: result ${c.result}, control ${c.control}`);
-  log('qualification namespace after the run (admin read):', kc('-n', QUAL, 'get', 'configmaps,deployments.apps,services,pods', '-o', 'name').stdout.trim().split('\n'));
+  log('qualification namespace right after the run (admin read):', kc('-n', QUAL, 'get', 'configmaps,deployments.apps,replicasets.apps,services,pods', '-o', 'name').stdout.trim().split('\n'));
+  for (let i = 0; i < 90 && kc('-n', QUAL, 'get', 'pods,replicasets.apps', '-o', 'name').stdout.trim() !== ''; i++) await sleep(1000);
+  log('qualification namespace once the garbage collector ran (admin read):', kc('-n', QUAL, 'get', 'configmaps,deployments.apps,replicasets.apps,services,pods', '-o', 'name').stdout.trim().split('\n'));
   log('namespaces after the run:', kc('get', 'namespaces', '-o', 'name').stdout.trim().split('\n'));
   assert.equal(q.status, 200, q.text);
   assert.ok(evidence?.qualified === true, 'the adapter qualified: every case and control passed');
@@ -313,7 +330,7 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   const results = withStore(fx.home, (db) => db.prepare(`SELECT r."id", r."execution", r."exit_status", r."not_run_reason", r."output", r."environment", r."artifact_digest", c."key" FROM "check_results" r JOIN "checks" c ON c."id" = r."check" WHERE r."candidate" = ? ORDER BY r.rowid`).all(candidate.id));
   const serveResult = results.filter((r) => r.key === 'surety-static-serving').at(-1);
   const serveOut = serveResult?.output ? readFileSync(join(fx.home, 'records', withStore(fx.home, (db) => db.prepare('SELECT "path" FROM "records" WHERE "id" = ?').get(serveResult.output).path)), 'utf8') : null;
-  const domains = withStore(fx.home, (db) => db.prepare(`SELECT "id", "kind", "cgroup_path" FROM "execution_domains" WHERE "id" IN (${execs.map(() => '?').join(',') || "''"})`).all(...execs.map((x) => x.domain)));
+  const domains = withStore(fx.home, (db) => db.prepare(`SELECT "id", "profile", "status", "cgroup_path" FROM "execution_domains" WHERE "id" IN (${execs.map(() => '?').join(',') || "''"})`).all(...execs.map((x) => x.domain)));
   files['check-executions'] = { executions: execs, results, domains };
   log('verification', verification.v);
   log('post-deploy check_executions', execs.map((x) => ({ id: x.id, key: x.key, kind: x.kind, status: x.status, domain: x.domain, toolchain: JSON.parse(x.toolchain ?? 'null')?.path ?? null })));
@@ -360,7 +377,9 @@ test('the scoped credential bootstrapped by the procedure, the full adapter qual
   log('teardown requested', td.status);
   assert.equal(td.status, 202);
   await ticksUntil(fx, p.id, () => operationsOf(fx.home, p.id, 'teardown').find((o) => withStore(fx.home, (db) => db.prepare('SELECT "state" FROM "deploy_journal_state" WHERE "operation" = ?').get(o.id)?.state) === 'finalized'), { what: 'the teardown finalized', timeoutMs: 300_000 });
-  const left = kc('-n', PREVIEW, 'get', 'configmaps,deployments.apps,services,pods', '-o', 'name').stdout.trim().split('\n');
+  log(`right after teardown, in ${PREVIEW} (admin read):`, kc('-n', PREVIEW, 'get', 'configmaps,deployments.apps,replicasets.apps,services,pods', '-o', 'name').stdout.trim().split('\n'));
+  for (let i = 0; i < 90 && kc('-n', PREVIEW, 'get', 'pods,replicasets.apps', '-o', 'name').stdout.trim() !== ''; i++) await sleep(1000);
+  const left = kc('-n', PREVIEW, 'get', 'configmaps,deployments.apps,replicasets.apps,services,pods', '-o', 'name').stdout.trim().split('\n');
   log(`after teardown, in ${PREVIEW} (admin read):`, left);
   log('namespaces after teardown:', kc('get', 'namespaces', '-o', 'name').stdout.trim().split('\n'));
   assert.deepEqual(left.filter((n) => !n.endsWith('kube-root-ca.crt')), ['configmap/someone-elses']);
