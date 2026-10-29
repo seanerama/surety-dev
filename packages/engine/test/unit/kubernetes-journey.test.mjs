@@ -63,7 +63,7 @@ test('a static site to a kubernetes location through the engine: bound at the wr
     join(bin, 'scenario.json'),
     JSON.stringify({
       clusters: { [SERVER]: { uid: KS_UID, version: 'v1.36.5+k3s1', reachable: true, username: 'surety-deployer' } },
-      namespaces: { 'kube-system': KS_UID, 'surety-alpha': 'a1a1a1a1-0000-0000-0000-000000000000' },
+      namespaces: { 'kube-system': KS_UID, 'surety-alpha': 'a1a1a1a1-0000-0000-0000-000000000000', 'surety-qual': 'b2b2b2b2-0000-0000-0000-000000000000' },
       rollout: 'available',
       started_at: '2026-10-29T06:00:00Z',
     }),
@@ -104,6 +104,11 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.ok(read.body.deferred.includes('image build') && read.body.deferred.includes('image publish (registry)'), JSON.stringify(read.body.deferred));
   assert.match(read.body.description, /^static-site Kubernetes preview: .*image build and publish are deferred$/);
   assert.equal(read.body.kubectl.supported_skew_minor_versions, 1);
+  // The console's finding K2: every candidate with the version the engine read, and the skew rule.
+  assert.ok(Array.isArray(read.body.kubectl_candidates));
+  for (const c of read.body.kubectl_candidates) assert.deepEqual(Object.keys(c).sort(), ['path', 'sha256', 'source', 'version']);
+  assert.match(read.body.kubectl_skew_rule, /within 1 minor version/);
+  if (read.body.kubectl_candidates.length > 0) assert.equal(read.body.kubectl.path, read.body.kubectl_candidates[0].path, 'kubectl is the first candidate');
 
   // A kubeconfig registered by its protected file (YAML, many lines): the
   // engine encodes it itself; nothing of it is answered.
@@ -121,7 +126,7 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.deepEqual(listed.body.secrets.map((x) => [x.ref, x.source, x.loaded]), [['deploy/kube_alpha', 'secret_file_flag', true], ['deploy/kube_yaml', 'registered_file', true]]);
   assert.ok(!reg.text.includes(TOKEN) && !listed.text.includes(TOKEN) && !listed.text.includes(Buffer.from(TOKEN).toString('base64').slice(0, 20)));
 
-  const location = { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha' };
+  const location = { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha', qualification_namespace: 'surety-qual' };
   const pinned = { path: kubectl, sha256: sha(readFileSync(kubectl)) };
   const config = {
     adapter: 'kubernetes',
@@ -147,7 +152,7 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   const written = await engine.post(`/v1/projects/${project}/environments/alpha/connection-check`, {});
   assert.equal(written.status, 200, written.text);
   assert.equal(written.body.failure, null, written.text);
-  assert.deepEqual(written.body.namespaces, ['kube-system', 'surety-alpha']);
+  assert.deepEqual(written.body.namespaces, ['kube-system', 'surety-alpha', 'surety-qual']);
 
   // The location is bound to the cluster it reached at the write.
   const content = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "content" FROM "environment_configs" WHERE "id" = ?').get(ctx.config.id).content));
@@ -195,6 +200,10 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.deepEqual(er.conditions, []);
   assert.equal(er.location.namespace, 'surety-alpha');
   assert.equal(er.location.kubeconfig, 'deploy/kube_alpha', 'the reference only, never the kubeconfig');
+  // The console's finding K1: the qualification namespace and the pinned kubectl as written, its version the engine's.
+  assert.equal(er.location.qualification_namespace, 'surety-qual');
+  assert.deepEqual(er.location.kubectl, { path: pinned.path, sha256: pinned.sha256, version: 'v1.36.6' });
+  assert.ok(!JSON.stringify(er).includes('fake-token'), 'nothing of the kubeconfig\'s content');
 
   // The observation job (D4 §6.2): the workload read healthy through the
   // adapter's status and identity reads.
@@ -241,7 +250,7 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   // names the qualification namespace the owner made, and that namespace exists.
   const q = await engine.post('/v1/adapters/kubernetes/qualify', { location, kubectl: pinned, images: IMAGES });
   assertRefused(q, 409, 'qualification_not_allowed', 'a location without allow_qualification');
-  const q2 = await engine.post('/v1/adapters/kubernetes/qualify', { location: { ...location, allow_qualification: true }, kubectl: pinned, images: IMAGES });
+  const q2 = await engine.post('/v1/adapters/kubernetes/qualify', { location: { ...location, qualification_namespace: undefined, allow_qualification: true }, kubectl: pinned, images: IMAGES });
   assertRefused(q2, 409, 'qualification_not_allowed', 'a location naming no qualification_namespace');
   assert.match(q2.body.reason, /qualification_namespace/);
   const q3 = await engine.post('/v1/adapters/kubernetes/qualify', { location: { ...location, allow_qualification: true, qualification_namespace: 'surety-qualification' }, kubectl: pinned, images: IMAGES });

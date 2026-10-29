@@ -49,7 +49,8 @@ const flag = (name) => {
 const kubeconfig = flag('kubeconfig');
 const context = flag('context');
 const namespace = flag('namespace');
-const rest = argv.filter((x) => !/^--(kubeconfig|context|namespace|request-timeout)=/.test(x));
+const serverFlag = flag('server');
+const rest = argv.filter((x) => !/^--(kubeconfig|context|namespace|request-timeout|server)=/.test(x));
 
 let stdin = '';
 const readStdin = () => {
@@ -103,7 +104,9 @@ const ctx = (kc.contexts ?? []).find((c) => c.name === context);
 if (!ctx) fail(`error: context "${context}" does not exist`);
 const clusterEntry = (kc.clusters ?? []).find((c) => c.name === ctx.context.cluster);
 if (!clusterEntry) fail(`error: cluster "${ctx.context.cluster}" does not exist`);
-const server = clusterEntry.cluster.server;
+// `--server=` overrides the context's server, as kubectl's does (the
+// qualification's `unreachable` instrument points its calls at one that does not answer).
+const server = serverFlag ?? clusterEntry.cluster.server;
 const cluster = scenario.clusters?.[server] ?? null;
 
 // ---- config view (no cluster reached) ----
@@ -333,12 +336,35 @@ if (rest[0] === 'get') {
       out(`${JSON.stringify(asJson(items[0]))}\n`);
       process.exit(0);
     }
+    if (o === 'jsonpath={.metadata.name}') {
+      out(items[0].name);
+      process.exit(0);
+    }
   }
   if (o.startsWith('jsonpath=')) {
     out(items.map(meta).join(''));
     process.exit(0);
   }
   out(`${JSON.stringify({ kind: 'List', items: items.map(asJson) })}\n`);
+  process.exit(0);
+}
+
+// ---- patch (a Deployment's pod template: its ReplicaSet replaces the pod) ----
+if (rest[0] === 'patch') {
+  const name = rest[2];
+  const dep = state.objects.find((x) => inNs(x) && x.kind === 'Deployment' && x.name === name);
+  if (!dep) fail(`Error from server (NotFound): deployments.apps "${name}" not found`);
+  if (denied.has('patch deployments.apps')) forbidden('patch', 'deployments.apps', name);
+  const body = JSON.parse(rest[rest.indexOf('-p') + 1] ?? '{}');
+  const ann = body?.spec?.template?.metadata?.annotations ?? {};
+  dep.spec.template.metadata.annotations = { ...(dep.spec.template.metadata.annotations ?? {}), ...ann };
+  state.pods = state.pods.filter((p) => p.owner !== dep.uid);
+  const was = scenario.started_at;
+  scenario.started_at = new Date(Date.now() + 1000).toISOString();
+  makePods(dep);
+  scenario.started_at = was;
+  save();
+  out(`deployment.apps/${name} patched\n`);
   process.exit(0);
 }
 
