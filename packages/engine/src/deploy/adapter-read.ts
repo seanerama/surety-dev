@@ -72,6 +72,18 @@ export async function adapterRead(rt: Runtime, adapter: string): Promise<Record<
       // What a location names for its credential and its qualification.
       credential: {
         kubeconfig: 'deploy/<name>',
+        // The owner's ruling of 2026-10-29 ("Use the scoped ServiceAccount, not
+        // the admin kubeconfig for normal engine operation"): the everyday
+        // credential is a token of the ServiceAccount the bootstrap creates
+        // (QUALIFICATION-BOOTSTRAP.md step 1; objection 227).
+        service_account: {
+          name: 'surety-deployer',
+          namespace: 'surety-preview',
+          role: 'ClusterRole surety-deployer, bound only by RoleBindings',
+          bound_in: ['surety-preview', 'surety-qualification'],
+          statement:
+            "The everyday credential is the scoped ServiceAccount surety-deployer (namespace surety-preview) the bootstrap creates, Role-bound in the deployment namespace (surety-preview) and the qualification namespace (surety-qualification), reading only kube-system and those two Namespace objects by name; never the admin kubeconfig. Its kubeconfig (a bound token, kubectl -n surety-preview create token surety-deployer --duration=2160h) is registered by its file: POST /v1/setup/deploy-secrets.",
+        },
         register: 'POST /v1/setup/deploy-secrets {"ref": "deploy/<name>", "path": <a kubeconfig file, mode 0600, owned by the engine user>, "format": "kubeconfig"}',
         qualification: 'location.qualification_namespace: a namespace the owner made; the same everyday credential, no namespace verbs',
         // The owner's ruling of 2026-10-29: a credential not usable blocks its

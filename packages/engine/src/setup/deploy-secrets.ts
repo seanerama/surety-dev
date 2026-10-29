@@ -394,7 +394,12 @@ export function registerDeploySecret(home: string, body: unknown): Record<string
     bytes = readKubeconfigFile(b.ref, b.path, home);
   } catch (err) {
     if (!(err instanceof SecretFileRefused)) throw err;
-    throw new Refusal(400, 'secret_file_refused', `The kubeconfig file cannot be used: ${err.why}.`, 'Choose a regular, self-contained kubeconfig file owned by your user, mode 600 or 400, outside the engine home; the engine encodes it itself (do not base64 it).', { ref: b.ref, path: err.shownPath });
+    // A file group or others may read (or another user's): the exact command
+    // to run, then register again (objection 228; M619 (a)). Only for a file
+    // that exists, whose path is a path, never a value given in its place.
+    const kind = err instanceof KubeconfigRefused ? err.kind : 'other';
+    const exact = (kind === 'mode' || kind === 'owner') && err.shownPath === err.path ? REFUSED_ACTION[kind](b.ref, err.shownPath) : null;
+    throw new Refusal(400, 'secret_file_refused', `The kubeconfig file cannot be used: ${err.why}.`, exact ?? 'Choose a regular, self-contained kubeconfig file owned by your user, mode 600 or 400, outside the engine home; the engine encodes it itself (do not base64 it).', { ref: b.ref, path: err.shownPath });
   }
   const saved = entries(home).filter((e) => e.ref !== b.ref);
   saved.push({ ref: b.ref, path: b.path, format: 'kubeconfig' });

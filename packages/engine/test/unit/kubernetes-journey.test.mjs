@@ -108,6 +108,10 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assert.deepEqual(read.body.credential.states, ['ok', 'missing', 'unreadable', 'expired', 'rejected']);
   assert.equal(read.body.credential.rotate_warning_days, 14);
   assert.match(read.body.namespaces, /^Namespaces are configured explicitly/);
+  // Objection 227 (M617 (a)): the hint names the scoped ServiceAccount the bootstrap creates, and the register route.
+  assert.deepEqual([read.body.credential.service_account.name, read.body.credential.service_account.namespace, read.body.credential.service_account.bound_in], ['surety-deployer', 'surety-preview', ['surety-preview', 'surety-qualification']]);
+  assert.match(read.body.credential.service_account.statement, /scoped ServiceAccount surety-deployer \(namespace surety-preview\)/);
+  assert.match(read.body.credential.register, /^POST \/v1\/setup\/deploy-secrets /);
   // The console's finding K2: every candidate with the version the engine read, and the skew rule.
   assert.ok(Array.isArray(read.body.kubectl_candidates));
   for (const c of read.body.kubectl_candidates) assert.deepEqual(Object.keys(c).sort(), ['path', 'sha256', 'source', 'version']);
@@ -265,6 +269,21 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   assertRefused(q3, 409, 'qualification_namespace_missing', 'a qualification namespace the owner has not made');
   const qcalls = readFileSync(join(bin, 'calls.jsonl'), 'utf8');
   assert.ok(!qcalls.includes('surety-qual-') && !/kind: Namespace/.test(qcalls) && !/"create","namespace/.test(qcalls), 'no namespace was made');
+
+  // M618 (e): the cluster's identity changed after the write: the deployment
+  // request itself is refused location_mismatch, nothing authorized or written.
+  const scMoved = JSON.parse(readFileSync(join(bin, 'scenario.json'), 'utf8'));
+  const OTHER_UID = '99999999-2fa1-11d2-883f-0016d3cca427';
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify({ ...scMoved, namespaces: { ...scMoved.namespaces, 'kube-system': OTHER_UID } }));
+  const opsBefore = operationsOf(fx.home, project, 'deploy').length;
+  const authsBefore = withStore(fx.home, (db) => db.prepare('SELECT COUNT(*) AS n FROM "deployment_authorizations"').get().n);
+  const moved = await engine.post(`/v1/projects/${project}/deployments`, { candidate: ctx.candidate.id, environment: 'alpha' });
+  writeFileSync(join(bin, 'scenario.json'), JSON.stringify(scMoved));
+  assertRefused(moved, 409, 'location_mismatch', 'a deployment to a location whose cluster changed');
+  assert.deepEqual(moved.body.subject.differs, ['id']);
+  assert.match(moved.body.reason, new RegExp(`id ${OTHER_UID} \\(bound ${KS_UID}\\)`));
+  assert.equal(operationsOf(fx.home, project, 'deploy').length, opsBefore, 'no operation');
+  assert.equal(withStore(fx.home, (db) => db.prepare('SELECT COUNT(*) AS n FROM "deployment_authorizations"').get().n), authsBefore, 'no authorization');
 
   // The owner's ruling of 2026-10-29: a credential that is not usable blocks
   // its location, with the action, never the engine and never silently.

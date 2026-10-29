@@ -388,7 +388,32 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
     // that, with its action, before anything else of the request (and
     // before what its absence also changed: a configuration whose recorded
     // digest the held value no longer gives).
-    if (isKubernetes(facts.config.content)) await locationCredential(rt, (facts.config.content as KubernetesContent).location.kubeconfig, 'deploy', { project, environment: facts.environment });
+    if (isKubernetes(facts.config.content)) {
+      const kc = facts.config.content as KubernetesContent;
+      await locationCredential(rt, kc.location.kubeconfig, 'deploy', { project, environment: facts.environment });
+      // The location's cluster read now (M618 (e); the Verifier's decision
+      // 2 of 2026-10-29): one that reaches another cluster than its binding
+      // is refused location_mismatch before anything is authorized, naming
+      // what differs. A read that fails (unreachable, ...) refuses nothing
+      // here: the effect's own binding read decides, as before.
+      const bound = kc.location.cluster;
+      if (bound) {
+        const read = await kubernetesOf(rt).readCluster({ config: null, content: kc, loc: kc.location, namespace: kc.location.namespace });
+        if ('ok' in read) {
+          const differs = (['server', 'ca_sha256', 'id'] as const).filter((x) => bound[x] !== read.ok[x]);
+          if (differs.length > 0) {
+            throw new Refusal(409, 'location_mismatch', `The location ${kc.location.name} of ${facts.name} now reaches another cluster than its binding: its ${differs.map((x) => `${x} ${read.ok[x]} (bound ${bound[x]})`).join('; ')}.`, 'Nothing was authorized. Correct the kubeconfig or context, or write the location again without a cluster binding to bind it to the cluster it reaches now, then request the deployment again.', {
+              environment: facts.environment,
+              field: 'location.cluster',
+              class: 'location_mismatch',
+              differs,
+              read: read.ok,
+              bound,
+            });
+          }
+        }
+      }
+    }
     // D4 (DECISIONS item 57): outside the approved brief's target, the
     // owner's decision first (raised now, committed); the request sent again
     // with its preview_hash confirms it. Nothing is sealed before.

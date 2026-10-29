@@ -111,6 +111,15 @@ test('refused: a value in place of a path, a file group or others may read, a li
   assert.equal(code({ ref: 'backend/claude/api_key', path: f.path, format: 'kubeconfig' }), 'invalid_value');
   chmodSync(f.path, 0o644);
   assert.equal(code({ ref, path: f.path, format: 'kubeconfig' }), 'secret_file_refused');
+  // Objection 228 (M619 (a)): 400 secret_file_refused naming the mode and the exact chmod to run.
+  try {
+    registerDeploySecret(f.home, { ref, path: f.path, format: 'kubeconfig' });
+    assert.fail('refused');
+  } catch (err) {
+    assert.equal(err.status, 400);
+    assert.match(err.reason, /its mode 644 lets group or others read/);
+    assert.equal(err.whatToDo, `Run chmod 600 '${f.path}', then register it again: POST /v1/setup/deploy-secrets {"ref": "${ref}", "path": "${f.path}", "format": "kubeconfig"}.`);
+  }
   chmodSync(f.path, 0o600);
   symlinkSync(f.path, join(f.root, 'link'));
   assert.equal(code({ ref, path: join(f.root, 'link'), format: 'kubeconfig' }), 'secret_file_refused');
