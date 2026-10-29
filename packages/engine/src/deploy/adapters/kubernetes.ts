@@ -1248,7 +1248,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
     if (file === null) return null;
     try {
       const at = namespace === null ? l : { ...l, namespace };
-      const r = await runKubectl(l.content.kubectl.path, [...this.prefix(at, file.path, this.readMs, namespace !== null), 'auth', 'can-i', verb, resource], { home: this.kubectlHome(), timeoutMs: this.readMs + 2000, outputBytes: 65536 });
+      const r = await runKubectl(l.content.kubectl.path, [...this.prefix(at, file.path, this.readMs, namespace !== null), 'auth', 'can-i', verb, ...canIResource(resource)], { home: this.kubectlHome(), timeoutMs: this.readMs + 2000, outputBytes: 65536 });
       if (!r.ok) return null;
       const said = r.stdout.trim();
       return said === 'yes' ? true : said === 'no' ? false : null;
@@ -1296,6 +1296,15 @@ export interface ConnectionAnswer {
   namespaces_refused: string | null;
   failure: Failure | null;
   at: string;
+}
+
+// `kubectl auth can-i` reads TYPE/NAME as an object's name: a subresource
+// is asked with --subresource (pods/log, pods/portforward), a named object
+// (namespaces/kube-system) as TYPE/NAME.
+const SUBRESOURCES = ['log', 'portforward', 'exec', 'status'];
+export function canIResource(resource: string): string[] {
+  const [type, sub] = resource.split('/');
+  return sub !== undefined && SUBRESOURCES.includes(sub) ? [type!, `--subresource=${sub}`] : [resource];
 }
 
 // What the everyday operations need, and nothing more (the owner's ruling

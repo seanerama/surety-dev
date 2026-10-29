@@ -147,7 +147,11 @@ if (rest[0] === 'auth' && rest[1] === 'whoami') {
   process.exit(0);
 }
 if (rest[0] === 'auth' && rest[1] === 'can-i') {
-  const key = `${rest[2]} ${rest[3]}`;
+  // A subresource is asked as kubectl asks it: `can-i create pods --subresource=portforward`
+  // (a `pods/portforward` argument would be a pod NAMED portforward, and is refused here).
+  if (rest[3]?.startsWith('pods/')) fail(`fake kubectl: can-i ${rest[3]} names a pod; a subresource needs --subresource`, 2);
+  const sub = argv.find((x) => x.startsWith('--subresource='))?.slice(14);
+  const key = `${rest[2]} ${rest[3]}${sub ? `/${sub}` : ''}`;
   if (denied.has(key)) {
     out('no\n');
     process.exit(1);

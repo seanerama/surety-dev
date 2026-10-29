@@ -678,6 +678,8 @@ test('the everyday permissions are exactly what the operations use; a location n
   assert.equal(missing.failure.code, 'forbidden');
   assert.match(missing.failure.reason, /qualification namespace surety-qual does not exist; the engine never creates it/);
   assert.ok(!f.calls().some((c) => ['apply', 'delete', 'create', 'patch'].includes(c.argv.find((a) => !a.startsWith('--')))), 'the checks wrote nothing');
+  const portforward = f.calls().find((c) => c.argv.includes('can-i') && c.argv.includes('--subresource=portforward'));
+  assert.deepEqual(portforward.argv.slice(portforward.argv.indexOf('can-i')), ['can-i', 'create', 'pods', '--subresource=portforward'], 'a subresource is asked with --subresource, never as pods/<name>');
 });
 
 test('a context the kubeconfig does not hold is context_not_found, naming its contexts (names only), at the check and on every call; nothing is issued', async (t) => {
