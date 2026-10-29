@@ -62,7 +62,7 @@ import { MANAGED_BY, apiPath, objectBase, objectsOf } from './kubernetes-objects
 import { adapterVersion } from './qualification.js';
 import { ADAPTER_QUALIFICATION_CASES, type AdapterQualificationCase, type CaseResult } from './qualify-cases.js';
 import type { ReleaseOperator } from './release-operator.js';
-import { checkStaticEntry } from './static-site.js';
+import { checkStaticEntry, staticServer } from './static-site.js';
 
 interface Entry {
   case: AdapterQualificationCase;
@@ -307,7 +307,8 @@ export class KubernetesQualification {
     return this.rt.read<DeployDetail | null>('deploy.detail', { operation });
   }
   private async intend(kind: 'deploy' | 'teardown', digest?: string): Promise<string> {
-    return (await this.rt.engine<{ operation: string }>('qualify.intend', { run: this.run, kind, ...(digest ? { digest } : {}), incarnation: this.rt.incarnation })).operation;
+    const s = staticServer();
+    return (await this.rt.engine<{ operation: string }>('qualify.intend', { run: this.run, kind, ...(digest ? { digest } : {}), incarnation: this.rt.incarnation, staticServer: { path: s.path, digest: s.digest } })).operation;
   }
   private async attempt(operation: string): Promise<{ attempt: string; capability: Capability }> {
     for (let i = 0; i < 20; i++) {
@@ -511,15 +512,18 @@ export class KubernetesQualification {
   private async notIssued(): Promise<Entry> {
     const running = this.lastApplied;
     if (!running) throw new NotExercised('no deployment of the run is running');
-    this.k.unreachable.add(this.env);
+    // The attempt is recorded while the cluster is read (its preconditions
+    // read the environment's ownership, which an unreachable cluster leaves
+    // unknown); then the cluster becomes unreachable before the effect.
     const operation = await this.intend('deploy', this.artifacts!.B.digest);
     let receipt = 'unread';
     let gen = 0;
     try {
       const { attempt, capability } = await this.attempt(operation).catch((err) => {
-        throw new NotExercised(`no attempt while unreachable: ${(err as Error).message}`);
+        throw new NotExercised(`no attempt was recorded: ${(err as Error).message}`);
       });
       gen = (capability as DeployCapability).generation;
+      this.k.unreachable.add(this.env);
       const r = await this.effect(capability);
       receipt = r.receipt.result;
       await this.rt.engine('deploy.receipt', { attempt, receipt: r.receipt, bound: r.bound });
@@ -575,8 +579,12 @@ export class KubernetesQualification {
   }
 
   private async outOfBand(): Promise<Entry> {
-    const running = this.lastApplied;
-    if (!running) throw new NotExercised('no deployment of the run is running');
+    // A deployment of its own first (as local_service's case does): an earlier
+    // case's attempt (not_issued's) may have made another generation current,
+    // and the observation expects only the current generation's workload.
+    const fresh = await this.deploy('A');
+    if (fresh.outcome !== 'applied') throw new NotExercised(`the deployment to act on was ${fresh.outcome}`);
+    const running = { operation: fresh.operation, attempt: fresh.attempt, generation: fresh.generation };
     const facts = () => this.rt.read<{ changes: { change: string; resource: string; seq: number }[] }>('qualify.facts', { environment: this.env });
     await this.ro.observer.observeNow(this.env);
     const unit = objectsOf(this.env, running.generation)[0]!;

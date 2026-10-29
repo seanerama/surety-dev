@@ -4761,7 +4761,7 @@ export function qualificationArtifact(tx: Tx, args: { run: string; sealed: Seale
 
 // One deploy or teardown operation of the run's environment, intended under
 // the environment lease, its intent frozen with the run.
-export function intendQualificationOp(tx: Tx, args: { run: string; kind: 'deploy' | 'teardown'; digest?: string; incarnation: string }): { operation: string } {
+export function intendQualificationOp(tx: Tx, args: { run: string; kind: 'deploy' | 'teardown'; digest?: string; incarnation: string; staticServer?: { path: string; digest: string } | null }): { operation: string } {
   const r = getRun(tx.db, args.run);
   if (!r || r.status !== 'running' || r.environment === null) throw notFound('running qualification', args.run);
   const env = getEnv(tx.db, r.environment)!;
@@ -4773,6 +4773,14 @@ export function intendQualificationOp(tx: Tx, args: { run: string; kind: 'deploy
   const artifact = getArtifact(tx.db, r.project, args.digest ?? '');
   if (!artifact) throw notFound('artifact', args.digest ?? '');
   const deadline = addSeconds(tx.at, projectPolicy(tx.db, r.project).deploy_orchestration_deadline!);
+  // A static configuration's run (the kubernetes adapter's: its configuration
+  // is always static) freezes the engine's server as an ordinary deploy does
+  // (intendDeploy): the effect ships exactly that server and refuses any
+  // other. Without the server read by the main thread nothing is intended.
+  const spec = staticSpec(content);
+  const kube = content.adapter === 'kubernetes';
+  if (spec !== null && (!args.staticServer || (!kube && !content.runtime))) throw new Refusal(409, 'illegal_transition', 'The static server is not known: the qualification operation is not intended.', 'Ask again.', { run: r.id });
+  const frozenStatic: FrozenStatic | null = spec !== null ? { ...spec, server: args.staticServer!.path, server_digest: args.staticServer!.digest } : null;
   const lease = takeLease(tx, env.id, args.incarnation, deadline);
   const frozen: FrozenIntent = {
     purpose: 'deploy',
@@ -4794,7 +4802,8 @@ export function intendQualificationOp(tx: Tx, args: { run: string; kind: 'deploy
     adapter: env.adapter,
     adapter_version: content.adapter_version,
     runtime: content.runtime ?? null,
-    start: content.start ?? null,
+    start: frozenStatic !== null ? (kube ? kubernetesStart(frozenStatic.root, frozenStatic.entry) : staticStart(content.runtime!.path, frozenStatic.server, frozenStatic)) : (content.start ?? null),
+    ...(frozenStatic !== null ? { static: frozenStatic } : {}),
     lease: { id: lease.id, generation: lease.generation },
     qualification: r.id,
   };
