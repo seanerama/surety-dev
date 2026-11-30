@@ -23,10 +23,17 @@
 //       run_token_limit, estimated_usd}`; the run's requested model equals
 //       the allowance's;
 //   (c) the Spec Writer's requested model changed after the grant
-//       (model_spec_writer sonnet), or the preparation's estimate exceeds
-//       the allowance's ceiling (its run token limit 10,000, below the
-//       preparation's effective 1,500,000): Iterate asks first, the
-//       question's evidence naming why the allowance does not cover it;
+//       (model_spec_writer sonnet): Iterate asks first, the question's
+//       evidence naming why the allowance does not cover it. Amended
+//       2026-11-30 (objection 241; DECISIONS item 68, the driver's ruling for
+//       the owner): the ceiling half is dropped: the scripted provider is
+//       unpaid and has no estimate, so its ceiling cannot be exceeded (the
+//       ceiling case is a priced run's, M647 (d)); in its place the designed
+//       act: under M647 the preparation run's own limit is the lower of the
+//       per-run limit, the iteration's remaining and
+//       prototype_preparation_run_tokens, so a 10,000-token grant on
+//       scripted/opus covers the preparation: Iterate 201 with
+//       preparation.by 'allowance', run_token_limit 10,000 and no decision;
 //   (d) the allowance's run failed (exhausted for this iteration):
 //       prepare-again asks;
 //   (e) revoked (`off`): no decision for the revocation; the next Iterate
@@ -157,17 +164,18 @@ describe('M644 the opt-in preparation allowance', () => {
     assert.match(JSON.stringify(d), NAMES_ALLOWANCE, `the question names why the allowance does not cover it (${JSON.stringify(d).slice(0, 2000)})`);
   });
 
-  test('(c) the preparation\'s estimate exceeds the allowance\'s ceiling: Iterate asks first, its evidence naming the allowance', { timeout: 600_000 }, async () => {
+  test('(c) amended (objection 241): a 10,000-token grant on scripted/opus covers the preparation at its own limit: Iterate 201 with preparation.by allowance, run_token_limit 10,000, no decision', { timeout: 600_000 }, async () => {
     const { fx } = S;
-    const { p, one } = await iterable(fx, 'M644 c ceiling');
+    const { p, one } = await iterable(fx, 'M644 c limit');
     await grant(fx, p, { ...GRANT, prototype_preparation_run_tokens: 10_000 });
-    const made = await ok(iterate(fx, p, one), 201, 'Iterate');
-    const two = made.iteration.id;
-    const open = prepDecisionsAbout(fx.home, two).filter((d) => d.status === 'open');
-    assert.equal(open.length, 1, 'Iterate asks first');
-    assert.deepEqual(prepItems(fx.home, p), [], 'no preparation work before the answer');
-    const d = await decisionRead(fx, p, open[0].id);
-    assert.match(JSON.stringify(d), NAMES_ALLOWANCE, `the question names why the allowance does not cover it (${JSON.stringify(d).slice(0, 2000)})`);
+    const res = await iterate(fx, p, one);
+    assert.equal(res.status, 201, `Iterate (→ ${res.status} ${res.text})`);
+    const two = res.body.iteration.id;
+    assert.deepEqual(prepDecisionsAbout(fx.home, two).map((d) => [d.id, d.status]), [], 'no preparation question about iteration 2');
+    assert.equal(prepItems(fx.home, p).length, 1, 'the brief_preparation work created at once');
+    const pr = res.body.preparation ?? res.body.iteration?.preparation;
+    assert.ok(pr, `the Iterate answer discloses the preparation (${res.text.slice(0, 1500)})`);
+    assert.deepEqual([pr.by, pr.provider, pr.run_token_limit], ['allowance', 'scripted', 10_000], `by allowance, at the preparation's own limit 10,000 (${show(pr)})`);
   });
 
   test('(d) the allowance\'s run failed: prepare-again asks', { timeout: 600_000 }, async () => {
