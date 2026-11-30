@@ -100,6 +100,7 @@ const ROWS = [
   'M644',
   'M645',
   'M646',
+  'M647',
 ];
 const TEST_TIMEOUT_MS = Number(process.env.SURETY_TEST_TIMEOUT_MS ?? 600_000);
 
