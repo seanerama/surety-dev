@@ -42,15 +42,15 @@ import { Refusal } from '../refusal.js';
 import { PROTOTYPE_LIMIT_KEYS } from '../config/schema.js';
 import { type DecisionRow, consumeDecision, invalidateDecision } from '../store/transitions/decisions.js';
 import type { CommandResult } from '../store/transitions/control.js';
-import { attemptSpendEstimate, attemptSpendUnavailable } from '../store/transitions/ledger.js';
+import { type RunPrice, priceRunLimit } from '../store/transitions/preparation-price.js';
 import { recordSemantics } from '../spec/approval.js';
 import { SPEC_AREAS_LABEL, SPEC_HEADER_FIELDS, SPEC_SECTIONS, type SemanticFinding, type SpecRepresentation } from '../spec/semantics.js';
 import { INDEX_COLUMNS } from '../checks/requirement-index.js';
 import { KIND_INVENTORY } from '../checks/scope.js';
 import { type KindSpec, type Subject, consumed, raiseQuestion, recordApproval } from '../store/transitions/queue.js';
 import { policyRevision, projectEffective, projectPolicy } from '../store/transitions/settings.js';
-import { requestedModelOf } from '../store/transitions/requested-model.js';
-import { PROVIDER_REFUSAL_NEXT_STEP, UNKNOWN_NEXT_STEP, effectiveAllowanceOf, endProviderHold, providerHoldOf, providerRefusalReason, unresolvedAccounting } from '../store/transitions/prototype.js';
+import { type RequestedModel, requestedModelOf } from '../store/transitions/requested-model.js';
+import { PROVIDER_REFUSAL_NEXT_STEP, UNKNOWN_NEXT_STEP, endProviderHold, preparationEffectiveAllowance, preparationRunLimit, providerHoldOf, providerRefusalReason, unresolvedAccounting } from '../store/transitions/prototype.js';
 import type { Tx } from '../store/transitions/tx.js';
 import { syncClockExclusions } from '../store/transitions/prototype-clock.js';
 import { type WorkRow, getWorkItem, observeTrigger, transitionWork } from '../store/transitions/work.js';
@@ -166,6 +166,13 @@ export const PREPARATION_KEYS = [
   'run_token_limit',
   'estimated_usd',
   'estimate_basis',
+  // DECISIONS item 68: the model the estimate is priced at, how an alias
+  // resolved on the qualified entry, and the limits the run limit is the
+  // lower of (and which binds).
+  'priced_as',
+  'alias_resolution',
+  'limited_by',
+  'limits',
   'paid',
   'authorizes',
   'idea_version',
@@ -265,44 +272,137 @@ function preparationIterationOf(db: Db, item: { id: string; subject: string }): 
 export interface AllowanceVerdict {
   covered: boolean;
   why: string | null;
-  snapshot: { by: 'allowance'; policy_revision: number | null; policy_revision_id: string | null; provider: string | null; model: string | null; run_token_limit: number | null; estimated_usd: number | null; limits: { run_tokens: number | null; usd_estimated: number | null }; paid: boolean | null } | null;
+  snapshot: {
+    by: 'allowance';
+    policy_revision: number | null;
+    policy_revision_id: string | null;
+    provider: string | null;
+    model: string | null;
+    run_token_limit: number | null;
+    estimated_usd: number | null;
+    // DECISIONS item 68: what the estimate is priced at, how an alias
+    // resolved, and why (the shared forecast's).
+    priced_as: string | null;
+    alias_resolution: PreparationForecast['alias_resolution'];
+    estimate_basis: string | null;
+    limited_by: PreparationForecast['limited_by'];
+    limits: { run_tokens: number | null; usd_estimated: number | null; preparation_run_tokens: number | null; budget_run_billable_tokens: number; iteration_tokens: number | null };
+    paid: boolean | null;
+  } | null;
 }
 
-export function preparationAllowance(db: Db, iteration: string): AllowanceVerdict {
-  const it = iterationById(db, iteration);
-  if (!it) return { covered: false, why: null, snapshot: null };
-  const policy = projectEffective(db, it.project);
+// DECISIONS item 68 (Sean 2026-11-30: "the Request a change preview,
+// preparation manifest, dispatch reservation, and enforced run limit must
+// agree"): one forecast of a preparation run, shared by the preview of the
+// next iteration (nothing used yet: its token allowance whole) and the
+// manifest of an existing one (what it has left now), so that the two
+// cannot disagree. Its limit is the one dispatch reserves and enforces
+// (store/transitions/prototype.ts preparationEffectiveAllowance): the lower
+// of the per-run limit, the preparation's own run limit
+// (prototype_preparation_run_tokens) and what the iteration has (the per-run
+// limit capped at the preparation's when none is positive now: the dispatch
+// is then refused, and the read says why). Its estimate is that limit
+// priced (store/transitions/preparation-price.ts priceRunLimit).
+export interface PreparationForecast {
+  provider: string;
+  model: string;
+  resolution: RequestedModel['resolution'];
+  run_token_limit: number;
+  limited_by: 'run' | 'iteration' | 'preparation';
+  limits: { budget_run_billable_tokens: number; iteration_tokens: number | null; preparation_run_tokens: number | null };
+  paid: boolean;
+  priced_as: string | null;
+  alias_resolution: RunPrice['alias_resolution'];
+  estimated_usd: number | null;
+  estimate_basis: string;
+}
+
+export function preparationForecast(db: Db, project: string, iteration: string | null): PreparationForecast {
+  const rm = requestedModelOf(db, project, PREPARATION_ROLE);
+  const policy = projectPolicy(db, project);
+  const pr = preparationRunLimit(policy);
+  let limit: number;
+  let limitedBy: PreparationForecast['limited_by'];
+  let iterationTokens: number | null;
+  const it = iteration === null ? undefined : iterationById(db, iteration);
+  if (it === undefined) {
+    // The next iteration: its token allowance as the policy gives it now,
+    // nothing used.
+    iterationTokens = typeof policy.prototype_budget_tokens === 'number' ? policy.prototype_budget_tokens : null;
+    if (iterationTokens !== null && iterationTokens < pr.budget_run_billable_tokens && iterationTokens <= pr.run_limit_tokens) [limit, limitedBy] = [iterationTokens, 'iteration'];
+    else [limit, limitedBy] = [pr.run_limit_tokens, pr.binds ? 'preparation' : 'run'];
+  } else {
+    const allowance = preparationEffectiveAllowance(db, it as unknown as Parameters<typeof preparationEffectiveAllowance>[1]);
+    iterationTokens = allowance?.available_tokens ?? null;
+    if (allowance) [limit, limitedBy] = [allowance.effective_limit_tokens, allowance.limited_by];
+    else [limit, limitedBy] = [pr.run_limit_tokens, pr.binds ? 'preparation' : 'run'];
+  }
+  const price = priceRunLimit(db, rm, limit);
+  return {
+    provider: rm.provider,
+    model: rm.model,
+    resolution: rm.resolution,
+    run_token_limit: limit,
+    limited_by: limitedBy,
+    limits: { budget_run_billable_tokens: pr.budget_run_billable_tokens, iteration_tokens: iterationTokens, preparation_run_tokens: pr.preparation_run_tokens },
+    paid: price.paid,
+    priced_as: price.priced_as,
+    alias_resolution: price.alias_resolution,
+    estimated_usd: price.estimated_usd,
+    estimate_basis: price.estimate_basis,
+  };
+}
+
+// Whether the project's allowance covers a preparation of that forecast: of
+// an existing iteration (and not yet used for it), or of the next one (the
+// preview: Iterate's act predicted by the same rule). `why` names what it
+// does not cover; null when the allowance is off. Never covered on an
+// unknown: a paid run whose cost cannot be estimated (an unpriced model, an
+// unresolved alias) is asked of the owner.
+function allowanceVerdictOf(db: Db, project: string, f: PreparationForecast, it: IterationLite | null): AllowanceVerdict {
+  const policy = projectEffective(db, project);
   if (policy.prototype_preparation_allowance !== 'per_iteration') return { covered: false, why: null, snapshot: null };
   const named = typeof policy.prototype_preparation_model === 'string' ? policy.prototype_preparation_model : null;
   const at = named === null ? -1 : named.indexOf('/');
   const provider = at > 0 ? named!.slice(0, at) : null;
   const model = at > 0 ? named!.slice(at + 1) : null;
-  const m = preparationManifest(db, iteration);
   const runTokens = typeof policy.prototype_preparation_run_tokens === 'number' ? policy.prototype_preparation_run_tokens : null;
   const usdCap = typeof policy.prototype_preparation_usd_estimated === 'number' ? policy.prototype_preparation_usd_estimated : null;
   const snapshot = {
     by: 'allowance' as const,
-    policy_revision: policyRevision(db, it.project),
-    policy_revision_id: policyRevisionIdOf(db, it.project),
-    provider: typeof m.provider === 'string' ? m.provider : null,
-    model: typeof m.model === 'string' ? m.model : null,
-    run_token_limit: typeof m.run_token_limit === 'number' ? m.run_token_limit : null,
-    estimated_usd: typeof m.estimated_usd === 'number' ? m.estimated_usd : null,
-    limits: { run_tokens: runTokens, usd_estimated: usdCap },
-    paid: typeof m.paid === 'boolean' ? m.paid : null,
+    policy_revision: policyRevision(db, project),
+    policy_revision_id: policyRevisionIdOf(db, project),
+    provider: f.provider,
+    model: f.model,
+    run_token_limit: f.run_token_limit,
+    estimated_usd: f.estimated_usd,
+    priced_as: f.priced_as,
+    alias_resolution: f.alias_resolution,
+    estimate_basis: f.estimate_basis,
+    limited_by: f.limited_by,
+    limits: { run_tokens: runTokens, usd_estimated: usdCap, preparation_run_tokens: f.limits.preparation_run_tokens, budget_run_billable_tokens: f.limits.budget_run_billable_tokens, iteration_tokens: f.limits.iteration_tokens },
+    paid: f.paid,
   };
   const not = (why: string): AllowanceVerdict => ({ covered: false, why, snapshot });
   if (provider === null || model === null) return not('the allowance names no model (prototype_preparation_model)');
-  if (m.provider !== provider || m.model !== model) return not(`the ${PREPARATION_ROLE} role requests ${String(m.provider)}/${String(m.model)}, and the allowance authorizes ${provider}/${model} only`);
-  if (m.resolution === 'refused') return not(`the ${PREPARATION_ROLE} role's backend is refused now`);
-  const used = db
-    .prepare(`SELECT w."id" FROM "work_items" w WHERE w."kind" = 'brief_preparation' AND w."trigger_source" = ? AND w."trigger_id" = ? LIMIT 1`)
-    .get(PREPARATION_SOURCE, `${ALLOWANCE_TRIGGER}${it.id}`) as { id: string } | undefined;
-  if (used) return not(`the allowance's one preparation of iteration ${it.seq} was already made (work item ${used.id})`);
-  if (runTokens === null || snapshot.run_token_limit === null || snapshot.run_token_limit > runTokens) return not(`the run's token limit (${String(snapshot.run_token_limit)}) exceeds the allowance's ${String(runTokens)} (prototype_preparation_run_tokens)`);
-  if (m.paid === true && (snapshot.estimated_usd === null || usdCap === null)) return not(`the run's cost cannot be estimated (${String(m.estimate_basis)}), so it cannot be shown within the allowance's estimated ${usd(usdCap)}`);
-  if (m.paid === true && snapshot.estimated_usd! > usdCap!) return not(`the run's estimated cost (${usd(snapshot.estimated_usd)}) exceeds the allowance's ${usd(usdCap)} (prototype_preparation_usd_estimated)`);
+  if (f.provider !== provider || f.model !== model) return not(`the ${PREPARATION_ROLE} role requests ${f.provider}/${f.model}, and the allowance authorizes ${provider}/${model} only`);
+  if (f.resolution === 'refused') return not(`the ${PREPARATION_ROLE} role's backend is refused now`);
+  if (it !== null) {
+    const used = db
+      .prepare(`SELECT w."id" FROM "work_items" w WHERE w."kind" = 'brief_preparation' AND w."trigger_source" = ? AND w."trigger_id" = ? LIMIT 1`)
+      .get(PREPARATION_SOURCE, `${ALLOWANCE_TRIGGER}${it.id}`) as { id: string } | undefined;
+    if (used) return not(`the allowance's one preparation of iteration ${it.seq} was already made (work item ${used.id})`);
+  }
+  if (runTokens === null || f.run_token_limit > runTokens) return not(`the run's token limit (${String(f.run_token_limit)}) exceeds the allowance's ${String(runTokens)} (prototype_preparation_run_tokens)`);
+  if (f.paid && (f.estimated_usd === null || usdCap === null)) return not(`the run's cost cannot be estimated (${f.estimate_basis}), so it cannot be shown within the allowance's estimated ${usd(usdCap)}`);
+  if (f.paid && f.estimated_usd! > usdCap!) return not(`the run's estimated cost (${usd(f.estimated_usd)}) exceeds the allowance's ${usd(usdCap)} (prototype_preparation_usd_estimated)`);
   return { covered: true, why: null, snapshot };
+}
+
+export function preparationAllowance(db: Db, iteration: string): AllowanceVerdict {
+  const it = iterationById(db, iteration);
+  if (!it) return { covered: false, why: null, snapshot: null };
+  return allowanceVerdictOf(db, it.project, preparationForecast(db, it.project, it.id), it);
 }
 
 // At an iteration's creation (store/transitions/prototype.ts createIteration):
@@ -338,7 +438,7 @@ export function prepareByAllowance(tx: Tx, args: { project: string; iteration: s
     authorized_by_kind: 'allowance',
     authorized_by: s.policy_revision_id,
     performed_by: 'policy:preparation_allowance',
-    scope: { runs: 1, run_token_limit: s.run_token_limit, estimated_usd: s.estimated_usd, limits: s.limits, provider: s.provider, model: s.model },
+    scope: { runs: 1, run_token_limit: s.run_token_limit, estimated_usd: s.estimated_usd, priced_as: s.priced_as, limits: s.limits, provider: s.provider, model: s.model },
     basis: { iteration_seq: it.seq, paid: s.paid },
   });
   tx.emit('prototype.preparation_authorized', { project: args.project, iteration: it.id }, { by: 'allowance', policy_revision: s.policy_revision, policy_revision_id: s.policy_revision_id, work_item: work, role: PREPARATION_ROLE, provider: s.provider, model: s.model, run_token_limit: s.run_token_limit, estimated_usd: s.estimated_usd, paid: s.paid });
@@ -348,33 +448,38 @@ export function prepareByAllowance(tx: Tx, args: { project: string; iteration: s
 // D8: what an Iterate now would do of the next iteration's preparation (GET
 // …/iterations' next_iterate, so that the owner sees it before the click):
 // under the allowance (its model, run token limit and estimated cost), or
-// asked (and why). The next iteration's run would be given the lower of the
-// per-run limit and the iteration token allowance (nothing is used yet).
+// asked (and why). DECISIONS item 68: by the same forecast and the same
+// verdict as the Iterate itself (the next iteration: nothing used yet), so
+// that the preview predicts the act and agrees with the manifest.
 export function nextIteratePreparation(db: Db, project: string): Record<string, unknown> {
   const policy = projectEffective(db, project);
   if (policy.prototype_preparation_allowance !== 'per_iteration') return { by: 'owner', allowance: 'off', why: 'the preparation allowance is not granted: Iterate asks you to authorize the preparation run' };
   const named = typeof policy.prototype_preparation_model === 'string' ? policy.prototype_preparation_model : null;
-  const rm = requestedModelOf(db, project, PREPARATION_ROLE);
-  const limit = Math.min(policy.budget_run_billable_tokens as number, policy.prototype_budget_tokens as number);
-  const paid = rm.provider !== 'scripted';
-  const est = paid ? attemptSpendEstimate(rm.provider, rm.model, limit, 1) : null;
-  const usdCap = policy.prototype_preparation_usd_estimated as number;
-  const base = { allowance: 'per_iteration', policy_revision: policyRevision(db, project), provider: rm.provider, model: rm.model, allowance_model: named, run_token_limit: limit, estimated_usd: est?.usd ?? null, limits: { run_tokens: policy.prototype_preparation_run_tokens, usd_estimated: usdCap } };
-  const why =
-    named === null
-      ? 'the allowance names no model (prototype_preparation_model)'
-      : named !== `${rm.provider}/${rm.model}`
-        ? `the ${PREPARATION_ROLE} role requests ${rm.provider}/${rm.model}, and the allowance authorizes ${named} only`
-        : rm.resolution === 'refused'
-          ? `the ${PREPARATION_ROLE} role's backend is refused now`
-          : limit > (policy.prototype_preparation_run_tokens as number)
-            ? `the run's token limit (${limit}) exceeds the allowance's ${String(policy.prototype_preparation_run_tokens)}`
-            : paid && est === null
-              ? "the run's cost cannot be estimated"
-              : paid && est!.usd > usdCap
-                ? `the run's estimated cost (${usd(est!.usd)}) exceeds the allowance's ${usd(usdCap)}`
-                : null;
-  return why === null ? { by: 'allowance', ...base, discloses: `Iterate uses the preparation allowance: one ${roleDisplayName(PREPARATION_ROLE)} run requesting ${rm.provider}/${rm.model}, up to ${limit} billable tokens${paid ? ` (estimated ${usd(est!.usd)} at most, not a cap)` : ' (the scripted provider is unpaid)'}, dispatched without asking you.` } : { by: 'owner', ...base, why };
+  const f = preparationForecast(db, project, null);
+  const v = allowanceVerdictOf(db, project, f, null);
+  const s = v.snapshot!;
+  const base = {
+    allowance: 'per_iteration',
+    policy_revision: s.policy_revision,
+    provider: f.provider,
+    model: f.model,
+    allowance_model: named,
+    run_token_limit: f.run_token_limit,
+    estimated_usd: f.estimated_usd,
+    priced_as: f.priced_as,
+    alias_resolution: f.alias_resolution,
+    estimate_basis: f.estimate_basis,
+    limited_by: f.limited_by,
+    limits: s.limits,
+  };
+  const as = f.priced_as !== null && f.priced_as !== f.model ? ` as ${f.priced_as}` : '';
+  return v.covered
+    ? {
+        by: 'allowance',
+        ...base,
+        discloses: `Iterate uses the preparation allowance: one ${roleDisplayName(PREPARATION_ROLE)} run requesting ${f.provider}/${f.model}, up to ${f.run_token_limit} billable tokens${f.paid ? ` (estimated ${usd(f.estimated_usd)} at most${as}, not a cap)` : ' (the scripted provider is unpaid)'}, dispatched without asking you.`,
+      }
+    : { by: 'owner', ...base, why: v.why };
 }
 
 const policyRevisionIdOf = (db: Db, project: string): string | null =>
@@ -400,22 +505,10 @@ export function preparationAuthorityOf(db: Db, iteration: string): Record<string
 
 export function preparationManifest(db: Db, iteration: string): Record<string, unknown> {
   const it = iterationById(db, iteration);
-  if (!it) return { iteration, iteration_seq: null, iteration_status: null, role: PREPARATION_ROLE, provider: null, model: null, resolution: null, run_token_limit: null, estimated_usd: null, estimate_basis: null, paid: null, authorizes: null, idea_version: null, idea_blob: null, policy_revision: null, continues: null, change: null };
-  const rm = requestedModelOf(db, it.project, PREPARATION_ROLE);
-  // Slice E5 (S5): the run's effective allowance as it would be given now,
-  // the lower of the per-run limit and what the iteration has left; the
-  // per-run limit itself when none is positive now (the dispatch is then
-  // refused, and the read says why).
-  const perRun = projectPolicy(db, it.project).budget_run_billable_tokens!;
-  const allowance = effectiveAllowanceOf(db, it as unknown as Parameters<typeof effectiveAllowanceOf>[1], perRun);
-  const limit = allowance?.effective_limit_tokens ?? perRun;
-  const paid = rm.provider !== 'scripted';
-  // Priced at the requested model where the price table has it, else at the
-  // active entry's model it selects (an alias such as `opus` names the
-  // entry's model family): said so in the basis.
-  const pricedAs = paid && attemptSpendEstimate(rm.provider, rm.model, limit, 1) === null && rm.resolution === 'entry' && rm.backend_model !== rm.model ? rm.backend_model : rm.model;
-  const est = paid ? attemptSpendEstimate(rm.provider, pricedAs, limit, 1) : null;
-  const pricedNote = pricedAs === rm.model ? '' : ` (the model the requested ${rm.model} selects on ${rm.provider}'s active entry)`;
+  if (!it) return { iteration, iteration_seq: null, iteration_status: null, role: PREPARATION_ROLE, provider: null, model: null, resolution: null, run_token_limit: null, estimated_usd: null, estimate_basis: null, priced_as: null, alias_resolution: null, limited_by: null, limits: null, paid: null, authorizes: null, idea_version: null, idea_blob: null, policy_revision: null, continues: null, change: null };
+  // Slice E5 (S5) and DECISIONS item 68: the run's limit as dispatch would
+  // reserve and enforce it now, and its estimate (the shared forecast).
+  const f = preparationForecast(db, it.project, it.id);
   const p = db.prepare('SELECT "idea_version", "idea_blob" FROM "projects" WHERE "id" = ?').get(it.project) as { idea_version: number | null; idea_blob: string | null };
   const cont = continuationOf(db, it.id);
   return {
@@ -424,21 +517,22 @@ export function preparationManifest(db: Db, iteration: string): Record<string, u
     iteration_status: it.status,
     role: PREPARATION_ROLE,
     // The backend, labelled apart from the model (DECISIONS item 45).
-    provider: rm.provider,
+    provider: f.provider,
     // The model the run requests: what dispatch records as model_requested.
-    model: rm.model,
-    resolution: rm.resolution,
-    run_token_limit: limit,
-    // The whole run limit priced at the model's output rate: an estimate of
-    // what the run may cost at most under its limit, never a cap (the
-    // provider bills what it bills); null, never 0, with no price.
-    estimated_usd: est === null ? null : est.usd,
-    estimate_basis: !paid
-      ? 'scripted provider: unpaid, no price applies'
-      : est === null
-        ? (attemptSpendUnavailable(rm.provider, pricedAs) ?? `no price for ${rm.provider} ${pricedAs}`)
-        : `${limit} billable tokens at the output rate of ${pricedAs}${pricedNote} in price table ${est.price_version}${est.bound === 'lower' ? ' (a lower bound)' : ''}: the run's allowance priced, an estimate of the most it may cost, not a measurement of what it will use`,
-    paid,
+    model: f.model,
+    resolution: f.resolution,
+    run_token_limit: f.run_token_limit,
+    // The whole run limit priced at the output rate of the model it is
+    // priced as: an estimate of what the run may cost at most under its
+    // limit, never a cap (the provider bills what it bills); null, never 0,
+    // with no price or an unresolved alias.
+    estimated_usd: f.estimated_usd,
+    estimate_basis: f.estimate_basis,
+    priced_as: f.priced_as,
+    alias_resolution: f.alias_resolution,
+    limited_by: f.limited_by,
+    limits: f.limits,
+    paid: f.paid,
     authorizes: 'exactly one brief_preparation run',
     idea_version: p.idea_version,
     idea_blob: p.idea_blob,
@@ -486,10 +580,15 @@ export const PROTOTYPE_PREPARATION_APPROVAL: KindSpec = {
     const allowance = preparationAllowance(tx.db, it.id);
     const notCovered = allowance.why === null ? '' : ` You are asked because the preparation allowance does not cover this run: ${allowance.why}.`;
     const perRun = projectPolicy(tx.db, it.project).budget_run_billable_tokens!;
+    // DECISIONS item 68: the preparation's own run limit, where it binds,
+    // named (it bounds the run whether the allowance or this approval
+    // authorizes it).
     const limitText =
-      m.run_token_limit === perRun
-        ? `Its token limit is ${String(m.run_token_limit)} billable tokens (the per-run limit)`
-        : `Its effective token limit is ${String(m.run_token_limit)} billable tokens: the per-run limit of ${perRun}, capped at what the iteration has left of its token allowance`;
+      m.limited_by === 'preparation'
+        ? `Its effective token limit is ${String(m.run_token_limit)} billable tokens: the per-run limit of ${perRun}, capped at the preparation run limit of ${String(m.run_token_limit)} (prototype_preparation_run_tokens)`
+        : m.limited_by === 'iteration'
+          ? `Its effective token limit is ${String(m.run_token_limit)} billable tokens: the per-run limit of ${perRun}, capped at what the iteration has left of its token allowance`
+          : `Its token limit is ${String(m.run_token_limit)} billable tokens (the per-run limit)`;
     // The owner's ruling of 2026-10-29: the limit is an allowance, said as
     // such, apart from what the run will be measured to use.
     const allowanceText = ' This limit is an estimated allowance, the most the run may use, not a measurement: what it uses is counted as the backend reports it, and if its usage is not fully known it is charged its limit less what was observed, conservatively.';

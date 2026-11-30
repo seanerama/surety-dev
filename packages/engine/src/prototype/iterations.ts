@@ -299,7 +299,7 @@ interface InvocationView {
   // session turn, the session's cumulative bound), and which one limited it;
   // null on a receipt that fixed none.
   effective_limit_tokens: number | null;
-  limited_by: 'run' | 'iteration' | null;
+  limited_by: 'run' | 'iteration' | 'preparation' | null;
   run_limit_tokens: number | null;
 }
 

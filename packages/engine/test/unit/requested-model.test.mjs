@@ -118,7 +118,7 @@ function commitPolicy(db, project, change) {
 test("requestedModelOf: the role's policy model where set, the backend's model where not; a qualification attempt's own; refused with the role's model and why", async (t) => {
   const { db, create } = scratch(t);
   const p = await create({ model_spec_writer: 'sonnet-rqm-a' });
-  assert.deepEqual(requestedModelOf(db, p.id, 'spec_writer'), { role: 'spec_writer', provider: 'scripted', model: 'sonnet-rqm-a', resolution: 'scripted', refusal: null, backend_model: 'scripted' });
+  assert.deepEqual(requestedModelOf(db, p.id, 'spec_writer'), { role: 'spec_writer', provider: 'scripted', model: 'sonnet-rqm-a', resolution: 'scripted', refusal: null, backend_model: 'scripted', trust_entry: null });
   // A role whose policy names its schema default.
   assert.equal(requestedModelOf(db, p.id, 'builder').model, roleModel(db, p.id, 'builder'));
   // Not set: the backend's own model. Every dispatched role's key has a
@@ -127,7 +127,7 @@ test("requestedModelOf: the role's policy model where set, the backend's model w
   db.prepare(`UPDATE policy_revisions SET effective = json_set(effective, '$.model_architect', '') WHERE project = ?`).run(p.id);
   assert.equal(roleModel(db, p.id, 'architect'), 'opus', 'an empty key reads as its default');
   assert.equal(roleModel(db, p.id, 'rqm_keyless'), null);
-  assert.deepEqual(requestedModelOf(db, p.id, 'rqm_keyless'), { role: 'rqm_keyless', provider: 'scripted', model: 'scripted', resolution: 'scripted', refusal: null, backend_model: 'scripted' });
+  assert.deepEqual(requestedModelOf(db, p.id, 'rqm_keyless'), { role: 'rqm_keyless', provider: 'scripted', model: 'scripted', resolution: 'scripted', refusal: null, backend_model: 'scripted', trust_entry: null });
   // A qualification attempt's backend keeps its model, whatever the role's.
   assert.deepEqual(requestedModelOf(db, p.id, 'spec_writer', { kind: 'attempt', backend: 'claude', version: '2.0.0', model: 'claude-rqm-attempt' }), {
     role: 'spec_writer',
@@ -136,6 +136,7 @@ test("requestedModelOf: the role's policy model where set, the backend's model w
     resolution: 'attempt',
     refusal: null,
     backend_model: 'claude-rqm-attempt',
+    trust_entry: null,
   });
   // Refused now (a real backend with no active entry): the model the role
   // requests is still what a run would record, the refusal beside it.

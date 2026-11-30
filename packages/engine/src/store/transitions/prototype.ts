@@ -461,7 +461,10 @@ export interface EffectiveAllowance {
   // What the iteration has left now; null when it has no token allowance.
   available_tokens: number | null;
   effective_limit_tokens: number;
-  limited_by: 'run' | 'iteration';
+  // DECISIONS item 68: 'preparation' where a brief preparation's own run
+  // limit (prototype_preparation_run_tokens) binds, below the per-run limit
+  // and what the iteration has left.
+  limited_by: 'run' | 'iteration' | 'preparation';
 }
 
 // The effective allowance of a run asking `runLimit` of the iteration now;
@@ -477,15 +480,48 @@ export function effectiveAllowanceOf(db: Db, it: IterationRowLite, runLimit: num
     : { iteration: it.id, run_limit_tokens: runLimit, available_tokens: available, effective_limit_tokens: runLimit, limited_by: 'run' };
 }
 
+// DECISIONS item 68 (Sean 2026-11-30: "the Request a change preview,
+// preparation manifest, dispatch reservation, and enforced run limit must
+// agree"): a brief preparation's run limit is the lower of the per-run limit
+// (`budget_run_billable_tokens`) and the preparation's own
+// (`prototype_preparation_run_tokens`, "the preparation run's token limit, at
+// most"), whether the allowance or the owner authorized it. Build and every
+// other kind keep the per-run limit. `binds`: the preparation's own is the
+// lower.
+export interface PreparationRunLimit {
+  run_limit_tokens: number;
+  budget_run_billable_tokens: number;
+  preparation_run_tokens: number | null;
+  binds: boolean;
+}
+export function preparationRunLimit(policy: Record<string, unknown>): PreparationRunLimit {
+  const perRun = policy.budget_run_billable_tokens as number;
+  const prep = typeof policy.prototype_preparation_run_tokens === 'number' ? policy.prototype_preparation_run_tokens : null;
+  const binds = prep !== null && prep < perRun;
+  return { run_limit_tokens: binds ? prep! : perRun, budget_run_billable_tokens: perRun, preparation_run_tokens: prep, binds };
+}
+
+// A brief preparation's effective allowance (S5, under its own run limit):
+// labelled `preparation` where that limit binds; `iteration` where what the
+// iteration has left is at or below it (and below the per-run limit).
+export function preparationEffectiveAllowance(db: Db, it: IterationRowLite, account?: IterationAccount): EffectiveAllowance | null {
+  const pr = preparationRunLimit(projectPolicy(db, it.project));
+  const e = effectiveAllowanceOf(db, it, pr.run_limit_tokens, account);
+  if (e === null || !pr.binds) return e;
+  if (e.available_tokens !== null && e.available_tokens <= pr.run_limit_tokens) return { ...e, effective_limit_tokens: e.available_tokens, limited_by: 'iteration' };
+  return { ...e, limited_by: 'preparation' };
+}
+
 // The effective allowance of a run of the project dispatched now:
 // `undefined` when no iteration admits it (a planned project, or no
-// attributable iteration), null when the iteration has none to give.
-export function dispatchAllowance(db: Db, project: string, runLimit: number): EffectiveAllowance | null | undefined {
+// attributable iteration), null when the iteration has none to give. A brief
+// preparation's (`preparation`) under its own run limit (DECISIONS item 68).
+export function dispatchAllowance(db: Db, project: string, runLimit: number, opts: { preparation?: boolean } = {}): EffectiveAllowance | null | undefined {
   const mode = (db.prepare('SELECT "mode" FROM "projects" WHERE "id" = ?').get(project) as { mode: string } | undefined)?.mode;
   if (mode !== 'rapid_prototype') return undefined;
   const it = currentRow(db, project);
   if (!it || !ATTRIBUTABLE_STATUSES.includes(it.status)) return undefined;
-  return effectiveAllowanceOf(db, it, runLimit);
+  return opts.preparation === true ? preparationEffectiveAllowance(db, it) : effectiveAllowanceOf(db, it, runLimit);
 }
 
 // A session turn's (S5, as a one-shot's): the session's cumulative bound,
@@ -660,8 +696,11 @@ export function iterationVerdict(db: Db, it: IterationRowLite, ask: DispatchAsk,
 // The ask of a one-shot work item's dispatch: its run limit, and a repair
 // when the item is re-dispatched after a failed run (runs.ts claimDispatch
 // counts it).
-export function askOfItem(db: Db, item: { id: string; project: string; repair_due: number; repair_attempts: number }): DispatchAsk {
-  return { reservation: projectPolicy(db, item.project).budget_run_billable_tokens!, repair: item.repair_due === 1, item_repairs: item.repair_attempts, work_item: item.id };
+// A brief preparation's reservation is its own run limit (DECISIONS item 68).
+export function askOfItem(db: Db, item: { id: string; project: string; repair_due: number; repair_attempts: number; kind?: string }): DispatchAsk {
+  const policy = projectPolicy(db, item.project);
+  const reservation = item.kind === 'brief_preparation' ? preparationRunLimit(policy).run_limit_tokens : policy.budget_run_billable_tokens!;
+  return { reservation, repair: item.repair_due === 1, item_repairs: item.repair_attempts, work_item: item.id };
 }
 
 // The ask of a session's opening: the session's own run budget, no repair.
