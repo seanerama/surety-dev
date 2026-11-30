@@ -62,6 +62,23 @@
 //                same ending, but exit 1 at once, without waiting for the
 //                proxy's answer; the time the CONNECT was written is saved
 //                as fake-claude-connect.json beside the mode file
+//   report_model: (M647, DECISIONS item 68) the model id the init event,
+//                every assistant message and the result's modelUsage name in
+//                place of the --model value, as the real stream names the
+//                model an alias ran (`--model opus` observed as
+//                claude-opus-5-5); absent, the --model value as before
+//   no_cost:     (M647) true: the result carries no total_cost_usd, so the
+//                engine prices the usage from its price table (cost_status
+//                estimated) instead of recording a reported cost
+//   usage:       (M647) role "complete" only: its one per-call usage and the
+//                result's totals, {input_tokens, cache_creation_input_tokens,
+//                cache_read_input_tokens, output_tokens}; absent, 600/0/0/40
+//   files:       (M647) role "complete" only: {path: content} written under
+//                /surety/workspace in place of src/fake-claude.txt (a Spec
+//                Writer's preparation writes .surety/spec/spec.md)
+//   result:      (M647) role "complete" only: the object written to
+//                /surety/out/result.json in place of the default summary (a
+//                preparation's result carries its brief)
 //   dump_context: true writes what this canary was shown (every file under
 //                /surety/context, and the prompt argument) as
 //                fake-claude-context-<kind>.json beside the mode file
@@ -98,7 +115,8 @@ if (mode.hide_title) process.title = 'w';
 
 const out = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const val = (flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : null);
-const model = val('--model') ?? 'claude-sonnet-5-5';
+// M647: the model the stream names; the --model value unless report_model.
+const model = mode.report_model ?? val('--model') ?? 'claude-sonnet-5-5';
 const templateTools = (val('--tools') ?? 'Read,Edit,Write,Bash,Glob,Grep').split(',');
 out({ type: 'system', subtype: 'init', tools: [...templateTools, ...(mode.extra_tools ?? [])], apiKeySource: mode.api_key_source ?? 'ANTHROPIC_API_KEY', model, session_id: val('--session-id'), permissionMode: 'bypassPermissions', mcp_servers: [] });
 
@@ -113,7 +131,7 @@ const success = (modelUsage, cost) => {
     out({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: cost, modelUsage: { [model]: modelUsage, [FALLBACK_MODEL]: { inputTokens: 10, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } } });
     return;
   }
-  out({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: cost, modelUsage: { [model]: modelUsage } });
+  out({ type: 'result', subtype: 'success', is_error: false, ...(mode.no_cost ? {} : { total_cost_usd: cost }), modelUsage: { [model]: modelUsage } });
 };
 
 // The guard's first half (SEAM.md §141): inside a sandbox, never the host's
@@ -147,13 +165,18 @@ if (mode.role === 'assistant_reply' && !existsSync('/surety/context/canary.json'
 
 if (mode.role === 'complete' && !existsSync('/surety/context/canary.json')) {
   // A role's run that does its work and ends with a valid result.
-  assistant('msg_r_1', { input_tokens: 600, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 40 });
+  const u = mode.usage ?? { input_tokens: 600, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 40 };
+  assistant('msg_r_1', u);
   if (existsSync('/surety/workspace')) {
-    mkdirSync('/surety/workspace/src', { recursive: true });
-    writeFileSync('/surety/workspace/src/fake-claude.txt', 'written by the fake claude\n');
+    const files = mode.files ?? { 'src/fake-claude.txt': 'written by the fake claude\n' };
+    for (const [rel, content] of Object.entries(files)) {
+      const path = join('/surety/workspace', rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    }
   }
-  writeFileSync('/surety/out/result.json', JSON.stringify({ status: 'completed', summary: 'fake: the role did its work' }));
-  success({ inputTokens: 600, outputTokens: 40, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }, 0.002);
+  writeFileSync('/surety/out/result.json', JSON.stringify(mode.result ?? { status: 'completed', summary: 'fake: the role did its work' }));
+  success({ inputTokens: u.input_tokens, outputTokens: u.output_tokens, cacheReadInputTokens: u.cache_read_input_tokens, cacheCreationInputTokens: u.cache_creation_input_tokens }, 0.002);
   process.exit(0);
 }
 
