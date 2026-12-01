@@ -109,15 +109,30 @@ test('--secret-file: the key held from a mode-600 file of the user, outside the 
 });
 
 test("Claude's price table and the attempt's estimate: labelled, under the run limit, null without a price", () => {
-  assert.deepEqual(CLAUDE_PRICE_TABLE.models['claude-sonnet-5-5'], { input: 2, cache_write: 2.5, cached_in: 0.2, out: 10 });
-  assert.match(CLAUDE_PRICE_TABLE.version, /cache-write-1.25x-input-derived/, 'the derived cache-write rate is labelled');
+  // DECISIONS item 68: the official page as read on 2026-11-30, quoted
+  // verbatim (base input, 5m cache writes, cache hits, output; USD per MTok).
+  assert.equal(CLAUDE_PRICE_TABLE.version, 'anthropic-pricing-page-2026-11-30');
+  assert.equal(CLAUDE_PRICE_TABLE.source, 'https://platform.claude.com/docs/en/about-claude/pricing');
+  assert.equal(CLAUDE_PRICE_TABLE.read_on, '2026-11-30');
+  assert.deepEqual(CLAUDE_PRICE_TABLE.models, {
+    'claude-opus-5-5': { input: 4, cache_write: 5, cached_in: 0.2, out: 20 },
+    'claude-opus-5': { input: 5, cache_write: 6.25, cached_in: 0.5, out: 25 },
+    'claude-sonnet-5-5': { input: 2, cache_write: 2.5, cached_in: 0.1, out: 10 },
+  }, 'the three rows of the page, nothing else priced');
   assert.deepEqual(attemptSpendEstimate('claude', 'claude-sonnet-5-5', 300_000), { usd: 9, price_version: CLAUDE_PRICE_TABLE.version });
-  assert.equal(attemptSpendEstimate('claude', 'some-other-model', 300_000), null);
+  assert.deepEqual(attemptSpendEstimate('claude', 'claude-opus-5-5', 100_000, 1), { usd: 2, price_version: CLAUDE_PRICE_TABLE.version }, '100,000 × 20 / 1,000,000');
+  assert.deepEqual(attemptSpendEstimate('claude', 'claude-opus-5-5', 1_500_000, 1), { usd: 30, price_version: CLAUDE_PRICE_TABLE.version }, '1,500,000 × 20 / 1,000,000');
+  assert.deepEqual(attemptSpendEstimate('claude', 'claude-opus-5', 100_000, 1), { usd: 2.5, price_version: CLAUDE_PRICE_TABLE.version });
+  for (const unpriced of ['opus', 'sonnet', 'claude-haiku-5', 'some-other-model']) assert.equal(attemptSpendEstimate('claude', unpriced, 300_000), null, `${unpriced}: no price, never 0 or a neighbour's`);
   assert.equal(attemptSpendEstimate('scripted', 'claude-sonnet-5-5', 300_000), null);
   const n = normalizeFor('claude', { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 10_000, output_tokens: 500, model: 'claude-sonnet-5-5', usage_final: true });
   assert.equal(n.cost_status, 'estimated', 'no reported cost: estimated from the table');
-  assert.equal(n.cost_usd, (1000 * 2 + 10_000 * 0.2 + 500 * 10) / 1e6);
-  assert.match(n.normalization_version, /anthropic-list-2026-09-25/);
+  assert.equal(n.cost_usd, (1000 * 2 + 10_000 * 0.1 + 500 * 10) / 1e6);
+  assert.match(n.normalization_version, /\+anthropic-pricing-page-2026-11-30$/);
+  const o = normalizeFor('claude', { input_tokens: 1000, cache_creation_input_tokens: 2000, cache_read_input_tokens: 10_000, output_tokens: 500, model: 'claude-opus-5-5', usage_final: true });
+  assert.equal(o.cost_status, 'estimated');
+  assert.equal(o.cost_usd, Math.round(((1000 * 4 + 2000 * 5 + 10_000 * 0.2 + 500 * 20) / 1e6) * 1e9) / 1e9, 'cache writes at the page\'s 5m rate');
+  assert.equal(normalizeFor('claude', { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 5, model: 'opus', usage_final: true }).cost_status, 'unknown', 'an alias observed as the model is not priced');
   assert.equal(normalizeFor('claude', { input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, model: 'claude-sonnet-5-5' }).cost_status, 'unknown', 'an unknown amount: unknown, never estimated from a part');
 });
 

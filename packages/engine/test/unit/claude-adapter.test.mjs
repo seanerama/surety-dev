@@ -141,8 +141,8 @@ test('no reported cost: estimated from the price table with its version, never z
   assert.equal(raw.usage_scope, 'main_loop');
   assert.equal(final, true);
   assert.equal(n.cost_status, 'estimated');
-  assert.equal(n.cost_usd, (5 * 2 + 100 * 2.5 + 0 * 0.2 + 7 * 10) / 1e6, 'cache writes at their own rate');
-  assert.match(n.normalization_version, /^claude-stream-json-1\+anthropic-list-/);
+  assert.equal(n.cost_usd, (5 * 2 + 100 * 2.5 + 0 * 0.1 + 7 * 10) / 1e6, 'cache writes at their own rate');
+  assert.match(n.normalization_version, /^claude-stream-json-1\+anthropic-pricing-page-2026-11-30$/);
   const other = normalizeFor('claude', { ...raw, model: 'a-model-without-a-price' });
   assert.equal(other.cost_status, 'unknown');
   assert.equal(other.cost_usd, null);

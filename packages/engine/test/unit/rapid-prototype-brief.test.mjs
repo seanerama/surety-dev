@@ -326,7 +326,8 @@ test('a paid provider: the question states the provider, model and the estimate 
   db.prepare('UPDATE policy_revisions SET effective = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(rev.effective), backend_spec_writer: 'claude', model_spec_writer: 'claude-sonnet-5-5' }), rev.id);
   const m = transact(db, ENGINE_ACTOR, (tx) => B.preparationManifest(tx.db, p.iteration));
   assert.deepEqual([m.provider, m.model, m.paid, m.estimated_usd, m.resolution], ['claude', 'claude-sonnet-5-5', true, 15, 'refused']);
-  assert.match(m.estimate_basis, /^1500000 billable tokens at the output rate of claude-sonnet-5-5 in price table anthropic-list/);
+  assert.match(m.estimate_basis, /^1500000 billable tokens at the output rate of claude-sonnet-5-5 \(\$10 per million tokens: 1500000 × 10 \/ 1000000 = \$15\.00\) in price table anthropic-pricing-page-2026-11-30 \(https:\/\/platform\.claude\.com\/docs\/en\/about-claude\/pricing, read 2026-11-30\)/);
+  assert.deepEqual([m.priced_as, m.alias_resolution, m.limited_by], ['claude-sonnet-5-5', null, 'iteration']);
   // The open question no longer matches its manifest: reviewed, it is invalidated and asked again by the owner's request.
   const [old] = decisionsOf(db, p.id, 'prototype_preparation_approval');
   transact(db, ENGINE_ACTOR, (tx) => tx.db.prepare(`UPDATE decisions SET status = 'invalidated' WHERE id = ?`).run(old.id));

@@ -85,16 +85,23 @@ export const CLAUDE_NORMALIZATION = 'claude-stream-json-1';
 
 // The price table for a cost Claude Code did not report (D1 §13.2, D2 C4;
 // SEAM.md §161): USD per million tokens, by model, its version on every
-// estimated row. The figures are Anthropic's first-party list rates as the
-// Claude API reference gave them on 2026-09-25, pinned by the Verifier and
-// pending Sean's confirmation on his console; billable input (input plus
-// cache creation) at the input rate. An estimate is never a maximum.
-// Cache writes at their own rate: 1.25 times the input rate (Anthropic's
-// list multiplier for five-minute cache writes), labelled as derived, where
-// the table gives none of its own (E74 item 3).
+// estimated row. DECISIONS item 68 (Sean 2026-11-30, "a dated official
+// Anthropic price source"): the figures are Anthropic's "Model pricing"
+// table at https://platform.claude.com/docs/en/about-claude/pricing as read
+// on 2026-11-30, quoted verbatim (base input, 5-minute cache writes, cache
+// hits and refreshes, output); billable input (input plus cache creation)
+// at the input rate, cache writes at the page's own 5-minute rate. A model
+// the page does not list has no price here: unknown, never 0 and never a
+// neighbour's. An estimate is never a maximum.
 export const CLAUDE_PRICE_TABLE = {
-  version: 'anthropic-list-2026-09-25-unconfirmed+cache-write-1.25x-input-derived',
-  models: { 'claude-sonnet-5-5': { input: 2, cache_write: 2.5, cached_in: 0.2, out: 10 } } as Record<string, { input: number; cache_write?: number; cached_in: number; out: number }>,
+  version: 'anthropic-pricing-page-2026-11-30',
+  source: 'https://platform.claude.com/docs/en/about-claude/pricing',
+  read_on: '2026-11-30',
+  models: {
+    'claude-opus-5-5': { input: 4, cache_write: 5, cached_in: 0.2, out: 20 },
+    'claude-opus-5': { input: 5, cache_write: 6.25, cached_in: 0.5, out: 25 },
+    'claude-sonnet-5-5': { input: 2, cache_write: 2.5, cached_in: 0.1, out: 10 },
+  } as Record<string, { input: number; cache_write: number; cached_in: number; out: number }>,
 };
 
 function normalizeClaude(raw: Record<string, unknown>): Normalized {
@@ -121,7 +128,7 @@ function normalizeClaude(raw: Record<string, unknown>): Normalized {
   // their own rate.
   const prices = base.model_observed === null ? undefined : CLAUDE_PRICE_TABLE.models[base.model_observed];
   if (prices && raw.usage_final === true && input !== null && creation !== null && base.cached_in !== null && base.out !== null) {
-    const usd = (input * prices.input + creation * (prices.cache_write ?? prices.input * 1.25) + base.cached_in * prices.cached_in + base.out * prices.out) / 1_000_000;
+    const usd = (input * prices.input + creation * prices.cache_write + base.cached_in * prices.cached_in + base.out * prices.out) / 1_000_000;
     return { ...base, cost_status: 'estimated', cost_usd: money(usd), normalization_version: `${CLAUDE_NORMALIZATION}+${CLAUDE_PRICE_TABLE.version}` };
   }
   return { ...base, cost_status: 'unknown', cost_usd: null };
@@ -1217,4 +1224,16 @@ function sessionPriorSpend(db: Db, invocation: string): number {
 export function sessionSpendAt(db: Db, args: { invocation: string; current: number | null }): number | null {
   if (args.current === null) return null;
   return sessionPriorSpend(db, args.invocation) + args.current;
+}
+
+// The output rate (USD per million tokens) a provider's price table gives a
+// model, and the table's source as read; null where the model has none
+// (DECISIONS item 68: an estimate's basis says the rate and the source).
+export function outputRateOf(provider: string, model: string): number | null {
+  if (provider === 'codex') return CODEX_PRICE_TABLE.models[model]?.out ?? null;
+  if (provider === 'claude') return CLAUDE_PRICE_TABLE.models[model]?.out ?? null;
+  return null;
+}
+export function priceTableSourceOf(provider: string): string | null {
+  return provider === 'claude' ? `${CLAUDE_PRICE_TABLE.source}, read ${CLAUDE_PRICE_TABLE.read_on}` : null;
 }

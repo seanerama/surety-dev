@@ -783,7 +783,13 @@ export function claimDispatch(tx: Tx, args: ClaimArgs): Claim | null {
   // iteration has left, fixed on its receipt below. The check above refused
   // a dispatch that would get none; read again here, in the claim's own
   // transaction, so two claims never both reserve the same remainder.
-  const allowance = canary ? undefined : dispatchAllowance(tx.db, item.project, projectPolicy(tx.db, item.project).budget_run_billable_tokens!);
+  // DECISIONS item 68: a brief preparation's under its own run limit, the
+  // lower of the per-run limit and prototype_preparation_run_tokens, under
+  // the allowance or the owner's approval alike: its reservation, its
+  // unknown allowance and its mid-run stop.
+  const allowance = canary
+    ? undefined
+    : dispatchAllowance(tx.db, item.project, projectPolicy(tx.db, item.project).budget_run_billable_tokens!, { preparation: item.kind === 'brief_preparation' });
   if (allowance === null) return null;
   // The run's base: the checkpoint the work continues from (D1 §7.4), or the
   // commit the registry expects the integration branch at.

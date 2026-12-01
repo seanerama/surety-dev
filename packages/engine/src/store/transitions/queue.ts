@@ -49,6 +49,8 @@ import { deploymentEvidenceOf } from './alpha-gap.js';
 import { engineSettings, policyRevision, projectEffective } from './settings.js';
 import { type Tx, delegationOf } from './tx.js';
 import { canaryKindsOf } from '../../trust/canaries.js';
+import { priceRunLimit } from './preparation-price.js';
+import { requestedModelOf } from './requested-model.js';
 import { admissionRefusal, attemptAdmission } from './qualification-budget.js';
 import { activateEntry, attemptManifest, authorizeAttempt, currentHostQualification, entryManifest, getAttempt, getEntry, getHostRow } from './trust.js';
 import { type WorkRow, getWorkItem, observeTrigger, originOfItem, originOfRun, transitionWork } from './work.js';
@@ -1188,18 +1190,50 @@ export function widenPreview(tx: Tx, project: string, change: Policy): Preview |
       { key: 'approve', label: 'Approve', consequence: `The policy is committed with ${widens.join(', ')} raised.`, effect: { change, policy: sorted } },
       { key: 'reject', label: 'Reject', consequence: 'Nothing is changed.', effect: { change } },
     ],
-    question: `The policy change widens what the engine may do unasked (${widens.join(', ')}). Approve it to commit it.${allowanceText(widens, sorted)}`,
+    question: `The policy change widens what the engine may do unasked (${widens.join(', ')}). Approve it to commit it.${allowanceText(tx.db, project, widens, sorted)}`,
   };
 }
 
 // D8 (DECISIONS item 57): a widening that grants or widens the preparation
 // allowance states its model and limits.
 const ALLOWANCE_KEYS = ['prototype_preparation_allowance', 'prototype_preparation_model', 'prototype_preparation_run_tokens', 'prototype_preparation_usd_estimated'];
-function allowanceText(widens: string[], proposed: Record<string, unknown>): string {
+// DECISIONS item 68: beside the ceiling, the estimate at the price table of
+// the run the allowance would authorize (its limit: the lower of the
+// proposed per-run limit, iteration token allowance and preparation run
+// limit), at the model the Spec Writer's qualified entry resolves the named
+// model to where it is an alias; or why it cannot be estimated now.
+function allowanceText(db: Tx['db'], project: string, widens: string[], proposed: Record<string, unknown>): string {
   if (!widens.some((k) => ALLOWANCE_KEYS.includes(k)) || proposed.prototype_preparation_allowance !== 'per_iteration') return '';
   const model = typeof proposed.prototype_preparation_model === 'string' ? proposed.prototype_preparation_model : 'none named (no run is authorized until one is)';
-  const usd = typeof proposed.prototype_preparation_usd_estimated === 'number' ? `$${proposed.prototype_preparation_usd_estimated.toFixed(2)}` : 'unknown';
-  return ` The preparation allowance authorizes one Spec Writer brief preparation run per iteration without asking you: model ${model}, at most ${String(proposed.prototype_preparation_run_tokens)} billable tokens for the run, an estimated ${usd} at most at the price table (an estimate, not a cap). Each Iterate says when it uses it; a run outside it is asked of you. Revoke it by setting prototype_preparation_allowance to off.`;
+  const cap = typeof proposed.prototype_preparation_usd_estimated === 'number' ? proposed.prototype_preparation_usd_estimated : null;
+  const usd = cap === null ? 'unknown' : `$${cap.toFixed(2)}`;
+  const runTokens = proposed.prototype_preparation_run_tokens;
+  const tail = allowanceEstimateText(db, project, proposed, cap) ?? `, an estimated ${usd} at most at the price table (an estimate, not a cap)`;
+  return ` The preparation allowance authorizes one Spec Writer brief preparation run per iteration without asking you: model ${model}, at most ${String(runTokens)} billable tokens for the run${tail}. Each Iterate says when it uses it; a run outside it is asked of you. Revoke it by setting prototype_preparation_allowance to off.`;
+}
+
+function allowanceEstimateText(db: Tx['db'], project: string, proposed: Record<string, unknown>, cap: number | null): string | null {
+  const named = typeof proposed.prototype_preparation_model === 'string' ? proposed.prototype_preparation_model : null;
+  const at = named === null ? -1 : named.indexOf('/');
+  if (at <= 0) return null;
+  const provider = named!.slice(0, at);
+  const model = named!.slice(at + 1);
+  const ceiling = cap === null ? 'an unknown ceiling' : `the $${cap.toFixed(2)} ceiling`;
+  if (provider === 'scripted') return `, an estimated ${cap === null ? 'unknown' : `$${cap.toFixed(2)}`} at most at the price table (an estimate, not a cap; the scripted provider is unpaid)`;
+  const nums = [proposed.budget_run_billable_tokens, proposed.prototype_budget_tokens, proposed.prototype_preparation_run_tokens].filter((v): v is number => typeof v === 'number');
+  if (nums.length === 0) return null;
+  const limit = Math.min(...nums);
+  // The entry the Spec Writer's backend resolves to now, where it is the
+  // named provider: the only evidence of what an alias runs.
+  const rm = requestedModelOf(db, project, 'spec_writer');
+  const onEntry = rm.provider === provider && rm.resolution === 'entry';
+  const price = priceRunLimit(db, { provider, model, role: 'spec_writer', resolution: onEntry ? 'entry' : 'refused', trust_entry: onEntry ? rm.trust_entry : null }, limit);
+  const forRun = limit === proposed.prototype_preparation_run_tokens ? '' : ` for a run of ${limit} billable tokens`;
+  if (price.estimated_usd === null) return `: its cost cannot be estimated now (${price.estimate_basis}), so each Iterate asks you until it can, within ${ceiling} estimated at the price table (an estimate, not a cap)`;
+  const ar = price.alias_resolution;
+  const as = ar === null ? String(price.priced_as) : `${String(price.priced_as)} (the model \`${model}\` resolves to on the qualified entry ${String(ar.trust_entry)}, ${ar.observations} observation${ar.observations === 1 ? '' : 's'})`;
+  const within = cap === null ? `against ${ceiling}` : price.estimated_usd <= cap ? `within ${ceiling}` : `over ${ceiling}, so each Iterate asks you`;
+  return `: at the price table an estimated $${price.estimated_usd.toFixed(2)}${forRun} for ${as}, ${within}; an estimate, not a cap`;
 }
 
 const changeOf = (d: Subject): Policy =>

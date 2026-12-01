@@ -625,7 +625,7 @@ Statuses that own a run: claimed, executing, integrating, integrated, verifying,
 - `design_approval`: enabled; manifest design_version, architecture_version, design_check, asset_manifest_version, selection, tree_blobs, spec_version, spec_change_diff_hash, inventory_digest, roadmap_version, plan_versions
 - `design_due`: enabled; manifest stage, held_stages, stale_screens, policy_revision, inventory_failure, reason
 - `design_verdicts`: enabled; manifest review, review_blob, evidence
-- `prototype_preparation_approval`: enabled; manifest iteration, iteration_seq, iteration_status, role, provider, model, resolution, run_token_limit, estimated_usd, estimate_basis, paid, authorizes, idea_version, idea_blob, policy_revision, continues, change
+- `prototype_preparation_approval`: enabled; manifest iteration, iteration_seq, iteration_status, role, provider, model, resolution, run_token_limit, estimated_usd, estimate_basis, priced_as, alias_resolution, limited_by, limits, paid, authorizes, idea_version, idea_blob, policy_revision, continues, change
 - `deployment_target_approval`: enabled; manifest iteration, candidate, candidate_revision, environment, environment_name, adapter, adapter_version, port, exposure_note, config, config_identity, brief_target, origin, consequence, policy_revision
 
 ## A.9 Configuration
