@@ -15,7 +15,8 @@ import { type ConfigContent, DESIGN_PREVIEW_ENV, type SealedArtifact, environmen
 import { seamArtifactFreeBytes } from '../testing/seam.js';
 import { ArtifactRefused, BUILDER, type Sealed, homeFreeBytes, removeUnrecorded, sealArtifact } from './artifact.js';
 import { candidateTree } from './compatibility-eval.js';
-import { configIdentity, homeHash, secretDigests, validateConfig } from './config.js';
+import { configIdentity, homeHash, refuseLanguageMismatch, secretDigests, validateConfig } from './config.js';
+import { hostRuntimes } from './host-runtimes.js';
 import { checkServingEntry, checkStaticEntry, servingSpec, staticSpec } from './static-site.js';
 import { type ServingProposal, prepareServingProposal } from './serving-install.js';
 import { confirmRequired } from '../store/transitions/deploy-target.js';
@@ -23,13 +24,18 @@ import { confirmRequired } from '../store/transitions/deploy-target.js';
 // PUT /v1/projects/:p/environments/:e/config (D4 §3.2; Q5): the body is the
 // version's content. Validated, its secret references resolved to digests
 // of the values the engine holds, its identity computed.
-export async function prepareConfig(rt: Runtime, project: string, name: string, body: unknown): Promise<Record<string, unknown>> {
+// `written`: the owner's body (PUT); false for the stored content written
+// again by resolve-secrets, which the language check does not re-judge.
+export async function prepareConfig(rt: Runtime, project: string, name: string, body: unknown, written = true): Promise<Record<string, unknown>> {
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) {
     throw new Refusal(422, 'config_invalid', `"${name}" is not an environment name.`, 'Name the environment with lower-case letters, digits, "-" and "_".', { field: 'environment' });
   }
   // The design preview's environment is the engine's (D7 §5.7; G4).
   if (name === DESIGN_PREVIEW_ENV) throw environmentReserved(project);
   const content: ConfigContent = validateConfig(body);
+  // Row M649: a start file and a runtime of different languages, refused
+  // before anything is resolved or written.
+  if (written) refuseLanguageMismatch(content, hostRuntimes());
   const digests = secretDigests(rt.home, content);
   // A static configuration, or a service configuration explicitly declaring
   // `serving` (DECISIONS item 41; the owner's ruling of 2026-11-24): the
@@ -72,7 +78,7 @@ export async function prepareResolveSecrets(rt: Runtime, project: string, name: 
   }
   const content = await rt.read<ConfigContent | null>('environment.config_content', { project, name });
   if (content === null) throw new Refusal(404, 'not_found', `No configured environment "${name}".`, 'Write its configuration first (PUT …/config).', { environment: name });
-  return prepareConfig(rt, project, name, content);
+  return prepareConfig(rt, project, name, content, false);
 }
 
 // POST /v1/projects/:p/environments/:e/relay (`surety env open`; D4 §5.2;

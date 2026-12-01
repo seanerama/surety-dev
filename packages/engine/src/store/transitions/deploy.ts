@@ -4059,18 +4059,41 @@ export function relaysReset(tx: Tx): void {
   for (const r of rows) relayClosed(tx, { environment: r.id, reason: 'engine_restart' });
 }
 
+// The operation under way on an environment (its orchestration not ended),
+// the latest by the store's order; undefined when none. The environment read
+// and the list form serve it (row M651).
+export function operationInFlight(db: Db, environment: string): { id: string; kind: string; status: string; stage: string } | undefined {
+  const row = db
+    .prepare(
+      `SELECT o."id", o."kind", o."status", o."orchestration_stage" FROM "operations" o
+       WHERE json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" IS NOT NULL AND o."orchestration_stage" <> 'ended' ORDER BY o."seq" DESC LIMIT 1`,
+    )
+    .get(environment) as { id: string; kind: string; status: string; orchestration_stage: string } | undefined;
+  return row ? { id: row.id, kind: row.kind, status: row.status, stage: row.orchestration_stage } : undefined;
+}
+
+// A configuration version's content as the environment read serves it
+// (row M650): every field as stored, the mode filled, the runtime's path and
+// digest (its language left for the main thread, null here), and `secrets`
+// the variable names only: no reference, no value, no digest. The check
+// secrets, references with no variable name, are not served.
+export function declaredOf(c: ConfigContent): Record<string, unknown> {
+  const { secrets, check_secrets: _checkSecrets, runtime, ...rest } = c;
+  return {
+    ...rest,
+    mode: modeOf(c),
+    runtime: runtime ? { path: runtime.path, sha256: runtime.sha256, language: null } : null,
+    secrets: Object.keys(secrets ?? {}).sort(),
+  };
+}
+
 export function readEnvironment(db: Db, args: { project: string; environment: string }) {
   const env = environmentByName(db, args.project, args.environment);
   if (!env) throw notFound('environment', args.environment);
   const config = currentConfig(db, env);
   const rec = db.prepare('SELECT * FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null; attempted: string | null; observed: string; running: string | null } | undefined;
   const running = parseJson<{ config: string; secret_digests: { ref: string; digest: string }[] }>(rec?.running ?? null);
-  const inFlight = db
-    .prepare(
-      `SELECT o."id", o."kind", o."status", o."orchestration_stage" FROM "operations" o
-       WHERE json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" IS NOT NULL AND o."orchestration_stage" <> 'ended' ORDER BY o."seq" DESC LIMIT 1`,
-    )
-    .get(env.id) as { id: string; kind: string; status: string; orchestration_stage: string } | undefined;
+  const inFlight = operationInFlight(db, env.id);
   const conditions: string[] = [];
   // A held value no longer the one the running service was given (a version
   // `secrets_changed`) is pending replacement too (D4 §§3.2, 7.4; E116).
@@ -4088,7 +4111,11 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       name: env.name,
       adapter: env.adapter,
       prefix: env.prefix,
-      config: config ? { id: config.id, version: config.version, config_identity: config.config_identity, status: config.status } : null,
+      // Row M650 (DECISIONS item 71): the current version's content as
+      // written, `declared`, its secret references served by their variable
+      // names only; `runtime.language` is the main thread's to resolve
+      // against the host's runtimes (api/server.ts; deploy/host-runtimes.ts).
+      config: config ? { id: config.id, version: config.version, config_identity: config.config_identity, status: config.status, declared: declaredOf(configContent(config)) } : null,
       // SHAPES.md §2: the configuration's mode (null with none), and for a
       // static one its entry and the server the latest deployment ran (null
       // before any).
@@ -4114,7 +4141,7 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       observed: observedRead(db, { project: env.project, observed: rec?.observed ?? null, now: nowIso(), environment: env.id, name: env.name }),
       // Every out-of-band change not settled, open or acknowledged (§6.3).
       out_of_band: environmentChangesRead(db, env.id),
-      operation_in_flight: inFlight ? { id: inFlight.id, kind: inFlight.kind, status: inFlight.status, stage: inFlight.orchestration_stage } : null,
+      operation_in_flight: inFlight ? { id: inFlight.id, kind: inFlight.kind, status: inFlight.status, stage: inFlight.stage } : null,
       supervision,
       teardown_requested_at: env.teardown_requested_at,
       conditions,

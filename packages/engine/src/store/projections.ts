@@ -9,7 +9,7 @@
 import { restoredOf } from './transitions/restore.js';
 import type { Database } from 'better-sqlite3';
 
-import { nowIso, nowMs } from '../clock.js';
+import { nowIso } from '../clock.js';
 import { Refusal } from '../refusal.js';
 import { notFound, parseJson } from './transitions/common.js';
 import { answerAsRecorded } from './transitions/delegation.js';
@@ -19,8 +19,8 @@ import { projectNotFound } from './transitions/project.js';
 import { effectiveVersion } from './transitions/protected.js';
 import { dispatchBlocker, heldByPlan, requalificationHold } from './transitions/runs.js';
 import { type EnvelopeHold, envelopeHold } from './transitions/envelope.js';
-import { DESIGN_PREVIEW_ENV, deployParts, journalEvents, readEnvironment } from './transitions/deploy.js';
-import { observationEnd, readLogs } from './transitions/observe.js';
+import { DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, readEnvironment } from './transitions/deploy.js';
+import { observedRead, readLogs } from './transitions/observe.js';
 import { projectOptions, projectPolicy } from './transitions/settings.js';
 import { HOLDING_STATUSES, OPEN_ITERATION_STATUSES, currentDeploymentRequest, currentIteration, prototypeBlocker } from './transitions/prototype.js';
 import { resultState } from './transitions/gates.js';
@@ -650,59 +650,55 @@ function servedOutputKind(db: Db, project: string, trees: TreeAnswer[] = []): Ou
   }
 }
 
+// Each environment's row (the project read's `environments[]`, GET
+// …/environments). Its observation is the environment read's (observe.ts
+// observedRead: freshness, what ended it, by the store's order), the same
+// fields, with the generation it observed; beside it the environment's
+// current and last verified generations and the operation under way (row
+// M651; DECISIONS item 71), so a list tells an observation of what ran
+// before from one of what runs now.
 function environmentRows(db: Db, project: string) {
-  const bound = projectPolicy(db, project).observation_freshness_bound! * 1000;
-  const now = nowMs();
+  const now = nowIso();
   const rows = db
     .prepare(
-      `SELECT e."id", e."name", r."observed" FROM "environments" e LEFT JOIN "environment_records" r ON r."environment" = e."id"
+      `SELECT e."id", e."name", e."current_generation", r."observed", r."last_verified" FROM "environments" e LEFT JOIN "environment_records" r ON r."environment" = e."id"
        WHERE e."project" = ? ORDER BY e.rowid, e."id"`,
     )
-    .all(project) as { id: string; name: string; observed: string | null }[];
+    .all(project) as { id: string; name: string; current_generation: number | null; observed: string | null; last_verified: string | null }[];
   return rows.map((row) => {
-    const stored = parseJson<{ id?: string; condition: string; observed_at: string | null; source: string | null; deployment_generation?: number | null }>(row.observed);
-    if (stored === null || stored.observed_at === null) {
+    const verified = parseJson<{ generation?: unknown }>(row.last_verified);
+    const inFlight = operationInFlight(db, row.id);
+    const generations = {
+      current_generation: row.current_generation,
+      verified_generation: typeof verified?.generation === 'number' ? verified.generation : null,
+      operation_in_flight: inFlight ? { kind: inFlight.kind, stage: inFlight.stage } : null,
+    };
+    const stored = parseJson<{ observed_at?: string | null }>(row.observed);
+    const read = stored === null || stored.observed_at == null ? null : observedRead(db, { project, observed: row.observed, now, environment: row.id, name: row.name });
+    if (read === null || read.freshness === null) {
       // Never observed: the condition is unknown, and nothing says when.
-      return { id: row.id, name: row.name, state: 'unknown', observed: { condition: 'unknown', observed_at: null, source: null, provenance: null, freshness: null, expires_at: null } };
+      return { id: row.id, name: row.name, state: 'unknown', ...generations, observed: { condition: 'unknown', observed_at: stored?.observed_at ?? null, source: null, provenance: null, freshness: null, expires_at: null, deployment_generation: null } };
     }
-    // Made before a teardown or deployment of the environment was finalized
-    // (the owner's ruling of 2026-10-29; observe.ts observationEndedBy): it
-    // expired then, and says nothing about now; the stored one is unchanged.
-    // "Before" by the store's order (DECISIONS item 51), its basis served.
-    const judged = observationEnd(db, {
-      environment: row.id,
-      observed_at: stored.observed_at,
-      generation: typeof stored.deployment_generation === 'number' ? stored.deployment_generation : null,
-      name: row.name,
-      observation: typeof stored.id === 'string' ? stored.id : null,
-    });
-    const ended = judged.end;
-    if (ended !== null) {
-      return {
-        id: row.id,
-        name: row.name,
-        state: 'unknown',
-        observed: { condition: 'unknown', stored_condition: stored.condition, observed_at: stored.observed_at, source: stored.source, provenance: 'observed', freshness: 'expired', expires_at: ended.finalized_at, ended_by: ended, order_basis: judged.order_basis },
-      };
-    }
-    const at = Date.parse(stored.observed_at);
-    const age = now - at;
-    const freshness = !Number.isFinite(age) || age > bound ? 'expired' : age > bound / 2 ? 'stale' : 'fresh';
+    const generation = read.deployment_generation;
     return {
       id: row.id,
       name: row.name,
       // The environment's state as the engine knows it now (SEAM.md §378):
-      // the condition observed, `unknown` when nothing current says.
-      state: freshness === 'expired' ? 'unknown' : stored.condition,
+      // the condition observed, `unknown` when nothing current says (an
+      // expired observation, or one a teardown or deployment ended).
+      state: read.condition as string,
+      ...generations,
       observed: {
-        // An expired observation says nothing about now (D1 §3.5).
-        condition: freshness === 'expired' ? 'unknown' : stored.condition,
-        observed_at: stored.observed_at,
-        source: stored.source,
+        condition: read.condition,
+        ...(read.stored_condition !== undefined ? { stored_condition: read.stored_condition } : {}),
+        observed_at: read.observed_at,
+        source: read.source ?? null,
         provenance: 'observed',
-        freshness,
-        expires_at: Number.isFinite(at) ? new Date(at + bound).toISOString() : null,
-        order_basis: judged.order_basis,
+        freshness: read.freshness,
+        expires_at: read.expires_at,
+        deployment_generation: typeof generation === 'number' ? generation : null,
+        ...(read.ended_by !== undefined ? { ended_by: read.ended_by } : {}),
+        ...(read.order_basis !== undefined ? { order_basis: read.order_basis } : {}),
       },
     };
   });

@@ -33,7 +33,8 @@ const txModule = await import(join(dist, 'store', 'transitions', 'tx.js'));
 const { transact, ENGINE_ACTOR } = txModule;
 const { writeConfigVersion } = await import(join(dist, 'store', 'transitions', 'deploy.js'));
 const { observationLapsed, ensureObservationJob } = await import(join(dist, 'store', 'transitions', 'observe.js'));
-const { readProject, readOneEnvironment } = await import(join(dist, 'store', 'projections.js'));
+const projections = await import(join(dist, 'store', 'projections.js'));
+const { readProject, readOneEnvironment } = projections;
 const { configureWorker } = await import(join(dist, 'testing', 'seam.js'));
 
 setEngineSettings({ lease_ttl: 90, git_deadline: 60, decision_targets: {}, incarnation: 'inc_1' });
@@ -249,4 +250,73 @@ test('item 51 finding 2 (d): rows recorded before the store order existed are co
   storedObservation(db, env, { id: 'obsh_new', at: new Date().toISOString(), seq: 5000 });
   const mixed = envRead(db).observed;
   assert.deepEqual([mixed.ended_by, mixed.order_basis], [undefined, 'timestamp_fallback'], JSON.stringify(mixed));
+});
+
+// ---- DECISIONS item 71 (row M651): the list row carries the observation's generation ----------
+
+// The fields the environment read's `observed` and the list row share agree.
+const shared = (row, read) => {
+  for (const k of Object.keys(row.observed)) if (k in read.observed) assert.deepEqual(row.observed[k], read.observed[k], `observed.${k}: list ${JSON.stringify(row.observed[k])}, read ${JSON.stringify(read.observed[k])}`);
+  assert.equal(row.current_generation, read.current_generation);
+  assert.equal(row.verified_generation, read.last_verified?.generation ?? null);
+  assert.deepEqual(row.operation_in_flight, read.operation_in_flight === null ? null : { kind: read.operation_in_flight.kind, stage: read.operation_in_flight.stage });
+};
+
+test('item 71 (M651): a replacement: the list row serves generation n+1 current and verified, the observation of n ended by the deployment; then n+1 observed, fresh; the operation under way', (t) => {
+  const { db, env } = environment(t);
+  const first = observe(db, env);
+  const before = listed(db);
+  assert.deepEqual([before.current_generation, before.verified_generation, before.operation_in_flight], [1, null, null]);
+  assert.equal(before.observed.deployment_generation, 1, JSON.stringify(before.observed));
+  assert.equal(before.observed.ended_by, undefined);
+  // (c) the replacing deployment under way, in verification.
+  db.prepare(
+    `INSERT INTO operations (id, created_at, project, seq, kind, target, subject, idempotency_key, semantic_generation, status, deadline_at, finalizer_inputs, orchestration_stage)
+     VALUES ('op_inflight', ?, 'prj_1', 900, 'deploy', ?, '{}', 'k_inflight', 1, 'in_progress', ?, '{}', 'verification')`,
+  ).run(AT, JSON.stringify({ environment: env }), AT);
+  assert.deepEqual(listed(db).operation_in_flight, { kind: 'deploy', stage: 'verification' });
+  shared(listed(db), envRead(db));
+  db.prepare(`UPDATE operations SET orchestration_stage = 'ended', status = 'succeeded' WHERE id = 'op_inflight'`).run();
+  // (a) finalized: generation 2 current and verified, generation 1's observation ended.
+  const op = finalize(db, env, { kind: 'deploy', generation: 2 });
+  db.prepare('UPDATE environments SET current_generation = 2 WHERE id = ?').run(env);
+  db.prepare('UPDATE environment_records SET last_verified = ? WHERE environment = ?').run(JSON.stringify({ generation: 2, at: op.finalized_at }), env);
+  const row = listed(db);
+  assert.deepEqual([row.current_generation, row.verified_generation, row.operation_in_flight], [2, 2, null]);
+  assert.equal(row.observed.deployment_generation, 1);
+  assert.equal(row.observed.ended_by?.kind, 'deployment', JSON.stringify(row.observed));
+  assert.equal(row.observed.ended_by.operation, op.id);
+  assert.equal(row.observed.freshness, 'expired');
+  assert.equal(row.observed.observed_at, first.observed_at);
+  assert.equal(row.state, 'unknown');
+  shared(row, envRead(db));
+  // (b) the first observation of generation 2.
+  observe(db, env);
+  const after = listed(db);
+  assert.equal(after.observed.deployment_generation, 2, JSON.stringify(after.observed));
+  assert.equal(after.observed.ended_by, undefined);
+  assert.equal(after.observed.freshness, 'fresh');
+  assert.equal(after.state, 'healthy');
+  shared(after, envRead(db));
+  // GET …/environments serves the same row.
+  const { readEnvironments } = projections;
+  assert.deepEqual(readEnvironments(db, { project: 'prj_1' }).environments.find((e) => e.name === 'alpha').observed, after.observed);
+});
+
+test('item 71 (M650): the environment read serves the current version as declared, secrets by variable name only', (t) => {
+  const { db } = environment(t);
+  const declared = envRead(db).config.declared;
+  assert.deepEqual(declared, { adapter: 'local_service', adapter_version: '1', targets: ['alpha'], start: ['node', 'server.mjs'], port: 8080, mode: 'service', runtime: { path: '/usr/bin/node', sha256: HEX, language: null }, secrets: [] });
+  const v2 = { ...SERVICE, start: ['/usr/bin/python3', 'server.py'], runtime: { path: '/usr/bin/python3', sha256: HEX }, env: { DATA_DIR: '/surety/state' }, secrets: { API_TOKEN: 'deploy/api_token' }, check_secrets: ['deploy/check_token'] };
+  transact(db, { actor_kind: 'human', actor_id: 'owner', request_id: null }, (tx) =>
+    writeConfigVersion(tx, { project: 'prj_1', name: 'alpha', content: v2, identity: 'sha256:alpha2', secretDigests: [{ ref: 'deploy/api_token', digest: 'hmac-sha256:x' }, { ref: 'deploy/check_token', digest: 'hmac-sha256:y' }], homeHash: 'abcdefabcdef', tree: null }),
+  );
+  const read = envRead(db);
+  assert.equal(read.config.version, 2);
+  assert.deepEqual(read.config.declared.secrets, ['API_TOKEN']);
+  assert.deepEqual(read.config.declared.env, { DATA_DIR: '/surety/state' });
+  assert.deepEqual(read.config.declared.start, ['/usr/bin/python3', 'server.py']);
+  const text = JSON.stringify(read.config.declared);
+  assert.ok(!text.includes('deploy/'), `no reference served in declared: ${text}`);
+  assert.ok(!text.includes('hmac-sha256'), `no digest served in declared: ${text}`);
 });

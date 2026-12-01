@@ -312,7 +312,7 @@ test('the project read, GET …/environments and GET …/environments/:e serve t
   assert.deepEqual([by.alpha.state, by.alpha.decision, by.alpha.declared], ['awaiting_decision', 'dec_1', PUBLIC]);
   assert.deepEqual([by.beta.state, by.beta.declared], ['not_proposed', null]);
   assert.equal(by.gamma, null, 'no configuration: null');
-  for (const e of project) assert.deepEqual(Object.keys(e).sort(), ['id', 'name', 'observed', 'serving_check', 'state']);
+  for (const e of project) assert.deepEqual(Object.keys(e).sort(), ['current_generation', 'id', 'name', 'observed', 'operation_in_flight', 'serving_check', 'state', 'verified_generation']);
   const one = readOneEnvironment(db, { project: 'prj_1', environment: 'alpha' }).environment;
   assert.deepEqual(one.serving_check, by.alpha);
 });

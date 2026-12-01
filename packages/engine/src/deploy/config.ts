@@ -15,6 +15,7 @@ import { heldSecret } from '../records/redact.js';
 import { ADAPTERS, type ConfigContent } from '../store/transitions/deploy.js';
 import { canonical } from '../store/transitions/common.js';
 import { CONFIG_MODES, STATIC_ENTRY_DEFAULT, STATIC_ROOT_DEFAULT, isPlainRelative } from './static-site.js';
+import { type HostRuntime, languageMismatch } from './host-runtimes.js';
 
 export const SECRET_DIGEST_KEY = 'secret-digest.key';
 
@@ -136,6 +137,24 @@ export function validateConfig(body: unknown): ConfigContent {
   }
   if (body.identity_method !== undefined && body.identity_method !== 'tree_digest') throw invalid('identity_method', 'must be tree_digest');
   return { ...body, ...(staticPart !== null ? { static: staticPart } : {}), ...(servingPart !== null ? { serving: servingPart } : {}) } as unknown as ConfigContent;
+}
+
+// A start file in one language under a runtime of another (row M649;
+// DECISIONS item 71): refused when the configuration is written, both
+// languages known from the runtimes the adapter read serves
+// (deploy/host-runtimes.ts). An unknown language on either side refuses
+// nothing; a static configuration names no start file. A validation
+// outcome in the answer, never a decision or a blocker; nothing is written.
+export function refuseLanguageMismatch(content: ConfigContent, runtimes: readonly HostRuntime[]): void {
+  const m = languageMismatch(content, runtimes);
+  if (m === null) return;
+  throw new Refusal(
+    422,
+    'config_invalid',
+    `The configuration's start file ${m.file} is ${m.file_language}, but its runtime ${m.runtime.path} (${m.runtime.id}) runs ${m.runtime.language}.`,
+    `Pin a ${m.file_language} runtime (GET /v1/adapters/local_service serves runtimes[], each with its path and sha256) as runtime and start[0], or start a ${m.runtime.language} file; no version was written.`,
+    { field: 'start', reason: 'runtime_language_mismatch', detail: { file: m.file, file_language: m.file_language, runtime: m.runtime } },
+  );
 }
 
 // A root and an entry under it (`static` in static mode, `serving` in
