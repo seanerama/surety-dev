@@ -595,7 +595,8 @@
       "M644-the-preparation-allowance.test.mjs",
       "M645-restoring-an-earlier-alpha.test.mjs",
       "M646-the-maintenance-job-replayed.test.mjs",
-      "M646-the-print-repair-on-the-real-check-runner.test.mjs"
+      "M646-the-print-repair-on-the-real-check-runner.test.mjs",
+      "M647-the-preparation-allowance-on-a-paid-provider.test.mjs"
     ]
   },
   "sandbox": [
@@ -720,7 +721,8 @@
     "M611-a-disposable-local-service-alpha.test.mjs",
     "M613-static-mode-on-a-real-unit.test.mjs",
     "M625-a-python-service-on-a-real-unit.test.mjs",
-    "M646-the-print-repair-on-the-real-check-runner.test.mjs"
+    "M646-the-print-repair-on-the-real-check-runner.test.mjs",
+    "M647-the-preparation-allowance-on-a-paid-provider.test.mjs"
   ],
   "exhaust": [
     "M133-resource-limits.test.mjs",
