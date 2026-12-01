@@ -596,7 +596,11 @@
       "M645-restoring-an-earlier-alpha.test.mjs",
       "M646-the-maintenance-job-replayed.test.mjs",
       "M646-the-print-repair-on-the-real-check-runner.test.mjs",
-      "M647-the-preparation-allowance-on-a-paid-provider.test.mjs"
+      "M647-the-preparation-allowance-on-a-paid-provider.test.mjs",
+      "M648-the-hosts-runtimes-served.test.mjs",
+      "M649-a-start-file-and-runtime-of-different-languages.test.mjs",
+      "M650-the-written-configuration-readable.test.mjs",
+      "M651-the-environment-list-carries-the-observations-generation.test.mjs"
     ]
   },
   "sandbox": [
