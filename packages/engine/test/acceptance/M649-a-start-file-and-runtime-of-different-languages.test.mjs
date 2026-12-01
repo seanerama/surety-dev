@@ -9,7 +9,8 @@
 // path) to a served runtime of another language, is answered 422
 // `config_invalid` `{field: 'start', reason: 'runtime_language_mismatch',
 // detail}` naming the file, its language and the runtime's; nothing is
-// written (no environment, no version, no event).
+// written (no environment, no version, no event of the configuration: the
+// one event is D1 §11.1's `api.act` audit of the refused request).
 //   (a) Node + server.py refused (Daily Five v1);
 //   (b) Python + app.mjs refused (also through the /usr/bin/python3 link,
 //       which resolves to a served real path);
@@ -82,7 +83,11 @@ describe('M649 a start file and a runtime of different languages, refused when w
     // Nothing written: no environment (when new), no version, no event; no decision and no blocker (e).
     if (versionsBefore.length === 0) assert.equal(environmentNamed(fx.home, project, env), undefined, `${what}: no environment written`);
     assert.deepEqual(versionsOf(fx.home, project, env), versionsBefore, `${what}: no configuration version written`);
-    assert.deepEqual(eventsSince(fx.home, seq).map((e) => e.type), [], `${what}: no event`);
+    // No event but the audit of the refused request itself (D1 §11.1: every
+    // mutating request, refusals included, writes `api.act`).
+    const events = eventsSince(fx.home, seq);
+    assert.deepEqual(events.map((e) => e.type).filter((type) => type !== 'api.act'), [], `${what}: no event of the configuration (${JSON.stringify(events.map((e) => e.type))})`);
+    for (const e of events.filter((x) => x.type === 'api.act')) assert.equal(JSON.parse(e.payload).status, 422, `${what}: the one audit is of the refusal (${e.payload})`);
     assert.deepEqual(decisionsOf(fx.home, project), decisionsBefore, `${what}: no decision raised`);
     assert.deepEqual(workOf(fx.home, project), workBefore, `${what}: no work item and no blocker`);
     return res;
