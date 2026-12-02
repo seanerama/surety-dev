@@ -213,7 +213,10 @@ describe('M616 (a), (d), (e) a browser app: its compatibility at publication, it
 
   test('(e) complete, the environment not configured: unconfigured, configure_environment; the text keeps implementation apart from deployment', () => {
     assert.equal(J.complete.build.complete, true);
-    assert.deepEqual(J.complete.build.deploy_readiness, { state: 'unconfigured', reason: 'The environment alpha is not configured for hosting yet.', environment: 'alpha' });
+    // Row M652 (DECISIONS item 71.5) adds `automatic` to every readiness state; the rest is as M616 (e) states it.
+    const { automatic, ...unconfigured } = J.complete.build.deploy_readiness;
+    assert.deepEqual(unconfigured, { state: 'unconfigured', reason: 'The environment alpha is not configured for hosting yet.', environment: 'alpha' });
+    assert.ok(automatic === undefined || (automatic.policy === 'manual' && automatic.state === 'manual'), `alpha_deploy manual (the fixture's default): automatic manual when served (${JSON.stringify(automatic)})`);
     assert.equal(J.complete.now.state, 'build_complete', JSON.stringify(J.complete.now));
     assert.equal(J.complete.now.reason, `${BUILD_DONE} Its environment alpha is not configured for hosting yet.`);
     assert.equal(J.complete.now.primary_action, 'configure_environment');
