@@ -34,7 +34,31 @@ export interface KindAnswer {
 // A revision's tree as read: its kind, or why it could not be read. A
 // commit's tree never changes, so the answer is the revision's, whatever
 // candidate names it.
-export type TreeAnswer = { revision: string; kind: OutputKind; reason: string } | { revision: string; unread: string };
+export type TreeAnswer = ({ revision: string; kind: OutputKind; reason: string } & ServiceEvidenceFacts) | { revision: string; unread: string };
+
+// What the main thread read, beside a tree whose kind is unknown, for the
+// owner's service configurations that may stand as evidence of what the
+// candidate is (row M652; DECISIONS item 71.5): each start entry's presence
+// in that revision's tree (by its path in the tree), and each pinned
+// runtime path's served runtime on this host (null: none it serves). A
+// path absent from a map was not read (unknown, never false).
+export type EntryFact = { present: boolean } | { unread: string };
+export interface RuntimeFact {
+  id: string;
+  language: string;
+  path: string;
+  sha256: string;
+  version: string | null;
+}
+export interface ServiceEvidenceFacts {
+  entries?: Record<string, EntryFact>;
+  runtimes?: Record<string, RuntimeFact | null>;
+}
+// What an evaluation needs read for those configurations.
+export interface ServiceEvidenceNeeds {
+  entries: string[];
+  runtimes: string[];
+}
 
 // The UI technologies a web browser runs as they are (D7 A.2): HTML/CSS and
 // three.js. Any other (a framework that needs a build or a server, or a
@@ -166,5 +190,32 @@ export async function readTreeKind(repo: string, revision: string, deadlineSecon
     return answer;
   } catch (err) {
     return unread(err instanceof Error ? err.message : String(err));
+  }
+}
+
+// A start entry's presence in a revision's tree (row M652): a regular file
+// at that path. Read on the main thread; kept by repository, revision and
+// path (a commit's tree never changes; a failed read is not kept).
+const entryAnswers = new Map<string, EntryFact>();
+export async function readTreeEntry(repo: string, revision: string, path: string, deadlineSeconds = 30): Promise<EntryFact> {
+  const key = `${repo}\0${revision}\0${path}`;
+  const kept = entryAnswers.get(key);
+  if (kept) return kept;
+  try {
+    if (!/^[0-9a-f]{40}$/.test(revision)) return { unread: `${JSON.stringify(revision)} is not a commit` };
+    const listed = await git(repoContext(repo), ['ls-tree', '-z', '--full-tree', revision, '--', path], { deadlineSeconds });
+    if (listed.code !== 0) return { unread: `git ls-tree ${listed.timedOut ? 'passed its deadline' : `failed: ${listed.stderr.trim() || `exit ${String(listed.code)}`}`}` };
+    let present = false;
+    for (const record of listed.stdout.split('\0')) {
+      if (record === '') continue;
+      const tab = record.indexOf('\t');
+      const [mode, type] = record.slice(0, tab).split(' ') as [string, string];
+      if (record.slice(tab + 1) === path && type === 'blob' && (mode === '100644' || mode === '100755')) present = true;
+    }
+    const answer: EntryFact = { present };
+    entryAnswers.set(key, answer);
+    return answer;
+  } catch (err) {
+    return { unread: err instanceof Error ? err.message : String(err) };
   }
 }

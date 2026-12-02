@@ -40,7 +40,19 @@ const { setEngineSettings } = await import(join(dist, 'store', 'transitions', 's
 const { transact } = await import(join(dist, 'store', 'transitions', 'tx.js'));
 const { writeConfigVersion } = await import(join(dist, 'store', 'transitions', 'deploy.js'));
 const { validateConfig } = await import(join(dist, 'deploy', 'config.js'));
-const { readProject, readEnvironments, readOneEnvironment } = await import(join(dist, 'store', 'projections.js'));
+const { readProject: readProjectWithAutomatic, readEnvironments, readOneEnvironment } = await import(join(dist, 'store', 'projections.js'));
+// DECISIONS item 71.5 (row M652): every readiness serves `automatic`, the
+// alpha_deploy policy's judgement; these cases are about the rest of it, so
+// the read is taken with `automatic` checked present and set aside.
+const readProject = (db, args) => {
+  const out = readProjectWithAutomatic(db, args);
+  const r = out?.project?.build?.deploy_readiness;
+  if (r && typeof r === 'object') {
+    assert.ok(r.automatic && typeof r.automatic === 'object' && 'state' in r.automatic, `deploy_readiness.automatic is served (${JSON.stringify(r)})`);
+    delete r.automatic;
+  }
+  return out;
+};
 const { servingCheckStatus, servingPendingBlock, requiredCheckBlock, recordCompatibility, SERVING_CHECK_STATES, BLOCKERS } = await import(join(dist, 'deploy', 'compatibility.js'));
 const { readTreeKind } = await import(join(dist, 'deploy', 'output-kind.js'));
 const { configureGit } = await import(join(dist, 'git', 'exec.js'));

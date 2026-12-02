@@ -7,7 +7,7 @@
 
 import { ensureAncestry, ensureNominationAncestry, ensureNominationPresence, ensurePresence } from '../gates/prepare.js';
 import { type Runtime, log } from '../runtime.js';
-import { treeAt } from '../deploy/compatibility-eval.js';
+import { evidenceNeeds, treeAt } from '../deploy/compatibility-eval.js';
 import type { IntentResult } from '../store/transitions/journal.js';
 import type { Journal } from './driver.js';
 
@@ -27,7 +27,10 @@ export async function nominate(rt: Runtime, journal: Journal, project: string): 
         // the finalizer evaluates the deployment compatibility from it in
         // the nomination's own transaction (the static-preview shapes, §5).
         const due = await rt.read<{ revision: string; repo: string } | null>('nomination.due_revision', { project });
-        const tree = due === null ? null : await treeAt(rt, due.repo, due.revision).catch(() => null);
+        // With the facts the owner's service configurations need beside a
+        // tree whose kind is unknown (row M652).
+        const needs = due === null ? undefined : await evidenceNeeds(rt, project).catch(() => undefined);
+        const tree = due === null ? null : await treeAt(rt, due.repo, due.revision, needs).catch(() => null);
         const intent = await journal.intend('nomination.intend', { project, deadlineSeconds: rt.setting('git_deadline'), tree }, 'ref_update');
         if (!('operation' in (intent as IntentResult))) return;
         const settled = await journal.drive((intent as { operation: string }).operation);

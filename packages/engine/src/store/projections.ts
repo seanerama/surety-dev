@@ -19,7 +19,7 @@ import { projectNotFound } from './transitions/project.js';
 import { effectiveVersion } from './transitions/protected.js';
 import { dispatchBlocker, heldByPlan, requalificationHold } from './transitions/runs.js';
 import { type EnvelopeHold, envelopeHold } from './transitions/envelope.js';
-import { DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, readEnvironment } from './transitions/deploy.js';
+import { type Automatic, DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, policyAutomatic, readEnvironment } from './transitions/deploy.js';
 import { observedRead, readLogs } from './transitions/observe.js';
 import { projectOptions, projectPolicy } from './transitions/settings.js';
 import { HOLDING_STATUSES, OPEN_ITERATION_STATUSES, currentDeploymentRequest, currentIteration, prototypeBlocker } from './transitions/prototype.js';
@@ -32,6 +32,7 @@ import { type GapAuthoring, gapAuthoringApplied, gapAuthoringItem, gapAuthoringO
 import { missingSignoffs, reviewWaitOf } from './transitions/alpha-review.js';
 import {
   type AdmissionBlock,
+  type EnvironmentCompatibility,
   type ReadinessAuthoring,
   type Compatibility,
   type RequestPath,
@@ -723,31 +724,48 @@ function deployFacts(db: Db, project: string, trees: TreeAnswer[]): { compatibil
   } catch {
     complete = null;
   }
+  const target = deploymentEnvironment(compatibility);
   if (complete === null) {
     const reason = 'Whether the planned build is complete cannot be read from the store.';
-    return { compatibility, complete, readiness: { state: 'unknown', reason, environment: null }, now: { sentence: '', primary: null } };
+    return { compatibility, complete, readiness: { state: 'unknown', reason, environment: null, automatic: automaticOf(db, project, target, null) }, now: { sentence: '', primary: null } };
   }
   // The deployment environment's serving check (DECISIONS item 42): the
   // one function the environment's entry serves too.
-  const target = deploymentEnvironment(compatibility);
   const serving = target === null ? null : servingCheckStatus(db, project, target.environment, compatibility.output_kind);
+  let block: AdmissionBlock | null = null;
   const { readiness, sentence } = readinessOf(
     complete,
     compatibility,
     serving,
-    () => withAuthoring(db, project, compatibility, admissionBlock(db, project, compatibility, serving)),
+    () => (block = withAuthoring(db, project, compatibility, admissionBlock(db, project, compatibility, serving))),
     () => requestPath(db, project, compatibility, serving),
   );
+  // Row M652: what the configured service's checks say is to be done next.
+  const configure = readiness.state === 'unknown' && readiness.next === 'configure_environment';
   return {
     compatibility,
     complete,
-    readiness,
+    readiness: { ...readiness, automatic: automaticOf(db, project, target, block) },
     now: {
       sentence,
-      primary: readiness.state === 'ready' ? 'deploy' : readiness.state === 'unconfigured' ? 'configure_environment' : readiness.state === 'blocked' && readiness.decision ? 'answer_decision' : null,
+      primary: readiness.state === 'ready' ? 'deploy' : readiness.state === 'unconfigured' || configure ? 'configure_environment' : readiness.state === 'blocked' && readiness.decision ? 'answer_decision' : null,
       blocker: readiness.blocker?.what ?? null,
     },
   };
+}
+
+// `deploy_readiness.automatic` (row M652; DECISIONS item 71.5): when the
+// alpha_deploy policy can start the deployment to the readiness's
+// environment, from the tick's own judgement read without acting
+// (deploy.ts policyAutomatic). `block`: what the readiness says would
+// refuse a request now. Its facts not read: the state null, saying why.
+function automaticOf(db: Db, project: string, env: EnvironmentCompatibility | null, block: AdmissionBlock | null): Automatic {
+  try {
+    const concern = env !== null && env.checks !== undefined && env.next === 'configure_environment' ? env.reason : null;
+    return policyAutomatic(db, { project, environment: env?.name ?? null, block: block === null ? null : { clause: block.clause, decision: block.decision }, concern });
+  } catch (err) {
+    return { policy: null, state: null, reason: `When the alpha_deploy policy can start the deployment could not be read from the store (${err instanceof Error ? err.message : String(err)}).`, request: null };
+  }
 }
 
 // What would refuse a deployment request now though the environment can
@@ -968,7 +986,7 @@ function buildFact(db: Db, project: string, deploy: () => ReturnType<typeof depl
     return { complete: d.complete, completed_at: d.complete === true ? buildCompletedAt(db, project) : null, deploy_readiness: d.readiness };
   } catch (err) {
     const reason = `Whether the planned build is complete and can be deployed cannot be read from the store (${err instanceof Error ? err.message : String(err)}).`;
-    return { complete: null, completed_at: null, deploy_readiness: { state: 'unknown' as const, reason, environment: null } };
+    return { complete: null, completed_at: null, deploy_readiness: { state: 'unknown' as const, reason, environment: null, automatic: automaticOf(db, project, null, null) } };
   }
 }
 

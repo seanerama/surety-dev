@@ -15,6 +15,7 @@ import { type ConfigContent, DESIGN_PREVIEW_ENV, type SealedArtifact, environmen
 import { seamArtifactFreeBytes } from '../testing/seam.js';
 import { ArtifactRefused, BUILDER, type Sealed, homeFreeBytes, removeUnrecorded, sealArtifact } from './artifact.js';
 import { candidateTree } from './compatibility-eval.js';
+import { contentNeeds } from './compatibility.js';
 import { configIdentity, homeHash, refuseLanguageMismatch, secretDigests, validateConfig } from './config.js';
 import { hostRuntimes } from './host-runtimes.js';
 import { checkServingEntry, checkStaticEntry, servingSpec, staticSpec } from './static-site.js';
@@ -48,7 +49,9 @@ export async function prepareConfig(rt: Runtime, project: string, name: string, 
   // The current candidate's tree, for the deployment compatibility the
   // configuration's transaction records (the static-preview shapes, §5);
   // not read is recorded as not read, and the configuration stands.
-  const tree = await candidateTree(rt, project).catch(() => null);
+  // With it, the facts this configuration needs to stand as evidence of
+  // what the candidate is when its tree does not say (row M652).
+  const tree = await candidateTree(rt, project, contentNeeds(content as unknown as Record<string, unknown>)).catch(() => null);
   return { project, name, content, identity: configIdentity(content, digests), secretDigests: digests, homeHash: homeHash(rt.home), serving, tree };
 }
 
