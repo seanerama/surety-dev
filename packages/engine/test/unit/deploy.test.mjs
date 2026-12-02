@@ -18,7 +18,8 @@ import Database from 'better-sqlite3';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = join(root, 'dist');
 const { judgeReconcile } = await import(join(dist, 'deploy', 'reconcile.js'));
-const { configIdentity, validateConfig, homeHash, digestOf } = await import(join(dist, 'deploy', 'config.js'));
+const { configIdentity, validateConfig, homeHash, digestOf, refuseLanguageMismatch } = await import(join(dist, 'deploy', 'config.js'));
+const { hostRuntimes } = await import(join(dist, 'deploy', 'host-runtimes.js'));
 const { excluded, digestOfManifest, rehash } = await import(join(dist, 'deploy', 'artifact.js'));
 const { effectCall, readCall } = await import(join(dist, 'deploy', 'adapter.js'));
 const { migrate } = await import(join(dist, 'store', 'migrate.js'));
@@ -119,6 +120,19 @@ const content = (over = {}) => ({
   start: ['/usr/bin/node', 'server.js'],
   port: 8080,
   ...over,
+});
+
+test('configuration (item 71, M649): the language check is the write\'s, beside the closed content: validateConfig is unchanged, and unknown languages refuse nothing', () => {
+  const node = process.execPath;
+  const v1 = content({ runtime: { path: node, sha256: 'f'.repeat(64) }, start: [node, 'server.py'] });
+  // The closed content's validation, which qualification and the preview use too, does not judge languages.
+  assert.deepEqual(validateConfig(v1), v1);
+  assert.throws(() => refuseLanguageMismatch(validateConfig(v1), hostRuntimes()), (e) => e.status === 422 && e.code === 'config_invalid' && e.subject.field === 'start' && e.subject.reason === 'runtime_language_mismatch');
+  // No served runtime known: nothing is established, nothing refused.
+  assert.doesNotThrow(() => refuseLanguageMismatch(validateConfig(v1), []));
+  // A runtime path no served runtime has: unknown, accepted.
+  const elsewhere = '/nonexistent-surety-runtime/bin/node';
+  assert.doesNotThrow(() => refuseLanguageMismatch(validateConfig(content({ runtime: { path: elsewhere, sha256: 'f'.repeat(64) }, start: [elsewhere, 'server.py'] })), hostRuntimes()));
 });
 
 test('configuration: the closed content; only deployment references (review S4); a refusal names the field as a dotted path', () => {

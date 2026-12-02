@@ -39,7 +39,30 @@ const { setEngineSettings } = await import(join(dist, 'store', 'transitions', 's
 const { transact, ENGINE_ACTOR } = await import(join(dist, 'store', 'transitions', 'tx.js'));
 const { writeConfigVersion } = await import(join(dist, 'store', 'transitions', 'deploy.js'));
 const { validateConfig } = await import(join(dist, 'deploy', 'config.js'));
-const { readProject, listProjects, readOneEnvironment } = await import(join(dist, 'store', 'projections.js'));
+const { readProject: readProjectWithAutomatic, listProjects: listProjectsWithAutomatic, readOneEnvironment } = await import(join(dist, 'store', 'projections.js'));
+// DECISIONS item 71.5 (row M652): every readiness serves `automatic`, the
+// alpha_deploy policy's judgement; these cases are about the rest of it, so
+// the read is taken with `automatic` checked present and set aside.
+const readProject = (db, args) => {
+  const out = readProjectWithAutomatic(db, args);
+  const r = out?.project?.build?.deploy_readiness;
+  if (r && typeof r === 'object') {
+    assert.ok(r.automatic && typeof r.automatic === 'object' && 'state' in r.automatic, `deploy_readiness.automatic is served (${JSON.stringify(r)})`);
+    delete r.automatic;
+  }
+  return out;
+};
+const listProjects = (db, args) => {
+  const out = listProjectsWithAutomatic(db, args);
+  for (const p of out?.projects ?? []) {
+    const r = p?.build?.deploy_readiness;
+    if (r && typeof r === 'object') {
+      assert.ok(r.automatic && typeof r.automatic === 'object' && 'state' in r.automatic, `the list's deploy_readiness.automatic is served (${JSON.stringify(r)})`);
+      delete r.automatic;
+    }
+  }
+  return out;
+};
 const { architectureKind, treeKind, readTreeKind, OUTPUT_KINDS } = await import(join(dist, 'deploy', 'output-kind.js'));
 const { recordCompatibility, compatibilityTarget } = await import(join(dist, 'deploy', 'compatibility.js'));
 const { treesForRead, candidateTree } = await import(join(dist, 'deploy', 'compatibility-eval.js'));
@@ -495,9 +518,12 @@ test('the build complete with an unknown output: unknown, no primary action, why
   assert.deepEqual(p.now, {
     state: 'build_complete',
     primary_action: null,
-    reason: `${BUILD_DONE} Whether alpha can host it is unknown: the output kind is unknown (${tree}. The approved architecture says otherwise (The approved architecture's ui module app targets the web browser (three_js), no module is a service, and the approved specification names no server runtime); the candidate's tree decides).`,
+    reason: `${BUILD_DONE} Whether alpha can host it is unknown: the output kind is unknown (${tree}. The approved architecture says otherwise (The approved architecture's ui module app targets the web browser (three_js), no module is a service, and the approved specification names no server runtime); the candidate's tree decides), and your service configuration (version 1) cannot stand as evidence of what the candidate is: whether /usr/bin/node is a runtime this host serves has not been read.`,
     cause: null,
   });
+  // Row M652: the owner's service configuration is judged as evidence; what was not read is null, and nothing is offered.
+  assert.deepEqual(p.build.deploy_readiness.checks, { runtime_served: null, start_language_matches: null, start_entry_in_candidate: null });
+  assert.equal(p.build.deploy_readiness.next, null);
 });
 
 test('several environments: the first hostable is named; with none hostable, the first', async (t) => {

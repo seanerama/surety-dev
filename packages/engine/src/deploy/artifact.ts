@@ -49,6 +49,7 @@ import { Refusal } from '../refusal.js';
 import type { SealedArtifact } from '../store/transitions/deploy.js';
 import { pausePoint } from '../testing/seam.js';
 import { outputKindOfTree } from './static-site.js';
+import { excluded } from './exclusion.js';
 
 export type ManifestEntry = [path: string, type: 'file', mode: '100644' | '100755', size: number, sha256: string];
 export type ArtifactRefusal = 'symlink' | 'submodule' | 'special_file' | 'too_many' | 'too_large' | 'retention_full' | 'disk_reserve' | 'prepare_deadline';
@@ -91,15 +92,9 @@ const byPath = (a: ManifestEntry, b: ManifestEntry): number => (a[0] < b[0] ? -1
 // The artifact specification's fingerprint (the mapping's).
 export const specFingerprint = (exclude: string[]): string => `sha256:${sha(JSON.stringify({ exclude: [...exclude].sort(), protected: '.surety/' }))}`;
 
-// Is a path of the revision outside the projection? An exclude names a file,
-// or a directory and everything under it, with or without a final `/`.
-export function excluded(path: string, exclude: string[]): boolean {
-  if (path === '.surety' || path.startsWith('.surety/')) return true;
-  return exclude.some((e) => {
-    const p = e.endsWith('/') ? e.slice(0, -1) : e;
-    return path === p || path.startsWith(`${p}/`);
-  });
-}
+// Is a path of the revision outside the projection? (deploy/exclusion.ts,
+// the one rule the deployment compatibility applies too.)
+export { excluded } from './exclusion.js';
 
 interface Blob {
   path: string;

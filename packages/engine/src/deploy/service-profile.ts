@@ -28,6 +28,22 @@ import { Builder, type Plan, SYSTEM_TREES, type Tools, hostMountPoints, parents,
 
 export const INGRESS_SOCKET = '/.init/ingress.sock';
 export const APP_DIR = '/surety/app';
+// The service's writable directories, each on the domain's volatile
+// filesystem and lost with the domain (at its replacement or teardown).
+export const SERVICE_STATE_DIR = '/surety/state';
+export const SERVICE_HOME_DIR = '/surety/home';
+export const SERVICE_TMP_DIR = '/tmp';
+
+// What a configuration's application may write, as the adapter read serves
+// it (row M648 (d); DECISIONS item 71): the profile's own constants.
+export function serviceFilesystem() {
+  return {
+    app_dir: APP_DIR,
+    app_writable: false,
+    writable: [SERVICE_STATE_DIR, SERVICE_HOME_DIR, SERVICE_TMP_DIR].map((path) => ({ path, persistent: false })),
+    lost_on: ['replacement', 'teardown'],
+  };
+}
 
 export interface ServicePlanInput {
   // The domain's runtime directory: `root` and `vol` are the mount points
@@ -67,12 +83,12 @@ export function buildServicePlan(input: ServicePlanInput, mountPoints: string[] 
   b.bind(input.ingress, { target: INGRESS_SOCKET, noexec: true });
   b.dir('/surety');
   b.bind(input.sealed, { target: APP_DIR });
-  b.dir('/surety/home');
-  b.line(join(vol, 'home'), '/surety/home', 'none', 'bind,nosuid,nodev');
-  b.dir('/surety/state');
-  b.line(join(vol, 'state'), '/surety/state', 'none', 'bind,nosuid,nodev');
-  b.dir('/tmp', 0o1777);
-  b.line(join(vol, 'tmp'), '/tmp', 'none', 'bind,nosuid,nodev');
+  b.dir(SERVICE_HOME_DIR);
+  b.line(join(vol, 'home'), SERVICE_HOME_DIR, 'none', 'bind,nosuid,nodev');
+  b.dir(SERVICE_STATE_DIR);
+  b.line(join(vol, 'state'), SERVICE_STATE_DIR, 'none', 'bind,nosuid,nodev');
+  b.dir(SERVICE_TMP_DIR, 0o1777);
+  b.line(join(vol, 'tmp'), SERVICE_TMP_DIR, 'none', 'bind,nosuid,nodev');
   const first = { skeleton: b.skeleton, fstab: b.fstab };
   b.second();
   b.entry({ path: 'dev/ptmx', kind: 'symlink', target: 'pts/ptmx' });
@@ -113,7 +129,7 @@ export function serviceEnvironment(
   lk: { env: Record<string, string>; secrets: Record<string, string>; port: number | null },
   held: (ref: string) => string | null,
 ): { env: Record<string, string> } | { unheld: string } {
-  const env: Record<string, string> = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/surety/home', TMPDIR: '/tmp', ...lk.env };
+  const env: Record<string, string> = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: SERVICE_HOME_DIR, TMPDIR: SERVICE_TMP_DIR, ...lk.env };
   for (const [name, ref] of Object.entries(lk.secrets)) {
     const value = held(ref);
     if (value === null) return { unheld: ref };

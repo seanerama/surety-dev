@@ -3,11 +3,12 @@
 // qualification in force (the store's), the runtime a configuration may pin
 // here (the engine's own node, by path, SHA-256 and version), the modes a
 // configuration may name, the engine's static server, and the outputs it
-// hosts or packages. Any other adapter name is 404. A read: nothing is
-// written, run or started.
-
-import { createHash } from 'node:crypto';
-import { createReadStream, statSync } from 'node:fs';
+// hosts or packages; and (row M648; DECISIONS item 71) every runtime a
+// configuration may pin on this host, `runtimes[]`, the engine's node first,
+// with the filesystem a service may write, `service_filesystem`, from the
+// service profile's own constants. Any other adapter name is 404. A read:
+// nothing is written or started but each found interpreter's `--version`,
+// run with a timeout (deploy/host-runtimes.ts).
 
 import { Refusal } from '../refusal.js';
 import type { Runtime } from '../runtime.js';
@@ -18,40 +19,30 @@ import { ADAPTER_CAPABILITIES, modesOf } from './capabilities.js';
 import { SERVING_CHECK_KEY } from './serving-install.js';
 import { SERVING_COMMAND, SERVING_DESCRIPTION, SERVING_KIND } from '../checks/schema.js';
 import { SERVING_STATEMENT } from '../store/transitions/serving.js';
+import { servedRuntimes } from './host-runtimes.js';
+import { serviceFilesystem } from './service-profile.js';
 
 // The outputs local_service hosts, and those the engine also packages: the
 // adapter capabilities table's (deploy/capabilities.ts), the one source the
 // deployment compatibility reads too.
 export const ADAPTER_OUTPUTS = ADAPTER_CAPABILITIES.local_service!.outputs;
 
-let runtimeHash: { key: string; sha256: string } | null = null;
-async function nodeSha256(path: string): Promise<string> {
-  const st = statSync(path);
-  const key = `${path}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
-  if (runtimeHash?.key === key) return runtimeHash.sha256;
-  const sha256 = await new Promise<string>((resolve, reject) => {
-    const h = createHash('sha256');
-    createReadStream(path)
-      .on('data', (d) => h.update(d))
-      .on('error', reject)
-      .on('end', () => resolve(h.digest('hex')));
-  });
-  runtimeHash = { key, sha256 };
-  return sha256;
-}
-
 export async function adapterRead(rt: Runtime, adapter: string): Promise<Record<string, unknown>> {
   if (!(ADAPTERS as readonly string[]).includes(adapter)) {
     throw new Refusal(404, 'not_found', `No adapter ${JSON.stringify(adapter)} is known to this engine.`, `Read GET /v1/adapters/${ADAPTERS[0]}.`, { adapter });
   }
   const qualification = await rt.read<{ status: string; id: string | null; at: string | null }>('adapter.read', { adapter });
-  const node = process.execPath;
+  const runtimes = await servedRuntimes();
+  // The engine's own node, always first (its file is the running engine's).
+  const node = runtimes[0]!;
   const server = staticServer();
   return {
     adapter,
     adapter_version: adapterVersion(adapter),
     qualification,
-    runtime: { path: node, sha256: await nodeSha256(node), version: process.version },
+    runtime: { path: node.path, sha256: node.sha256, version: node.version },
+    runtimes,
+    service_filesystem: serviceFilesystem(),
     modes: modesOf(adapter) ?? [],
     static: {
       server: { path: server.path, sha256: server.sha256 },

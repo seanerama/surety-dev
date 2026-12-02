@@ -35,11 +35,13 @@ import { effectiveVersion } from '../store/transitions/protected.js';
 import type { Tx } from '../store/transitions/tx.js';
 import { BEHAVIOR_KIND, SERVING_KIND, deploymentRequirementMet, missingDeploymentKind } from '../store/transitions/serving.js';
 import { ADAPTER_CAPABILITIES, HOSTING_REQUIRED, KIND_LABEL, modeOfContent, withArticle } from './capabilities.js';
-import { type KindAnswer, type OutputKind, type TreeAnswer, architectureKind, combineKinds } from './output-kind.js';
+import { type KindAnswer, type OutputKind, type RuntimeFact, type ServiceEvidenceFacts, type ServiceEvidenceNeeds, type TreeAnswer, architectureKind, combineKinds } from './output-kind.js';
+import { excluded } from './exclusion.js';
+import { RUNTIME_EXTENSIONS } from './host-runtimes.js';
 import type { DeclaredServing } from './serving-install.js';
 import type { GapAuthoring } from '../store/transitions/alpha-gap.js';
 import type { ReviewWait } from '../store/transitions/alpha-review.js';
-import { modeOf, servingSpec, staticSpec } from './static-site.js';
+import { isPlainRelative, modeOf, servingSpec, staticSpec } from './static-site.js';
 
 type Db = Database;
 
@@ -56,6 +58,27 @@ export interface EnvironmentCompatibility {
   state: CompatibilityState;
   missing_capability: string | null;
   reason: string;
+  // Row M652 (DECISIONS item 71.5): with the tree's kind unknown, the
+  // owner's service configuration judged as evidence: its checks, and
+  // when all hold, the basis and the evidence; otherwise what to do next.
+  output_basis?: 'configured_service';
+  evidence?: ServiceEvidence;
+  checks?: ServiceChecks;
+  next?: 'configure_environment' | null;
+}
+
+// The owner's service configuration as evidence of what the candidate is
+// (row M652): each check true, false, or null (not established: unknown).
+export interface ServiceChecks {
+  runtime_served: boolean | null;
+  start_language_matches: boolean | null;
+  start_entry_in_candidate: boolean | null;
+}
+export interface ServiceEvidence {
+  config: string;
+  version: number;
+  runtime: { path: string; sha256: string; language: string | null; version: string | null };
+  start: string[];
 }
 
 export interface Compatibility {
@@ -99,6 +122,16 @@ export interface DeployReadiness {
   // that cannot be read.
   means?: ReadyMeaning;
   follows?: RequestStep[] | null;
+  // Row M652 (DECISIONS item 71.5): `ready` or `blocked` on the owner's
+  // service configuration as evidence (`basis`, `evidence`); `unknown`
+  // because it does not hold (`checks`, `next`).
+  basis?: 'configured_service';
+  evidence?: ServiceEvidence;
+  checks?: ServiceChecks;
+  next?: 'configure_environment' | null;
+  // When the `alpha_deploy` policy can start the deployment (projections.ts
+  // deployFacts; deploy.ts policyAutomatic), in every state.
+  automatic?: unknown;
 }
 
 // What `ready` means: `request_deployment`, a deployment can be requested
@@ -209,14 +242,26 @@ export function compatibilityBasis(db: Db, project: string): string {
 
 // A tree answer an earlier evaluation recorded for this candidate's
 // revision (a commit's tree does not change), read, not unread.
+// The service evidence facts of the recorded answers are merged, the newest
+// first (row M652).
 function recordedTree(db: Db, project: string, candidate: { id: string; revision: string } | null): TreeAnswer | null {
   if (candidate === null) return null;
   const rows = db.prepare(`SELECT "tree" FROM "deployment_compatibility" WHERE "project" = ? AND "candidate" = ? AND "tree" IS NOT NULL ORDER BY rowid DESC LIMIT 5`).all(project, candidate.id) as { tree: string }[];
+  let found: TreeAnswer | null = null;
   for (const r of rows) {
     const t = parseJson<TreeAnswer>(r.tree);
-    if (t && !('unread' in t) && t.revision === candidate.revision) return t;
+    if (!t || 'unread' in t || t.revision !== candidate.revision) continue;
+    found = found === null ? t : withFacts(t, found);
   }
-  return null;
+  return found;
+}
+
+// `over`'s facts laid over `under`'s (the tree answer is `over`'s).
+function withFacts(under: TreeAnswer | null, over: TreeAnswer): TreeAnswer {
+  if ('unread' in over || under === null || 'unread' in under || under.revision !== over.revision) return over;
+  const entries = { ...(under.entries ?? {}), ...(over.entries ?? {}) };
+  const runtimes = { ...(under.runtimes ?? {}), ...(over.runtimes ?? {}) };
+  return { ...over, ...(Object.keys(entries).length > 0 ? { entries } : {}), ...(Object.keys(runtimes).length > 0 ? { runtimes } : {}) };
 }
 
 // Whether a recorded evaluation is the one to serve now: its basis is the
@@ -228,12 +273,141 @@ function isCurrent(db: Db, project: string, row: { basis: string; tree: string |
   const candidate = currentCandidate(db, project);
   if (candidate === null) return true;
   const t = parseJson<TreeAnswer>(row.tree);
-  return t !== null && !('unread' in t) && t.revision === candidate.revision;
+  if (t === null || 'unread' in t || t.revision !== candidate.revision) return false;
+  // With the tree's kind unknown, made with every fact the owner's service
+  // configurations need read (row M652); else a read computes it again.
+  return t.kind !== 'unknown' || factsCover(t, serviceEvidenceNeeds(db, project));
+}
+
+const factsCover = (t: ServiceEvidenceFacts, needs: ServiceEvidenceNeeds): boolean =>
+  needs.entries.every((p) => t.entries?.[p] !== undefined && !('unread' in t.entries[p]!)) && needs.runtimes.every((p) => t.runtimes !== undefined && p in t.runtimes);
+
+// ---- the owner's service configuration as evidence (row M652) ------------------------------
+
+interface ConfiguredService {
+  config: string;
+  version: number;
+  runtime: { path: string; sha256: string };
+  start: string[];
+  file: string;
+  // The start entry's path in the tree (null: a path outside the app, or
+  // not a plain relative path), and whether the artifact excludes it.
+  entry: string | null;
+  excluded: boolean;
+}
+
+// The environment's current configuration when the owner wrote it in
+// service mode with a runtime and a start entry; null otherwise (none, the
+// engine's, static mode, or no start entry).
+function configuredService(db: Db, env: EnvRow): ConfiguredService | null {
+  if (env.prefix === null || env.current_config === null) return null;
+  const row = db.prepare('SELECT "id", "version", "content", "written_by" FROM "environment_configs" WHERE "id" = ?').get(env.current_config) as { id: string; version: number; content: string; written_by: string } | undefined;
+  if (!row || row.written_by !== 'human') return null;
+  const service = serviceOfContent(parseJson<Record<string, unknown>>(row.content));
+  return service === null ? null : { config: row.id, version: row.version, ...service };
+}
+
+// A configuration content's service part (service mode, a runtime and a
+// start entry), or null. Pure: the main thread reads it of a configuration
+// about to be written (contentNeeds).
+function serviceOfContent(content: Record<string, unknown> | null): Omit<ConfiguredService, 'config' | 'version'> | null {
+  if (content === null || typeof content.adapter !== 'string' || modeOfContent(content.adapter, content) !== 'service') return null;
+  const runtime = content.runtime as { path?: unknown; sha256?: unknown } | undefined;
+  const start = content.start;
+  if (!runtime || typeof runtime.path !== 'string' || typeof runtime.sha256 !== 'string' || !Array.isArray(start) || typeof start[1] !== 'string' || start[1] === '') return null;
+  const file = start[1] as string;
+  // As the request's checkStart reads it: relative to /surety/app, or under it.
+  const rel = file.startsWith('/surety/app/') ? file.slice('/surety/app/'.length) : file;
+  const entry = isPlainRelative(rel) ? rel : null;
+  const exclude = ((content.artifact as { exclude?: unknown } | undefined)?.exclude as string[] | undefined) ?? [];
+  return { runtime: { path: runtime.path, sha256: runtime.sha256 }, start: start as string[], file, entry, excluded: entry !== null && excluded(entry, exclude) };
+}
+
+// The needs of one configuration's content (its preparation's, before the
+// version is written).
+export function contentNeeds(content: Record<string, unknown>): ServiceEvidenceNeeds {
+  const s = serviceOfContent(content);
+  if (s === null) return { entries: [], runtimes: [] };
+  return { entries: s.entry !== null && !s.excluded ? [s.entry] : [], runtimes: [s.runtime.path] };
+}
+
+// What an evaluation of the project needs read on the main thread for its
+// owner-written service configurations: their start entries (those that
+// can be in the artifact) and their pinned runtime paths.
+export function serviceEvidenceNeeds(db: Db, project: string): ServiceEvidenceNeeds {
+  const entries = new Set<string>();
+  const runtimes = new Set<string>();
+  for (const env of environmentsOf(db, project)) {
+    const c = configuredService(db, env);
+    if (c === null) continue;
+    if (c.entry !== null && !c.excluded) entries.add(c.entry);
+    runtimes.add(c.runtime.path);
+  }
+  return { entries: [...entries].sort(), runtimes: [...runtimes].sort() };
+}
+
+// The language a start file's extension names, of the languages the
+// served runtimes run (host-runtimes.ts RUNTIME_EXTENSIONS); null when none
+// or several do.
+function fileLanguage(file: string): string | null {
+  const dot = file.lastIndexOf('.');
+  const ext = dot > file.lastIndexOf('/') ? file.slice(dot) : '';
+  if (ext === '') return null;
+  const langs = Object.entries(RUNTIME_EXTENSIONS).filter(([, exts]) => exts.includes(ext)).map(([l]) => l);
+  return langs.length === 1 ? langs[0]! : null;
+}
+
+// The configured service judged against the candidate (row M652): the
+// pinned runtime a served one with that digest, the start file's language
+// the runtime's, the start entry a file of the candidate's tree with the
+// artifact's exclusions applied. All true: hostable on that basis;
+// otherwise unknown, the first check not holding named.
+function serviceEvidence(env: EnvRow, c: ConfiguredService, adapter: string, mode: string, kind: KindAnswer, facts: ServiceEvidenceFacts, revision: string | null): EnvironmentCompatibility {
+  const fact: RuntimeFact | null | undefined = facts.runtimes === undefined ? undefined : c.runtime.path in facts.runtimes ? facts.runtimes[c.runtime.path] : undefined;
+  const runtime_served = fact === undefined ? null : fact !== null && fact.sha256 === c.runtime.sha256;
+  const fileLang = fileLanguage(c.file);
+  const start_language_matches = fact === undefined || fact === null || fileLang === null ? null : fileLang === fact.language;
+  const entryFact = c.entry === null || c.excluded ? undefined : facts.entries?.[c.entry];
+  const start_entry_in_candidate = c.entry === null || c.excluded ? false : entryFact === undefined || 'unread' in entryFact ? null : entryFact.present;
+  const checks: ServiceChecks = { runtime_served, start_language_matches, start_entry_in_candidate };
+  const base = { environment: env.id, name: env.name, adapter, mode, missing_capability: null };
+  const at = revision === null ? "the candidate's tree" : `the candidate's tree at ${revision.slice(0, 7)}`;
+  const runtimeName = fact ? `${fact.id}${fact.version ? ` ${fact.version}` : ''}` : c.runtime.path;
+  if (runtime_served === true && start_language_matches === true && start_entry_in_candidate === true) {
+    return {
+      ...base,
+      state: 'hostable',
+      reason: `${env.name} is configured by you for ${adapter} in ${mode} mode: ${runtimeName} runs ${c.entry}, which is in ${at}; your service configuration (version ${c.version}) is the evidence of what the candidate is, since its tree alone does not say.`,
+      output_basis: 'configured_service',
+      evidence: { config: c.config, version: c.version, runtime: { path: c.runtime.path, sha256: c.runtime.sha256, language: fact!.language, version: fact!.version }, start: c.start },
+      checks,
+    };
+  }
+  // The first check that does not hold, in plain words (false before null).
+  const failed: string[] = [];
+  const unknownWhy: string[] = [];
+  if (runtime_served === false) failed.push(fact === null ? `${c.runtime.path} is not a runtime this host serves (GET /v1/adapters/local_service lists them)` : `${c.runtime.path} on this host does not have the SHA-256 the configuration pins`);
+  else if (runtime_served === null) unknownWhy.push(`whether ${c.runtime.path} is a runtime this host serves has not been read`);
+  if (start_language_matches === false) failed.push(`${c.file} is ${fileLang}, but ${fact!.id} runs ${fact!.language}`);
+  else if (start_language_matches === null && runtime_served !== false) unknownWhy.push(fileLang === null ? `the language of ${c.file} cannot be told from its name` : `the language of the runtime ${c.runtime.path} is not known`);
+  if (start_entry_in_candidate === false) {
+    failed.push(c.entry === null ? `${c.file} is not a path in the app (/surety/app)` : c.excluded ? `${c.entry} is excluded from the artifact by artifact.exclude` : `${c.entry} is not in ${at}`);
+  } else if (start_entry_in_candidate === null) {
+    unknownWhy.push(entryFact !== undefined && 'unread' in entryFact ? `whether ${c.entry} is in ${at} could not be read (${entryFact.unread})` : `whether ${c.entry} is in ${at} has not been read`);
+  }
+  const why = failed[0] ?? unknownWhy[0] ?? 'its checks do not hold';
+  return {
+    ...base,
+    state: 'unknown',
+    reason: `Whether ${env.name} can host the output is unknown: the output kind is unknown (${clause(kind.reason)}), and your service configuration (version ${c.version}) cannot stand as evidence of what the candidate is: ${why}.`,
+    checks,
+    next: failed.length > 0 ? 'configure_environment' : null,
+  };
 }
 
 // ---- one environment ---------------------------------------------------------------------
 
-function environmentCompatibility(db: Db, env: EnvRow, kind: KindAnswer): EnvironmentCompatibility {
+function environmentCompatibility(db: Db, env: EnvRow, kind: KindAnswer, facts: ServiceEvidenceFacts = {}, revision: string | null = null): EnvironmentCompatibility {
   const base = { environment: env.id, name: env.name };
   const unknown = (adapter: string | null, mode: string | null, cause: string): EnvironmentCompatibility => ({
     ...base,
@@ -259,7 +433,13 @@ function environmentCompatibility(db: Db, env: EnvRow, kind: KindAnswer): Enviro
   const adapter = typeof content.adapter === 'string' ? content.adapter : null;
   if (adapter === null) return unknown(null, null, 'its configuration names no adapter');
   const mode = modeOfContent(adapter, content);
-  if (kind.kind === 'unknown') return unknown(adapter, mode, `the output kind is unknown (${clause(kind.reason)})`);
+  if (kind.kind === 'unknown') {
+    // Row M652: the owner's service configuration as the evidence of what
+    // a candidate is; before any candidate there is nothing to judge.
+    const service = mode === null || revision === null ? null : configuredService(db, env);
+    if (service !== null && mode !== null) return serviceEvidence(env, service, adapter, mode, kind, facts, revision);
+    return unknown(adapter, mode, `the output kind is unknown (${clause(kind.reason)})`);
+  }
   const caps = ADAPTER_CAPABILITIES[adapter];
   if (!caps) {
     const others = Object.entries(ADAPTER_CAPABILITIES).filter(([, c]) => Object.values(c.modes).some((m) => m.hosts === kind.kind)).map(([a]) => a);
@@ -297,15 +477,17 @@ const HOSTING_SENTENCE: Record<OutputKind, string> = {
 export function evaluateCompatibility(db: Db, project: string, tree: TreeAnswer | null, at: string): { evaluation: Compatibility; basis: string; tree: TreeAnswer | null } {
   const candidate = currentCandidate(db, project);
   const given = tree !== null && candidate !== null && tree.revision === candidate.revision ? tree : null;
-  const used = given ?? recordedTree(db, project, candidate);
+  const recorded = recordedTree(db, project, candidate);
+  const used = given === null ? recorded : withFacts(recorded, given);
   const spec = approvedSpec(db, project)?.rep ?? null;
   const map = approvedModuleMap(db, project)?.map ?? null;
   const kind = combineKinds(architectureKind({ spec, map }), used, candidate);
-  const environments = environmentsOf(db, project).map((e) => environmentCompatibility(db, e, kind));
+  const facts: ServiceEvidenceFacts = used !== null && !('unread' in used) ? used : {};
+  const environments = environmentsOf(db, project).map((e) => environmentCompatibility(db, e, kind, facts, candidate?.revision ?? null));
   return {
     evaluation: { evaluated_at: at, output_kind: kind.kind, environments, hosting_required: HOSTING_REQUIRED[kind.kind], reason: `${kind.reason} ${HOSTING_SENTENCE[kind.kind]}` },
     basis: compatibilityBasis(db, project),
-    tree: candidate === null ? null : (given ?? used ?? null),
+    tree: candidate === null ? null : (used ?? null),
   };
 }
 
@@ -574,7 +756,7 @@ export function requiredCheckBlock(kinds: readonly string[], output: OutputKind,
 
 // What the main thread needs to evaluate: the repository, the current
 // candidate, and whether its tree must be read (no evaluation recorded one).
-export function compatibilityTarget(db: Db, args: { project: string }): { repo: string | null; candidate: { id: string; revision: string } | null; tree_known: boolean; recorded: boolean; current: boolean } {
+export function compatibilityTarget(db: Db, args: { project: string }): { repo: string | null; candidate: { id: string; revision: string } | null; tree_known: boolean; recorded: boolean; current: boolean; needs: ServiceEvidenceNeeds } {
   const repo = (db.prepare('SELECT "dev_repo_path" FROM "projects" WHERE "id" = ?').get(args.project) as { dev_repo_path: string } | undefined)?.dev_repo_path ?? null;
   const candidate = currentCandidate(db, args.project);
   const latest = db.prepare('SELECT "basis", "tree" FROM "deployment_compatibility" WHERE "project" = ? ORDER BY rowid DESC LIMIT 1').get(args.project) as { basis: string; tree: string | null } | undefined;
@@ -584,16 +766,17 @@ export function compatibilityTarget(db: Db, args: { project: string }): { repo: 
     tree_known: recordedTree(db, args.project, candidate) !== null,
     recorded: latest !== undefined,
     current: isCurrent(db, args.project, latest),
+    needs: serviceEvidenceNeeds(db, args.project),
   };
 }
 
 // The same for every project that a read would compute (the list's).
-export function compatibilityTargets(db: Db): { project: string; repo: string | null; candidate: { id: string; revision: string } }[] {
+export function compatibilityTargets(db: Db): { project: string; repo: string | null; candidate: { id: string; revision: string }; needs: ServiceEvidenceNeeds }[] {
   const ids = (db.prepare('SELECT "id" FROM "projects" ORDER BY rowid').all() as { id: string }[]).map((r) => r.id);
-  const out: { project: string; repo: string | null; candidate: { id: string; revision: string } }[] = [];
+  const out: { project: string; repo: string | null; candidate: { id: string; revision: string }; needs: ServiceEvidenceNeeds }[] = [];
   for (const project of ids) {
     const t = compatibilityTarget(db, { project });
-    if (t.candidate !== null && !t.current) out.push({ project, repo: t.repo, candidate: t.candidate });
+    if (t.candidate !== null && !t.current) out.push({ project, repo: t.repo, candidate: t.candidate, needs: t.needs });
   }
   return out;
 }
@@ -655,6 +838,10 @@ export function readinessOf(
   if (env === null) {
     return { readiness: { state: 'unconfigured', reason: 'The project has no environment configured for hosting yet.', environment: null }, sentence: ' It has no environment configured for hosting yet.' };
   }
+  // The output as the readiness names it: on the owner's service
+  // configuration as evidence (row M652), what it runs.
+  const label = env.output_basis === 'configured_service' && env.evidence ? `a service you configured: ${env.evidence.runtime.path} runs ${env.evidence.start[1]}` : KIND_LABEL[compat.output_kind];
+  const basis = env.output_basis === 'configured_service' && env.evidence ? { basis: 'configured_service' as const, evidence: env.evidence } : {};
   switch (env.state) {
     case 'hostable': {
       const b = block?.() ?? null;
@@ -665,8 +852,8 @@ export function readinessOf(
         // confirms it").
         const reason =
           b.blocker.what === 'signoff_pending'
-            ? `${b.clause.charAt(0).toUpperCase()}${b.clause.slice(1)}. The environment ${env.name} can host this output (${KIND_LABEL[compat.output_kind]}) with ${env.adapter} in ${env.mode} mode.${serviceNote}`
-            : `The environment ${env.name} can host this output (${KIND_LABEL[compat.output_kind]}) with ${env.adapter} in ${env.mode} mode, but a deployment would be refused now: ${b.clause}.${serviceNote}`;
+            ? `${b.clause.charAt(0).toUpperCase()}${b.clause.slice(1)}. The environment ${env.name} can host this output (${label}) with ${env.adapter} in ${env.mode} mode.${serviceNote}`
+            : `The environment ${env.name} can host this output (${label}) with ${env.adapter} in ${env.mode} mode, but a deployment would be refused now: ${b.clause}.${serviceNote}`;
         return {
           readiness: {
             state: 'blocked',
@@ -676,16 +863,17 @@ export function readinessOf(
             blocker: b.blocker,
             ...(b.authoring ? { authoring: b.authoring } : {}),
             ...(b.review ? { review: b.review } : {}),
+            ...basis,
           },
           sentence: ` It cannot be deployed to ${env.name} yet: ${b.clause}.`,
         };
       }
-      const hosts = `The environment ${env.name} can host this output (${KIND_LABEL[compat.output_kind]}) with ${env.adapter} in ${env.mode} mode.${servingNote(compat, serving)}`;
+      const hosts = `The environment ${env.name} can host this output (${label}) with ${env.adapter} in ${env.mode} mode.${servingNote(compat, serving)}`;
       const path = request?.() ?? null;
       if (path === null) {
-        return { readiness: { state: 'ready', reason: hosts, environment }, sentence: ` It can be deployed to ${env.name} (${KIND_LABEL[compat.output_kind]}, ${env.adapter} ${env.mode} mode).` };
+        return { readiness: { state: 'ready', reason: hosts, environment, ...basis }, sentence: ` It can be deployed to ${env.name} (${label}, ${env.adapter} ${env.mode} mode).` };
       }
-      const where = `${env.name} (${KIND_LABEL[compat.output_kind]}, ${env.adapter} ${env.mode} mode)`;
+      const where = `${env.name} (${label}, ${env.adapter} ${env.mode} mode)`;
       return {
         readiness: {
           state: 'ready',
@@ -693,6 +881,7 @@ export function readinessOf(
           environment,
           means: path.means,
           follows: path.follows,
+          ...basis,
         },
         sentence: path.means === 'verified' ? ` It is deployed to ${where}: ${path.clause}.` : ` It is ready to request deployment to ${where}, not verified and not open: ${path.clause}.`,
       };
@@ -707,7 +896,8 @@ export function readinessOf(
     default: {
       const prefix = `Whether ${env.name} can host the output is unknown: `;
       const cause = env.reason.startsWith(prefix) ? env.reason.slice(prefix.length).replace(/\.\s*$/, '') : clause(env.reason);
-      return { readiness: { state: 'unknown', reason: env.reason, environment }, sentence: ` Whether ${env.name} can host it is unknown: ${cause}.` };
+      const evidence = env.checks ? { checks: env.checks, next: env.next ?? null } : {};
+      return { readiness: { state: 'unknown', reason: env.reason, environment, ...evidence }, sentence: ` Whether ${env.name} can host it is unknown: ${cause}.` };
     }
   }
 }

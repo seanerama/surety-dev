@@ -170,7 +170,7 @@ describe('static configurations through the engine\'s API on the kernel lane', (
     const res = await fx.engine.get('/v1/adapters/local_service');
     assert.equal(res.status, 200, res.text);
     const a = res.body;
-    assert.deepEqual(Object.keys(a).sort(), ['adapter', 'adapter_version', 'modes', 'outputs', 'qualification', 'runtime', 'static'].sort());
+    assert.deepEqual(Object.keys(a).sort(), ['adapter', 'adapter_version', 'modes', 'outputs', 'qualification', 'runtime', 'runtimes', 'service_filesystem', 'static'].sort());
     assert.equal(a.adapter, 'local_service');
     assert.equal(a.adapter_version, '1');
     assert.deepEqual(a.qualification, { status: 'none', id: null, at: null });

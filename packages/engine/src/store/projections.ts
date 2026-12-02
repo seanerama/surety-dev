@@ -9,7 +9,7 @@
 import { restoredOf } from './transitions/restore.js';
 import type { Database } from 'better-sqlite3';
 
-import { nowIso, nowMs } from '../clock.js';
+import { nowIso } from '../clock.js';
 import { Refusal } from '../refusal.js';
 import { notFound, parseJson } from './transitions/common.js';
 import { answerAsRecorded } from './transitions/delegation.js';
@@ -19,8 +19,8 @@ import { projectNotFound } from './transitions/project.js';
 import { effectiveVersion } from './transitions/protected.js';
 import { dispatchBlocker, heldByPlan, requalificationHold } from './transitions/runs.js';
 import { type EnvelopeHold, envelopeHold } from './transitions/envelope.js';
-import { DESIGN_PREVIEW_ENV, deployParts, journalEvents, readEnvironment } from './transitions/deploy.js';
-import { observationEnd, readLogs } from './transitions/observe.js';
+import { type Automatic, DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, policyAutomatic, readEnvironment } from './transitions/deploy.js';
+import { observedRead, readLogs } from './transitions/observe.js';
 import { projectOptions, projectPolicy } from './transitions/settings.js';
 import { HOLDING_STATUSES, OPEN_ITERATION_STATUSES, currentDeploymentRequest, currentIteration, prototypeBlocker } from './transitions/prototype.js';
 import { resultState } from './transitions/gates.js';
@@ -32,6 +32,7 @@ import { type GapAuthoring, gapAuthoringApplied, gapAuthoringItem, gapAuthoringO
 import { missingSignoffs, reviewWaitOf } from './transitions/alpha-review.js';
 import {
   type AdmissionBlock,
+  type EnvironmentCompatibility,
   type ReadinessAuthoring,
   type Compatibility,
   type RequestPath,
@@ -426,6 +427,11 @@ interface ReadinessForNow {
   primary: 'deploy' | 'configure_environment' | 'answer_decision' | null;
   // What a `blocked` readiness names (absent: not blocked, or not read).
   blocker?: string | null;
+  // Row M652: the build complete and the owner's service configuration
+  // failing a check against the candidate (readiness `unknown`, `next`
+  // configure_environment): NOW offers configure_environment whatever the
+  // alpha_deploy policy.
+  configure?: boolean;
 }
 
 const BUILD_COMPLETE_SENTENCE = 'The planned build and its automated gates are complete.';
@@ -515,6 +521,13 @@ function nowOf(db: Db, project: string, runs: ExecutionRun[], decisions: number,
         // Stop or the Discard that holds it, and what the owner can do.
         reason = prototypeNow(db, project) ?? prototypeOwnStatus(db, project) ?? 'Nothing is under way, nothing waits for you, and no work can be dispatched.';
         primary = null;
+        // Row M652: the owner's configuration does not hold against the
+        // candidate: said, and configure_environment offered.
+        const r = readiness();
+        if (r.configure === true) {
+          reason += r.sentence;
+          primary = 'configure_environment';
+        }
       }
     }
   }
@@ -650,59 +663,55 @@ function servedOutputKind(db: Db, project: string, trees: TreeAnswer[] = []): Ou
   }
 }
 
+// Each environment's row (the project read's `environments[]`, GET
+// …/environments). Its observation is the environment read's (observe.ts
+// observedRead: freshness, what ended it, by the store's order), the same
+// fields, with the generation it observed; beside it the environment's
+// current and last verified generations and the operation under way (row
+// M651; DECISIONS item 71), so a list tells an observation of what ran
+// before from one of what runs now.
 function environmentRows(db: Db, project: string) {
-  const bound = projectPolicy(db, project).observation_freshness_bound! * 1000;
-  const now = nowMs();
+  const now = nowIso();
   const rows = db
     .prepare(
-      `SELECT e."id", e."name", r."observed" FROM "environments" e LEFT JOIN "environment_records" r ON r."environment" = e."id"
+      `SELECT e."id", e."name", e."current_generation", r."observed", r."last_verified" FROM "environments" e LEFT JOIN "environment_records" r ON r."environment" = e."id"
        WHERE e."project" = ? ORDER BY e.rowid, e."id"`,
     )
-    .all(project) as { id: string; name: string; observed: string | null }[];
+    .all(project) as { id: string; name: string; current_generation: number | null; observed: string | null; last_verified: string | null }[];
   return rows.map((row) => {
-    const stored = parseJson<{ id?: string; condition: string; observed_at: string | null; source: string | null; deployment_generation?: number | null }>(row.observed);
-    if (stored === null || stored.observed_at === null) {
+    const verified = parseJson<{ generation?: unknown }>(row.last_verified);
+    const inFlight = operationInFlight(db, row.id);
+    const generations = {
+      current_generation: row.current_generation,
+      verified_generation: typeof verified?.generation === 'number' ? verified.generation : null,
+      operation_in_flight: inFlight ? { kind: inFlight.kind, stage: inFlight.stage } : null,
+    };
+    const stored = parseJson<{ observed_at?: string | null }>(row.observed);
+    const read = stored === null || stored.observed_at == null ? null : observedRead(db, { project, observed: row.observed, now, environment: row.id, name: row.name });
+    if (read === null || read.freshness === null) {
       // Never observed: the condition is unknown, and nothing says when.
-      return { id: row.id, name: row.name, state: 'unknown', observed: { condition: 'unknown', observed_at: null, source: null, provenance: null, freshness: null, expires_at: null } };
+      return { id: row.id, name: row.name, state: 'unknown', ...generations, observed: { condition: 'unknown', observed_at: stored?.observed_at ?? null, source: null, provenance: null, freshness: null, expires_at: null, deployment_generation: null } };
     }
-    // Made before a teardown or deployment of the environment was finalized
-    // (the owner's ruling of 2026-10-29; observe.ts observationEndedBy): it
-    // expired then, and says nothing about now; the stored one is unchanged.
-    // "Before" by the store's order (DECISIONS item 51), its basis served.
-    const judged = observationEnd(db, {
-      environment: row.id,
-      observed_at: stored.observed_at,
-      generation: typeof stored.deployment_generation === 'number' ? stored.deployment_generation : null,
-      name: row.name,
-      observation: typeof stored.id === 'string' ? stored.id : null,
-    });
-    const ended = judged.end;
-    if (ended !== null) {
-      return {
-        id: row.id,
-        name: row.name,
-        state: 'unknown',
-        observed: { condition: 'unknown', stored_condition: stored.condition, observed_at: stored.observed_at, source: stored.source, provenance: 'observed', freshness: 'expired', expires_at: ended.finalized_at, ended_by: ended, order_basis: judged.order_basis },
-      };
-    }
-    const at = Date.parse(stored.observed_at);
-    const age = now - at;
-    const freshness = !Number.isFinite(age) || age > bound ? 'expired' : age > bound / 2 ? 'stale' : 'fresh';
+    const generation = read.deployment_generation;
     return {
       id: row.id,
       name: row.name,
       // The environment's state as the engine knows it now (SEAM.md §378):
-      // the condition observed, `unknown` when nothing current says.
-      state: freshness === 'expired' ? 'unknown' : stored.condition,
+      // the condition observed, `unknown` when nothing current says (an
+      // expired observation, or one a teardown or deployment ended).
+      state: read.condition as string,
+      ...generations,
       observed: {
-        // An expired observation says nothing about now (D1 §3.5).
-        condition: freshness === 'expired' ? 'unknown' : stored.condition,
-        observed_at: stored.observed_at,
-        source: stored.source,
+        condition: read.condition,
+        ...(read.stored_condition !== undefined ? { stored_condition: read.stored_condition } : {}),
+        observed_at: read.observed_at,
+        source: read.source ?? null,
         provenance: 'observed',
-        freshness,
-        expires_at: Number.isFinite(at) ? new Date(at + bound).toISOString() : null,
-        order_basis: judged.order_basis,
+        freshness: read.freshness,
+        expires_at: read.expires_at,
+        deployment_generation: typeof generation === 'number' ? generation : null,
+        ...(read.ended_by !== undefined ? { ended_by: read.ended_by } : {}),
+        ...(read.order_basis !== undefined ? { order_basis: read.order_basis } : {}),
       },
     };
   });
@@ -727,31 +736,49 @@ function deployFacts(db: Db, project: string, trees: TreeAnswer[]): { compatibil
   } catch {
     complete = null;
   }
+  const target = deploymentEnvironment(compatibility);
   if (complete === null) {
     const reason = 'Whether the planned build is complete cannot be read from the store.';
-    return { compatibility, complete, readiness: { state: 'unknown', reason, environment: null }, now: { sentence: '', primary: null } };
+    return { compatibility, complete, readiness: { state: 'unknown', reason, environment: null, automatic: automaticOf(db, project, target, null) }, now: { sentence: '', primary: null } };
   }
   // The deployment environment's serving check (DECISIONS item 42): the
   // one function the environment's entry serves too.
-  const target = deploymentEnvironment(compatibility);
   const serving = target === null ? null : servingCheckStatus(db, project, target.environment, compatibility.output_kind);
+  let block: AdmissionBlock | null = null;
   const { readiness, sentence } = readinessOf(
     complete,
     compatibility,
     serving,
-    () => withAuthoring(db, project, compatibility, admissionBlock(db, project, compatibility, serving)),
+    () => (block = withAuthoring(db, project, compatibility, admissionBlock(db, project, compatibility, serving))),
     () => requestPath(db, project, compatibility, serving),
   );
+  // Row M652: what the configured service's checks say is to be done next.
+  const configure = readiness.state === 'unknown' && readiness.next === 'configure_environment';
   return {
     compatibility,
     complete,
-    readiness,
+    readiness: { ...readiness, automatic: automaticOf(db, project, target, block) },
     now: {
       sentence,
-      primary: readiness.state === 'ready' ? 'deploy' : readiness.state === 'unconfigured' ? 'configure_environment' : readiness.state === 'blocked' && readiness.decision ? 'answer_decision' : null,
+      primary: readiness.state === 'ready' ? 'deploy' : readiness.state === 'unconfigured' || configure ? 'configure_environment' : readiness.state === 'blocked' && readiness.decision ? 'answer_decision' : null,
       blocker: readiness.blocker?.what ?? null,
+      configure,
     },
   };
+}
+
+// `deploy_readiness.automatic` (row M652; DECISIONS item 71.5): when the
+// alpha_deploy policy can start the deployment to the readiness's
+// environment, from the tick's own judgement read without acting
+// (deploy.ts policyAutomatic). `block`: what the readiness says would
+// refuse a request now. Its facts not read: the state null, saying why.
+function automaticOf(db: Db, project: string, env: EnvironmentCompatibility | null, block: AdmissionBlock | null): Automatic {
+  try {
+    const concern = env !== null && env.checks !== undefined && env.next === 'configure_environment' ? env.reason : null;
+    return policyAutomatic(db, { project, environment: env?.name ?? null, block: block === null ? null : { clause: block.clause, decision: block.decision }, concern });
+  } catch (err) {
+    return { policy: null, state: null, reason: `When the alpha_deploy policy can start the deployment could not be read from the store (${err instanceof Error ? err.message : String(err)}).`, request: null };
+  }
 }
 
 // What would refuse a deployment request now though the environment can
@@ -972,7 +999,7 @@ function buildFact(db: Db, project: string, deploy: () => ReturnType<typeof depl
     return { complete: d.complete, completed_at: d.complete === true ? buildCompletedAt(db, project) : null, deploy_readiness: d.readiness };
   } catch (err) {
     const reason = `Whether the planned build is complete and can be deployed cannot be read from the store (${err instanceof Error ? err.message : String(err)}).`;
-    return { complete: null, completed_at: null, deploy_readiness: { state: 'unknown' as const, reason, environment: null } };
+    return { complete: null, completed_at: null, deploy_readiness: { state: 'unknown' as const, reason, environment: null, automatic: automaticOf(db, project, null, null) } };
   }
 }
 

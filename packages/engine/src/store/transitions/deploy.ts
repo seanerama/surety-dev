@@ -858,60 +858,201 @@ function settleRequest(tx: Tx, op: OpRow, outcome: 'deployed' | 'failed' | 'not_
   tx.db.prepare(`UPDATE "deployment_requests" SET "outcome" = ? WHERE "authorization" = ? AND "outcome" = 'pending'`).run(outcome, op.authorization);
 }
 
-// `alpha_deploy: on_phase_complete` (D6 §6.8; SEAM.md §354): at a tick
-// after a phase's completion, the request the policy owes now, if any: the
-// newest phase-complete candidate, on a configured environment whose
-// adapter is qualified, under a key no request has had. Nothing while a
-// deployment of the candidate and environment is pending: the policy never
-// joins another request.
-export function policyRequestDue(db: Db, args: { project: string }): { candidate: string; environment: string; key: string; ask?: true } | null {
-  if (projectOptions(db, args.project).alpha_deploy !== 'on_phase_complete') return null;
+// `alpha_deploy: on_phase_complete` (D6 §6.8; SEAM.md §354): what holds the
+// policy back for the whole project, in the order the tick has always
+// judged it, and the candidate it would request: the newest phase-complete
+// one. Read by the tick (policyRequestDue) and by the readiness's
+// `automatic` (policyAutomatic, row M652), which act and say the same.
+export type PolicyGlobal = { manual: true } | { manual: false; waiting: string | null; candidate: string | null };
+export function policyGlobal(db: Db, project: string): PolicyGlobal {
+  if (projectOptions(db, project).alpha_deploy !== 'on_phase_complete') return { manual: true };
   // The policy waits for a specification change to settle (the driver's
   // ruling 1 on M401's T1 runs, slice 37): no request while a change of the
   // project is proposed, its approval included until it is applied. An
   // owner's own request is his explicit act, never held.
-  if (db.prepare(`SELECT 1 FROM "spec_change_requests" WHERE "project" = ? AND "status" = 'proposed' LIMIT 1`).get(args.project) !== undefined) return null;
+  if (db.prepare(`SELECT 1 FROM "spec_change_requests" WHERE "project" = ? AND "status" = 'proposed' LIMIT 1`).get(project) !== undefined) {
+    return { manual: false, waiting: 'a specification change is proposed: the policy requests nothing until it is applied or withdrawn', candidate: null };
+  }
   // Nor while an applied change's spec_changed obligations are unresolved
   // (the driver's ruling on M401's T1 stall, slice 37).
-  if (db.prepare(`SELECT 1 FROM "check_obligations" WHERE "project" = ? AND "reason" = 'spec_changed' AND "resolved_at" IS NULL LIMIT 1`).get(args.project) !== undefined) return null;
+  if (db.prepare(`SELECT 1 FROM "check_obligations" WHERE "project" = ? AND "reason" = 'spec_changed' AND "resolved_at" IS NULL LIMIT 1`).get(project) !== undefined) {
+    return { manual: false, waiting: "the checks an applied specification change owes are unresolved: the policy requests nothing until they are", candidate: null };
+  }
   const plan = db
     .prepare(`SELECT "completion_binding" FROM "phase_plans" WHERE "project" = ? AND "completed_at" IS NOT NULL AND "completion_binding" IS NOT NULL ORDER BY "phase_number" DESC, rowid DESC LIMIT 1`)
-    .get(args.project) as { completion_binding: string } | undefined;
+    .get(project) as { completion_binding: string } | undefined;
   const candidate = parseJson<{ candidate?: string }>(plan?.completion_binding ?? null)?.candidate;
-  if (!candidate || !getCandidate(db, candidate)) return null;
+  if (!candidate || !getCandidate(db, candidate)) {
+    return { manual: false, waiting: 'no phase is complete yet: the policy requests the deployment at the first tick after a phase completes', candidate: null };
+  }
   // Nor while the candidate's review is under way or waits for its owner
   // (real loop run 5): the sign-off it brings is what the request reads.
-  if (reviewUnderWay(db, args.project, candidate)) return null;
+  if (reviewUnderWay(db, project, candidate)) return { manual: false, waiting: `the engine's review of candidate ${candidate} is under way or waits for its owner: the policy requests once it has ended`, candidate };
   // Nor while the checks its gate lacks are being authored (real visual run
   // 2; alpha-gap.ts): the applied check is what the request reads.
-  if (gapAuthoringUnderWay(db, args.project)) return null;
+  if (gapAuthoringUnderWay(db, project)) return { manual: false, waiting: 'a Verifier is writing the check the deployment needs: the policy requests again once it is applied', candidate };
   // Nor while the checks its latest alpha_authorize found not passed are
   // still to run on it (real visual run 2): their results are what it reads.
-  if (authorizeChecksComing(db, args.project, candidate)) return null;
+  if (authorizeChecksComing(db, project, candidate)) return { manual: false, waiting: `the checks the deployment gate found not passed are still to run on candidate ${candidate}: the policy requests once their results are in`, candidate };
+  return { manual: false, waiting: null, candidate };
+}
+
+// One environment as the policy judges it for a candidate, in the tick's
+// order: the design preview's (never a target), its configuration missing
+// or its secrets changed, its adapter not qualified, a request already made
+// under its key (and not to be made again), a deployment of the candidate
+// to it pending, outside the approved brief's target (asked, or not
+// approved), or due.
+export type PolicyVerdict =
+  | { verdict: 'reserved' | 'unconfigured' | 'secrets_changed' | 'unqualified' }
+  | { verdict: 'requested'; key: string; request: RequestRow }
+  | { verdict: 'pending'; key: string }
+  | { verdict: 'ask'; key: string }
+  | { verdict: 'not_approved'; key: string; decision: DecisionRow; state: 'open' | 'reject' }
+  | { verdict: 'due'; key: string; again: boolean };
+export function policyVerdict(db: Db, project: string, candidate: string, env: EnvRow): PolicyVerdict {
+  // The design preview's reserved environment is the engine's (D7 §5.7): never a release target.
+  if (env.name === DESIGN_PREVIEW_ENV) return { verdict: 'reserved' };
+  if (env.prefix === null || env.current_config === null) return { verdict: 'unconfigured' };
+  const config = currentConfig(db, env);
+  if (!config) return { verdict: 'unconfigured' };
+  if (config.status === 'secrets_changed') return { verdict: 'secrets_changed' };
+  if (qualificationFor(db, env) === undefined) return { verdict: 'unqualified' };
+  const key = requestKey(db, { project, candidate, config: config.id });
+  const existing = requestOfKey(db, project, key);
+  if (existing && !preparing(existing) && !reopened(db, existing, candidate)) return { verdict: 'requested', key, request: existing };
+  const all = db.prepare('SELECT * FROM "deployment_authorizations" WHERE "candidate" = ? AND "environment" = ?').all(candidate, env.id) as AuthRow[];
+  if (all.some((a) => pending(db, a))) return { verdict: 'pending', key };
+  // D4 (DECISIONS item 57): outside the approved brief's target, the
+  // policy requests nothing before the owner's decision: asked once (the
+  // tick raises it), then skipped while open or rejected, requested once
+  // approved.
+  if (outsideTarget(db, project, env, config) !== null) {
+    const answered = targetAnswer(db, candidate, config.id);
+    if (answered === null) return { verdict: 'ask', key };
+    if (answered.state !== 'approve') return { verdict: 'not_approved', key, decision: answered.decision, state: answered.state };
+  }
+  return { verdict: 'due', key, again: existing !== undefined };
+}
+
+// At a tick after a phase's completion, the request the policy owes now, if
+// any: the newest phase-complete candidate, on a configured environment
+// whose adapter is qualified, under a key no request has had. Nothing while
+// a deployment of the candidate and environment is pending: the policy
+// never joins another request.
+export function policyRequestDue(db: Db, args: { project: string }): { candidate: string; environment: string; key: string; ask?: true } | null {
+  const g = policyGlobal(db, args.project);
+  if (g.manual || g.waiting !== null || g.candidate === null) return null;
+  const candidate = g.candidate;
   const envs = db.prepare(`SELECT * FROM "environments" WHERE "project" = ? AND "prefix" IS NOT NULL AND "current_config" IS NOT NULL ORDER BY "name", rowid`).all(args.project) as EnvRow[];
   for (const env of envs) {
-    // The design preview's reserved environment is the engine's (D7 §5.7): never a release target.
-    if (env.name === DESIGN_PREVIEW_ENV) continue;
-    const config = currentConfig(db, env);
-    if (!config || config.status === 'secrets_changed') continue;
-    if (qualificationFor(db, env) === undefined) continue;
-    const key = requestKey(db, { project: args.project, candidate, config: config.id });
-    const existing = requestOfKey(db, args.project, key);
-    if (existing && !preparing(existing) && !reopened(db, existing, candidate)) continue;
-    const all = db.prepare('SELECT * FROM "deployment_authorizations" WHERE "candidate" = ? AND "environment" = ?').all(candidate, env.id) as AuthRow[];
-    if (all.some((a) => pending(db, a))) continue;
-    // D4 (DECISIONS item 57): outside the approved brief's target, the
-    // policy requests nothing before the owner's decision: asked once (the
-    // tick raises it), then skipped while open or rejected, requested once
-    // approved.
-    if (outsideTarget(db, args.project, env, config) !== null) {
-      const answered = targetAnswer(db, candidate, config.id);
-      if (answered === null) return { candidate, environment: env.name, key, ask: true };
-      if (answered.state !== 'approve') continue;
-    }
-    return { candidate, environment: env.name, key };
+    const v = policyVerdict(db, args.project, candidate, env);
+    if (v.verdict === 'ask') return { candidate, environment: env.name, key: v.key, ask: true };
+    if (v.verdict === 'due') return { candidate, environment: env.name, key: v.key };
   }
   return null;
+}
+
+// What the readiness serves of the policy (row M652; DECISIONS item 71.5):
+// for the deployment environment, exactly when `alpha_deploy` can start a
+// deployment, from the tick's own judgement (policyGlobal, policyVerdict),
+// read without acting. `block`: what the readiness says would refuse a
+// request now (its admission block), or the environment's unestablished
+// hosting (`concern`); the policy's request is then refused and recorded,
+// so the state is `held` (a block) or says so (`concern`).
+export const AUTOMATIC_STATES = ['manual', 'will_request_on_configuration', 'will_request', 'requested', 'held', 'refused'] as const;
+export type AutomaticState = (typeof AUTOMATIC_STATES)[number];
+export interface Automatic {
+  policy: string | null;
+  // null: the policy's judgement could not be read (the reason says why).
+  state: AutomaticState | null;
+  reason: string;
+  request: { id: string; requested_by: string; at: string } | null;
+  // `held` by the owner's decision (deployment_target_approval) or the
+  // readiness's: its id.
+  decision?: string | null;
+}
+
+const requestOf = (r: RequestRow & { created_at?: string }) => ({ id: r.id, requested_by: r.requested_by, at: r.created_at ?? '' });
+
+export function policyAutomatic(db: Db, args: { project: string; environment: string | null; block: { clause: string; decision: string | null } | null; concern: string | null }): Automatic {
+  const policy = projectOptions(db, args.project).alpha_deploy ?? null;
+  const g = policyGlobal(db, args.project);
+  if (g.manual) {
+    return { policy, state: 'manual', reason: `alpha_deploy is ${policy}: the engine never requests a deployment by itself; one starts only when you request it.`, request: null };
+  }
+  const env = args.environment === null ? undefined : environmentByName(db, args.project, args.environment);
+  const lead = `Under alpha_deploy ${policy} the engine requests the deployment itself`;
+  const also = g.waiting !== null ? `; it also waits until ${g.waiting.replace(/:.*$/, '')}` : '';
+  if (env === undefined) {
+    return { policy, state: 'will_request_on_configuration', reason: `${lead} once an environment is configured for hosting: none is yet${also}.`, request: null };
+  }
+  if (env.prefix === null || env.current_config === null) {
+    return { policy, state: 'will_request_on_configuration', reason: `${lead} at the first tick after ${env.name}'s configuration is saved: it has none yet${also}.`, request: null };
+  }
+  const config = currentConfig(db, env);
+  if (!config) return { policy, state: 'will_request_on_configuration', reason: `${lead} at the first tick after ${env.name}'s configuration is saved: its configuration is not in the store${also}.`, request: null };
+  if (config.status === 'secrets_changed') {
+    return { policy, state: 'held', reason: `${env.name}'s configuration names secrets whose held values changed: the policy requests nothing for it until the configuration is written again (resolve-secrets).`, request: null, decision: null };
+  }
+  if (qualificationFor(db, env) === undefined) {
+    const content = configContent(config);
+    return { policy, state: 'will_request_on_configuration', reason: `${lead} at the first tick after the adapter ${content.adapter} (version ${content.adapter_version}) is qualified on this host: it is not yet${also}.`, request: null };
+  }
+  const candidate = g.candidate;
+  if (candidate === null) return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.`, request: null, decision: null };
+  const v = policyVerdict(db, args.project, candidate, env);
+  switch (v.verdict) {
+    case 'requested': {
+      const r = v.request as RequestRow & { reason?: string | null; created_at?: string };
+      if (r.outcome === 'not_issued') {
+        const text = refusalText(db, r.id);
+        return { policy, state: 'refused', reason: `The ${r.requested_by === 'policy' ? "policy's" : 'your'} request ${r.id} to deploy candidate ${candidate} to ${env.name} under this configuration was refused (${r.reason ?? 'no reason recorded'}${text ? `: ${text}` : ''}); it is not made again for this configuration: a corrected configuration is requested once.`, request: requestOf(r) };
+      }
+      return { policy, state: 'requested', reason: `Candidate ${candidate} was requested for ${env.name} under this configuration (request ${r.id}, by ${r.requested_by === 'policy' ? 'the policy' : 'you'}, ${r.outcome}); the policy makes no other request for it.`, request: requestOf(r) };
+    }
+    case 'pending': {
+      const r = db.prepare(`SELECT * FROM "deployment_requests" WHERE "candidate" = ? AND "environment" = ? ORDER BY rowid DESC LIMIT 1`).get(candidate, env.id) as (RequestRow & { created_at: string }) | undefined;
+      return { policy, state: 'requested', reason: `A deployment of candidate ${candidate} to ${env.name} is pending; the policy never joins it.`, request: r ? requestOf(r) : null };
+    }
+    case 'reserved':
+    case 'unconfigured':
+    case 'secrets_changed':
+    case 'unqualified':
+      return { policy, state: 'will_request_on_configuration', reason: `${lead} once ${env.name} is configured and its adapter qualified.`, request: null };
+    default:
+      break;
+  }
+  if (g.waiting !== null) {
+    // What would refuse its request now is named too (the gate block the
+    // waiting is about, e.g. the check a Verifier is writing).
+    const refused = args.block !== null ? ` A request now would be refused: ${args.block.clause}.` : '';
+    return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.${refused}`, request: null, decision: args.block?.decision ?? null };
+  }
+  if (v.verdict === 'ask') {
+    return { policy, state: 'held', reason: `${env.name} under this configuration is outside the approved brief's target: at the next tick the engine asks your decision (deployment_target_approval) first, and requests the deployment once you approve it.`, request: null, decision: null };
+  }
+  if (v.verdict === 'not_approved') {
+    return v.state === 'open'
+      ? { policy, state: 'held', reason: `The policy waits for your decision ${v.decision.id} (deployment_target_approval): ${env.name} under this configuration is outside the approved brief's target; it requests the deployment once you approve it.`, request: null, decision: v.decision.id }
+      : { policy, state: 'refused', reason: `You rejected deploying candidate ${candidate} to ${env.name} under this configuration (decision ${v.decision.id}); the policy does not request it.`, request: null, decision: v.decision.id };
+  }
+  if (args.block !== null) {
+    return { policy, state: 'held', reason: `The policy's request to deploy candidate ${candidate} to ${env.name} would be refused now: ${args.block.clause}. It is made again once that clears.`, request: null, decision: args.block.decision };
+  }
+  const when = v.again ? 'again at the next tick' : 'at the next tick';
+  return {
+    policy,
+    state: 'will_request',
+    reason: `Due now: the engine requests the deployment of candidate ${candidate} to ${env.name} ${when}, through the deployment gates, once.${args.concern !== null ? ` The request is refused at its preparation if ${args.concern}.` : ''}`,
+    request: null,
+  };
+}
+
+// The refusal's words recorded with a policy request (its event), or null.
+function refusalText(db: Db, request: string): string | null {
+  const row = db.prepare(`SELECT json_extract("payload", '$.refusal.reason') AS "r" FROM "events" WHERE "type" = 'deploy.requested_by_policy' AND json_extract("payload", '$.request') = ? ORDER BY "seq" DESC LIMIT 1`).get(request) as { r: string | null } | undefined;
+  return row?.r ?? null;
 }
 
 // D4: the owner rejected a deployment outside the approved brief's target:
@@ -4059,18 +4200,41 @@ export function relaysReset(tx: Tx): void {
   for (const r of rows) relayClosed(tx, { environment: r.id, reason: 'engine_restart' });
 }
 
+// The operation under way on an environment (its orchestration not ended),
+// the latest by the store's order; undefined when none. The environment read
+// and the list form serve it (row M651).
+export function operationInFlight(db: Db, environment: string): { id: string; kind: string; status: string; stage: string } | undefined {
+  const row = db
+    .prepare(
+      `SELECT o."id", o."kind", o."status", o."orchestration_stage" FROM "operations" o
+       WHERE json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" IS NOT NULL AND o."orchestration_stage" <> 'ended' ORDER BY o."seq" DESC LIMIT 1`,
+    )
+    .get(environment) as { id: string; kind: string; status: string; orchestration_stage: string } | undefined;
+  return row ? { id: row.id, kind: row.kind, status: row.status, stage: row.orchestration_stage } : undefined;
+}
+
+// A configuration version's content as the environment read serves it
+// (row M650): every field as stored, the mode filled, the runtime's path and
+// digest (its language left for the main thread, null here), and `secrets`
+// the variable names only: no reference, no value, no digest. The check
+// secrets, references with no variable name, are not served.
+export function declaredOf(c: ConfigContent): Record<string, unknown> {
+  const { secrets, check_secrets: _checkSecrets, runtime, ...rest } = c;
+  return {
+    ...rest,
+    mode: modeOf(c),
+    runtime: runtime ? { path: runtime.path, sha256: runtime.sha256, language: null } : null,
+    secrets: Object.keys(secrets ?? {}).sort(),
+  };
+}
+
 export function readEnvironment(db: Db, args: { project: string; environment: string }) {
   const env = environmentByName(db, args.project, args.environment);
   if (!env) throw notFound('environment', args.environment);
   const config = currentConfig(db, env);
   const rec = db.prepare('SELECT * FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null; attempted: string | null; observed: string; running: string | null } | undefined;
   const running = parseJson<{ config: string; secret_digests: { ref: string; digest: string }[] }>(rec?.running ?? null);
-  const inFlight = db
-    .prepare(
-      `SELECT o."id", o."kind", o."status", o."orchestration_stage" FROM "operations" o
-       WHERE json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" IS NOT NULL AND o."orchestration_stage" <> 'ended' ORDER BY o."seq" DESC LIMIT 1`,
-    )
-    .get(env.id) as { id: string; kind: string; status: string; orchestration_stage: string } | undefined;
+  const inFlight = operationInFlight(db, env.id);
   const conditions: string[] = [];
   // A held value no longer the one the running service was given (a version
   // `secrets_changed`) is pending replacement too (D4 §§3.2, 7.4; E116).
@@ -4088,7 +4252,11 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       name: env.name,
       adapter: env.adapter,
       prefix: env.prefix,
-      config: config ? { id: config.id, version: config.version, config_identity: config.config_identity, status: config.status } : null,
+      // Row M650 (DECISIONS item 71): the current version's content as
+      // written, `declared`, its secret references served by their variable
+      // names only; `runtime.language` is the main thread's to resolve
+      // against the host's runtimes (api/server.ts; deploy/host-runtimes.ts).
+      config: config ? { id: config.id, version: config.version, config_identity: config.config_identity, status: config.status, declared: declaredOf(configContent(config)) } : null,
       // SHAPES.md §2: the configuration's mode (null with none), and for a
       // static one its entry and the server the latest deployment ran (null
       // before any).
@@ -4114,7 +4282,7 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       observed: observedRead(db, { project: env.project, observed: rec?.observed ?? null, now: nowIso(), environment: env.id, name: env.name }),
       // Every out-of-band change not settled, open or acknowledged (§6.3).
       out_of_band: environmentChangesRead(db, env.id),
-      operation_in_flight: inFlight ? { id: inFlight.id, kind: inFlight.kind, status: inFlight.status, stage: inFlight.orchestration_stage } : null,
+      operation_in_flight: inFlight ? { id: inFlight.id, kind: inFlight.kind, status: inFlight.status, stage: inFlight.stage } : null,
       supervision,
       teardown_requested_at: env.teardown_requested_at,
       conditions,
