@@ -13,7 +13,17 @@
 // (b) the environment configured in service mode: `unsupported`, the
 //     missing capability naming static mode; then in static mode: `hostable`;
 // (c) a Node service's bundle: `node_service`, `hosting_required true`;
-//     silence: `unknown` with the reason, never hostable;
+//     silence: `unknown` with the reason, never hostable from the tree
+//     alone. Amended 2026-12-02 (DECISIONS item 71; Sean: "For a candidate
+//     whose output kind is unknown, use the current owner-written service
+//     configuration as evidence for that environment"; row M652): an
+//     environment whose current configuration the owner wrote in service
+//     mode becomes `hostable` on that evidence under M652's checks
+//     (`output_basis 'configured_service'`); without such a configuration
+//     (static mode), or with a check failing (no candidate holds the start
+//     entry before the build), still `unknown` with the reason. The hostable
+//     side is read on M652's Python prototype (a built candidate whose tree
+//     says `unknown`); M652's file holds the rest of that row;
 // (d) a candidate's tree disagreeing with the architecture: the tree's kind
 //     served with the disagreement in the reason;
 // (e) `build.deploy_readiness` and the `build_complete` status:
@@ -60,12 +70,13 @@ import { consume, openDecision, reject } from './harness/decisions.mjs';
 import { releaseBarrier } from './harness/engine.mjs';
 import { armBarrier, eventsOfType } from './harness/journal.mjs';
 import { proposalsOf, sharedFixture } from './harness/gates.mjs';
-import { recordChecks } from './harness/prototype.mjs';
+import { protoEngine, recordChecks } from './harness/prototype.mjs';
 import { requestTick, scriptedEngine, tick, tickUntil } from './harness/runs.mjs';
 import { reached } from './harness/session-lane.mjs';
 import { withStore } from './harness/store.mjs';
 import { configContent, configure } from './harness/deploy/kernel.mjs';
 import { STATIC_PAGE_BUILT, pageBuilt, pagePublished, servicePublished, silentPublished } from './harness/deploy/static-journey.mjs';
+import { pythonBuilt, pythonConfig } from './harness/deploy/configured-service.mjs';
 
 const BUILD_DONE = 'The planned build and its automated gates are complete.';
 // The owner's ruling of 2026-10-29 (objection 226): `ready` means ready to
@@ -202,7 +213,10 @@ describe('M616 (a), (d), (e) a browser app: its compatibility at publication, it
 
   test('(e) complete, the environment not configured: unconfigured, configure_environment; the text keeps implementation apart from deployment', () => {
     assert.equal(J.complete.build.complete, true);
-    assert.deepEqual(J.complete.build.deploy_readiness, { state: 'unconfigured', reason: 'The environment alpha is not configured for hosting yet.', environment: 'alpha' });
+    // Row M652 (DECISIONS item 71.5) adds `automatic` to every readiness state; the rest is as M616 (e) states it.
+    const { automatic, ...unconfigured } = J.complete.build.deploy_readiness;
+    assert.deepEqual(unconfigured, { state: 'unconfigured', reason: 'The environment alpha is not configured for hosting yet.', environment: 'alpha' });
+    assert.ok(automatic === undefined || (automatic.policy === 'manual' && automatic.state === 'manual'), `alpha_deploy manual (the fixture's default): automatic manual when served (${JSON.stringify(automatic)})`);
     assert.equal(J.complete.now.state, 'build_complete', JSON.stringify(J.complete.now));
     assert.equal(J.complete.now.reason, `${BUILD_DONE} Its environment alpha is not configured for hosting yet.`);
     assert.equal(J.complete.now.primary_action, 'configure_environment');
@@ -302,12 +316,50 @@ describe('M616 (c) a Node service\'s bundle; silence', () => {
     assert.match(c.reason, /api/, `the reason names what is not known (${c.reason})`);
   });
 
-  test('(c) silence: never hostable, in service mode or in static mode', () => {
+  test('(c) silence before any candidate: unknown in service mode (no candidate holds the start entry) and in static mode, with the reason', () => {
     for (const [mode, read] of [['service', J.silentService], ['static', J.silentStatic]]) {
       const [e] = read.deployment_compatibility.environments;
       assert.deepEqual([e.mode, e.state], [mode, 'unknown'], `${mode} mode: ${JSON.stringify(e)}`);
-      assert.match(e.reason, /unknown/);
+      assert.match(e.reason, /unknown|not|no /i, `${mode} mode: the reason (${e.reason})`);
+      assert.notEqual(e.output_basis, 'configured_service', `${mode} mode: never on the configured service without its checks passing`);
+      if (mode === 'service' && e.checks !== undefined) assert.notEqual(e.checks?.start_entry_in_candidate, true, `no candidate: the start entry is in no candidate's tree (${JSON.stringify(e.checks)})`);
     }
+  });
+});
+
+// The amended (c) on a built candidate whose tree says `unknown` (M652's
+// Python prototype): the tree alone, in static mode, stays unknown; the
+// owner's service configuration makes the environment hostable on that
+// evidence, the project's output kind still the tree's.
+describe('M616 (c) amended: the owner-written service configuration as evidence; the tree alone stays unknown', () => {
+  const shared = sharedFixture();
+  const J = {};
+  before(async () => {
+    const fx = await protoEngine(shared.context, { config: { lease_ttl: 600 } });
+    const { p } = await pythonBuilt(fx, { name: 'M616 c amended', policy: { alpha_deploy: 'manual' } });
+    J.unconfigured = await projectRead(fx, p);
+    await configure(fx.engine, p, 'alpha', STATIC_CONFIG(18634));
+    J.static = await projectRead(fx, p);
+    await configure(fx.engine, p, 'alpha', await pythonConfig(fx));
+    J.service = await projectRead(fx, p);
+  });
+  after(() => shared.cleanup());
+
+  test('(c) the tree alone: output_kind unknown; in static mode the environment unknown with the reason', () => {
+    assert.equal(J.unconfigured.deployment_compatibility.output_kind, 'unknown', J.unconfigured.deployment_compatibility.reason);
+    assert.match(J.unconfigured.deployment_compatibility.reason, /neither index\.html/);
+    const [e] = J.static.deployment_compatibility.environments;
+    assert.deepEqual([e.mode, e.state], ['static', 'unknown'], JSON.stringify(e));
+    assert.match(e.reason, /unknown/);
+    assert.notEqual(e.output_basis, 'configured_service');
+  });
+
+  test('(c) the owner\'s service configuration: hostable on the configured service; the project\'s output kind still the tree\'s', () => {
+    const c = J.service.deployment_compatibility;
+    assert.equal(c.output_kind, 'unknown', 'the project-level output kind unchanged');
+    const [e] = c.environments;
+    assert.deepEqual([e.mode, e.state, e.output_basis], ['service', 'hostable', 'configured_service'], JSON.stringify(e));
+    assert.deepEqual(e.checks, { runtime_served: true, start_language_matches: true, start_entry_in_candidate: true });
   });
 });
 
