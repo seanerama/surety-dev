@@ -427,6 +427,11 @@ interface ReadinessForNow {
   primary: 'deploy' | 'configure_environment' | 'answer_decision' | null;
   // What a `blocked` readiness names (absent: not blocked, or not read).
   blocker?: string | null;
+  // Row M652: the build complete and the owner's service configuration
+  // failing a check against the candidate (readiness `unknown`, `next`
+  // configure_environment): NOW offers configure_environment whatever the
+  // alpha_deploy policy.
+  configure?: boolean;
 }
 
 const BUILD_COMPLETE_SENTENCE = 'The planned build and its automated gates are complete.';
@@ -516,6 +521,13 @@ function nowOf(db: Db, project: string, runs: ExecutionRun[], decisions: number,
         // Stop or the Discard that holds it, and what the owner can do.
         reason = prototypeNow(db, project) ?? prototypeOwnStatus(db, project) ?? 'Nothing is under way, nothing waits for you, and no work can be dispatched.';
         primary = null;
+        // Row M652: the owner's configuration does not hold against the
+        // candidate: said, and configure_environment offered.
+        const r = readiness();
+        if (r.configure === true) {
+          reason += r.sentence;
+          primary = 'configure_environment';
+        }
       }
     }
   }
@@ -750,6 +762,7 @@ function deployFacts(db: Db, project: string, trees: TreeAnswer[]): { compatibil
       sentence,
       primary: readiness.state === 'ready' ? 'deploy' : readiness.state === 'unconfigured' || configure ? 'configure_environment' : readiness.state === 'blocked' && readiness.decision ? 'answer_decision' : null,
       blocker: readiness.blocker?.what ?? null,
+      configure,
     },
   };
 }

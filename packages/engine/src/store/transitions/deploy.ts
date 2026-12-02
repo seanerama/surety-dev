@@ -1023,7 +1023,12 @@ export function policyAutomatic(db: Db, args: { project: string; environment: st
     default:
       break;
   }
-  if (g.waiting !== null) return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.`, request: null, decision: null };
+  if (g.waiting !== null) {
+    // What would refuse its request now is named too (the gate block the
+    // waiting is about, e.g. the check a Verifier is writing).
+    const refused = args.block !== null ? ` A request now would be refused: ${args.block.clause}.` : '';
+    return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.${refused}`, request: null, decision: args.block?.decision ?? null };
+  }
   if (v.verdict === 'ask') {
     return { policy, state: 'held', reason: `${env.name} under this configuration is outside the approved brief's target: at the next tick the engine asks your decision (deployment_target_approval) first, and requests the deployment once you approve it.`, request: null, decision: null };
   }
