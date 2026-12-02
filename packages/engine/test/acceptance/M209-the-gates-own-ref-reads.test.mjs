@@ -66,6 +66,21 @@ describe("M209 the gate's own ref reads", () => {
       const expected = refOid(repo, name);
       assert.ok(expected, `the fixture is live: ${name} is registered and present`);
 
+      // "With no tick between" is enforced, not assumed (DECISIONS item 70).
+      // The fixture's own check results request ticks; one running after the
+      // ref is changed and before the gate is called observes the ref itself
+      // (seen on mini-hp01), so the observation is not the evaluation's and
+      // the mark below falls after it. A tick is held at
+      // `scheduler.tick_running`, after its integrity step, until the first
+      // evaluation is done; ticks run one after another and nothing else
+      // reads the refs while the engine runs, so the first look at the
+      // changed ref is the evaluation's. Taking the mark before the change
+      // instead would count a tick's observation as the gate's, and the row
+      // claims the gate's.
+      await armBarrier(fx.engine, 'scheduler.tick_running', 'pause');
+      await requestTick(fx.engine, project);
+      await waitFor(() => barrierWaiting(fx, 'scheduler.tick_running'), { what: 'a tick held at scheduler.tick_running' });
+
       let found = null;
       if (change === 'moved') found = commitOnRef(repo, name, { 'stray.txt': `someone moved ${name}\n` }, { message: 'a commit the engine did not make' });
       else gitQuiet(repo, ['update-ref', '-d', name]);
@@ -89,6 +104,7 @@ describe("M209 the gate's own ref reads", () => {
       assert.ok(oob.length >= 1 && evaluated.length >= 1, 'both events were written');
       assert.ok(oob[0].seq < evaluated.at(-1).seq, "the observation is recorded before the evaluation's transaction");
       assertNothingIssued(env, `after the ${first} evaluation`);
+      await releaseBarrier(fx.engine, 'scheduler.tick_running');
 
       const other = await gateOf(env, second)();
       assert.ok(reasonCodes(other).includes('OUT_OF_BAND_CHANGE'), `the ${second} gate carries it too (reasons: ${reasonCodes(other).join(', ') || 'none'})`);
