@@ -600,7 +600,8 @@
       "M648-the-hosts-runtimes-served.test.mjs",
       "M649-a-start-file-and-runtime-of-different-languages.test.mjs",
       "M650-the-written-configuration-readable.test.mjs",
-      "M651-the-environment-list-carries-the-observations-generation.test.mjs"
+      "M651-the-environment-list-carries-the-observations-generation.test.mjs",
+      "M652-the-owners-service-configuration-is-evidence.test.mjs"
     ]
   },
   "sandbox": [
