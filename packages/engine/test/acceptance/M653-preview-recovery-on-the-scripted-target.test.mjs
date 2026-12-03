@@ -177,8 +177,9 @@ describe('M653 (d1) no request under the key while the adapter was never qualifi
     assert.deepEqual(J.waiting.rows, [], `no deployment_requests row across three ticks (${show(J.waiting.rows)})`);
   });
 
-  test('(d1) automatic: names qualification; not requested, not will_request; a claimed request is the one the control makes', () => {
+  test('(d1) automatic: names qualification; not requested, not will_request; a claimed request is the one the control makes', (t) => {
     const a = J.waiting.read.build?.deploy_readiness?.automatic;
+    t.diagnostic(`automatic: ${show(a)}`);
     assert.ok(a && typeof a.reason === 'string' && a.reason.length > 0, show(a));
     assert.equal(a.policy, 'on_phase_complete');
     assert.ok(!['requested', 'will_request'].includes(a.state), `no request is made or due while unqualified (${show(a)})`);
@@ -231,8 +232,9 @@ describe('M653 (d2) no request under the key while the adapter was never qualifi
     assert.deepEqual(J.waiting.rows, [], show(J.waiting.rows));
   });
 
-  test('(d2) automatic while unqualified: names qualification, claims no request at a tick; not requested, not will_request', () => {
+  test('(d2) automatic while unqualified: names qualification, claims no request at a tick; not requested, not will_request', (t) => {
     const a = J.waiting.read.build?.deploy_readiness?.automatic;
+    t.diagnostic(`automatic: ${show(a)}`);
     assert.ok(a && typeof a.reason === 'string' && a.reason.length > 0, show(a));
     assert.ok(!['requested', 'will_request'].includes(a.state), show(a));
     assert.equal(a.request ?? null, null);

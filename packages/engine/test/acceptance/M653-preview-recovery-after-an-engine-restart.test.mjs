@@ -133,6 +133,20 @@ async function drive(fx, project, done, { timeoutMs = 900_000, what } = {}) {
   }
 }
 
+// The iteration read once the engine's clock has reached the observation's
+// stamp: this host's wall clock steps back by seconds (objection 054), and an
+// observation stamped ahead of the engine's now is not fresh (alphaNow's age
+// < 0), so a read in that window says not_observed whatever the engine
+// serves after it. Polled for at most 20 s; the last read is kept either way.
+async function iterationAfter(fx, p, it, obs) {
+  const until = Date.now() + 20_000;
+  for (;;) {
+    const r = await iterationRead(fx, p, it);
+    if (Date.parse(r.served_at) >= Date.parse(obs.observed_at) || Date.now() > until) return r;
+    await sleep(500);
+  }
+}
+
 // The reads at one moment: the environment read, GET …/environments' row, the project read and its row.
 async function reads(fx, p, name) {
   const env = await environmentRead(fx.engine, p, name);
@@ -194,7 +208,7 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     J.v1 = await verificationOf(pctx, J.op1);
     await drive(fx, p, async () => ((await iterationRead(fx, p, it)).iteration.status === 'alpha_ready' ? true : undefined), { what: 'alpha_ready' });
     J.obs1 = await observeOnHost(pctx, env, ticksUntil);
-    J.atAlphaIt = await iterationRead(fx, p, it);
+    J.atAlphaIt = await iterationAfter(fx, p, it, J.obs1);
     J.atAlpha = { ...(await reads(fx, p, env.name)), it: J.atAlphaIt };
     await tick(fx.engine, p, { rounds: 2 });
     J.policy.atAlpha = policyRows(fx.home, p);
@@ -219,7 +233,8 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     await qualifyByFixture(fx.engine);
     J.unit1 = { show: unitShow(J.svc1.unit, ['LoadState', 'ActiveState']), app: procInstance(J.svc1.app.pid) };
     J.obs2 = await observeOnHost(pctx, env, ticksUntil);
-    J.restarted = { ...(await reads(fx, p, env.name)), it: await iterationRead(fx, p, it) };
+    J.restartedIt = await iterationAfter(fx, p, it, J.obs2);
+    J.restarted = { ...(await reads(fx, p, env.name)), it: J.restartedIt };
     J.relay = await fx.engine.post(`/v1/projects/${p}/environments/${env.name}/relay`, {});
     await tick(fx.engine, p, { rounds: 2 });
     J.policy.restarted = policyRows(fx.home, p);
@@ -242,7 +257,8 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
       return s?.ActiveState !== 'active' && gone(J.svc1.app) ? { show: s } : undefined;
     }, { timeoutMs: 60_000, intervalMs: 500, what: 'the surviving unit replaced' }).catch((err) => ({ error: err.message, show: unitShow(J.svc1.unit, ['LoadState', 'ActiveState']) }));
     J.obs3 = await observeOnHost(pctx, env, ticksUntil);
-    J.redeployed = { ...(await reads(fx, p, env.name)), it: await iterationRead(fx, p, it), units: unitsOfHome(fx.home).filter((u) => u.unit.startsWith(unitPrefix(fx.home, env.id))).map((u) => u.unit) };
+    J.redeployedIt = await iterationAfter(fx, p, it, J.obs3);
+    J.redeployed = { ...(await reads(fx, p, env.name)), it: J.redeployedIt, units: unitsOfHome(fx.home).filter((u) => u.unit.startsWith(unitPrefix(fx.home, env.id))).map((u) => u.unit) };
     await tick(fx.engine, p, { rounds: 3 });
     J.policy.end = policyRows(fx.home, p);
     J.allEnd = deploymentRequestsOf(fx.home, p);
@@ -274,7 +290,8 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     assert.equal(J.atAlpha.it.alpha.current?.healthy, true);
   });
 
-  test('(d) after the restart, the adapter\'s qualification not current and a request under the key: automatic requested naming the policy\'s request', () => {
+  test('(d) after the restart, the adapter\'s qualification not current and a request under the key: automatic requested naming the policy\'s request', (t) => {
+    t.diagnostic(`automatic: ${show(J.unqualified.project.build?.deploy_readiness?.automatic)}`);
     assert.notEqual(J.unqualified.adapter.qualification?.status, 'current', `the fixture is live: no qualification current after the start (${show(J.unqualified.adapter.qualification)})`);
     assert.equal(J.policy.atAlpha.length, 1, show(J.policy.atAlpha));
     const a = J.unqualified.project.build?.deploy_readiness?.automatic;
@@ -295,9 +312,10 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     assertVerifiedOnRows(J.restarted, '(a) after the restart');
   });
 
-  test('(c) in that state current_state is the observation\'s condition, not available; current_reason names the detail code; current.healthy false', () => {
+  test('(c) in that state current_state is the observation\'s condition, not available; current_reason names the detail code; current.healthy false', (t) => {
     const a = J.restarted.it.alpha;
-    assert.notEqual(a.current_state, 'available', `not available beside a degraded observation (${show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current })})`);
+    t.diagnostic(`alpha: ${show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current })}`);
+    assert.notEqual(a.current_state, 'available', `not available beside a degraded observation (${show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current, served_at: J.restarted.it.served_at, observed_at: J.obs2.observed_at })})`);
     assert.equal(a.current_state, J.restarted.env.observed?.condition, `the observation's condition (${show(J.restarted.env.observed)})`);
     assert.equal(a.current_state, 'degraded');
     assert.ok(typeof a.current_reason === 'string' && a.current_reason.includes(J.obs2.detail.code), `current_reason names ${J.obs2.detail.code} (${a.current_reason})`);
@@ -317,7 +335,9 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     assert.equal(mine.request_key, J.policy.atAlpha[0].request_key, 'under the key the policy requested');
   });
 
-  test('(b) generation n+1 verified, the surviving unit replaced, supervision attached', () => {
+  test('(b) generation n+1 verified, the surviving unit replaced, supervision attached', (t) => {
+    t.diagnostic(`row: ${show(J.redeployed.row)}`);
+    t.diagnostic(`owner's row: ${show(J.allEnd.at(-1))}`);
     const n = J.restarted.env.current_generation;
     assert.ok(Number.isInteger(n), show(J.restarted.env));
     assert.equal(J.v2.row.outcome, 'verified', show(J.v2.row));
@@ -340,7 +360,7 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     assert.equal(J.obs3.condition, 'healthy', show(J.obs3));
     assert.equal(J.obs3.deployment_generation, J.redeployed.env.current_generation);
     const a = J.redeployed.it.alpha;
-    assert.equal(a.current_state, 'available', show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current }));
+    assert.equal(a.current_state, 'available', show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current, served_at: J.redeployed.it.served_at, obs3: { observed_at: J.obs3.observed_at, installed: J.obs3.installed, deployment_generation: J.obs3.deployment_generation } }));
     assert.equal(a.current?.healthy, true);
   });
 });
