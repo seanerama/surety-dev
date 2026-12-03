@@ -266,7 +266,7 @@ test('M652 automatic: the policy\'s own judgement read without acting, beside po
 
 // ---- DECISIONS item 72 (row M653 (d)): automatic claims no request the key check would refuse ----
 
-test('M653 (d) automatic while the adapter is unqualified: a request under the key reads requested (any requester, any outcome but not_issued), refused when not_issued; none: the judgement waits on qualification; due: the first tick after; the tick requests nothing', async (t) => {
+test('M653 (d) automatic while the adapter is unqualified: a request under the key reads requested (any requester, any outcome but not_issued), refused when not_issued; none: the judgement waits on qualification, no request claimed; the tick requests nothing', async (t) => {
   const auto = (fx) => project(fx).build.deploy_readiness.automatic;
   const fx = await store(t, { policy: 'on_phase_complete' });
   const due = policyRequestDue(fx.db, { project: 'prj_1' });
@@ -275,10 +275,12 @@ test('M653 (d) automatic while the adapter is unqualified: a request under the k
   const requalify = () => transact(fx.db, ENGINE_ACTOR, (tx) => recordAdapterQualification(tx, { adapter: 'local_service', adapterVersion: '1', cases: [], label: { fixture: 'unit' } }));
   const insert = (by, outcome) => fx.db.prepare(`INSERT INTO deployment_requests (id, created_at, project, request_key, requested_by, candidate, environment, authorization, work_item, outcome) VALUES (?, ?, 'prj_1', ?, ?, 'cand_1', 'env_1', ?, NULL, ?)`).run(`dreq_${by}`, AT, due.key, by, `dauth_${by}`, outcome);
   unqualify();
-  // No request under the key, and the key check would make it due: the first tick after the qualification.
+  // No request under the key: the judgement waits on qualification; no request claimed.
+  const PROMISE = /requests? the deployment[^.]*at the (first|next) tick/i;
   let a = auto(fx);
   assert.equal(a.state, 'will_request_on_configuration', a.reason);
-  assert.match(a.reason, /at the first tick after the adapter local_service \(version 1\) is qualified on this host: it is not yet/);
+  assert.match(a.reason, /^Whether the policy \(alpha_deploy on_phase_complete\) will request a deployment to alpha is not judged until the adapter local_service \(version 1\) is qualified on this host: it is not yet; nothing is requested by the engine before then\.$/);
+  assert.doesNotMatch(a.reason, PROMISE);
   assert.equal(a.request, null);
   assert.equal(policyRequestDue(fx.db, { project: 'prj_1' }), null, 'unqualified: the tick requests nothing');
   // The policy's request deployed under the key (Daily Five, 2026-12-03): requested, with it, unqualified or not.
@@ -310,6 +312,6 @@ test('M653 (d) automatic while the adapter is unqualified: a request under the k
   a = auto(fx);
   assert.equal(a.state, 'will_request_on_configuration', a.reason);
   assert.match(a.reason, /^Whether the policy \(alpha_deploy on_phase_complete\) will request a deployment to alpha is not judged until the adapter local_service \(version 1\) is qualified on this host: it is not yet; nothing is requested by the engine before then; it also waits until no phase is complete yet\.$/);
-  assert.doesNotMatch(a.reason, /requests the deployment itself/);
+  assert.doesNotMatch(a.reason, PROMISE);
   assert.equal(fx.db.prepare('SELECT COUNT(*) AS n FROM deployment_requests').get().n, 0, 'a read writes no request');
 });

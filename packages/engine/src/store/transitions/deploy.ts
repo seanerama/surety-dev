@@ -1034,11 +1034,8 @@ export function policyAutomatic(db: Db, args: { project: string; environment: st
     const k = candidate === null || env.name === DESIGN_PREVIEW_ENV ? null : keyVerdict(db, args.project, candidate, env, config);
     const said = k === null ? null : keyed(k);
     if (said !== null) return said;
-    // Due under the key once qualified: the tick requests it then. Otherwise
-    // nothing is judged before the qualification, and nothing is claimed.
-    if (k !== null && k.verdict === 'due' && g.waiting === null) {
-      return { policy, state: 'will_request_on_configuration', reason: `${lead} at the first tick after ${unqualified}: it is not yet.`, request: null };
-    }
+    // Otherwise nothing is judged before the qualification, and no request
+    // is claimed (row M653 (d)).
     return { policy, state: 'will_request_on_configuration', reason: `Whether the policy (alpha_deploy ${policy}) will request a deployment to ${env.name} is not judged until ${unqualified}: it is not yet; nothing is requested by the engine before then${also}.`, request: null };
   }
   if (candidate === null) return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.`, request: null, decision: null };
