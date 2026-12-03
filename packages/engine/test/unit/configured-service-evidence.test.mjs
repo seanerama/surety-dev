@@ -263,3 +263,53 @@ test('M652 automatic: the policy\'s own judgement read without acting, beside po
   assert.equal(auto(manual).state, 'manual');
   assert.equal(policyRequestDue(manual.db, { project: 'prj_1' }), null);
 });
+
+// ---- DECISIONS item 72 (row M653 (d)): automatic claims no request the key check would refuse ----
+
+test('M653 (d) automatic while the adapter is unqualified: a request under the key reads requested (any requester, any outcome but not_issued), refused when not_issued; none: the judgement waits on qualification; due: the first tick after; the tick requests nothing', async (t) => {
+  const auto = (fx) => project(fx).build.deploy_readiness.automatic;
+  const fx = await store(t, { policy: 'on_phase_complete' });
+  const due = policyRequestDue(fx.db, { project: 'prj_1' });
+  assert.ok(due !== null, 'qualified: due');
+  const unqualify = () => fx.db.prepare(`UPDATE adapter_qualifications SET status = 'lapsed' WHERE adapter = 'local_service' AND status = 'current'`).run();
+  const requalify = () => transact(fx.db, ENGINE_ACTOR, (tx) => recordAdapterQualification(tx, { adapter: 'local_service', adapterVersion: '1', cases: [], label: { fixture: 'unit' } }));
+  const insert = (by, outcome) => fx.db.prepare(`INSERT INTO deployment_requests (id, created_at, project, request_key, requested_by, candidate, environment, authorization, work_item, outcome) VALUES (?, ?, 'prj_1', ?, ?, 'cand_1', 'env_1', ?, NULL, ?)`).run(`dreq_${by}`, AT, due.key, by, `dauth_${by}`, outcome);
+  unqualify();
+  // No request under the key, and the key check would make it due: the first tick after the qualification.
+  let a = auto(fx);
+  assert.equal(a.state, 'will_request_on_configuration', a.reason);
+  assert.match(a.reason, /at the first tick after the adapter local_service \(version 1\) is qualified on this host: it is not yet/);
+  assert.equal(a.request, null);
+  assert.equal(policyRequestDue(fx.db, { project: 'prj_1' }), null, 'unqualified: the tick requests nothing');
+  // The policy's request deployed under the key (Daily Five, 2026-12-03): requested, with it, unqualified or not.
+  insert('policy', 'deployed');
+  for (const qualified of [false, true]) {
+    if (qualified) requalify();
+    a = auto(fx);
+    assert.equal(a.state, 'requested', `${qualified ? 'qualified' : 'unqualified'}: ${a.reason}`);
+    assert.deepEqual(a.request, { id: 'dreq_policy', requested_by: 'policy', at: AT });
+    assert.match(a.reason, /request dreq_policy, by the policy, deployed\); the policy makes no other request for it/);
+    assert.doesNotMatch(a.reason, /first tick after/);
+    assert.equal(policyRequestDue(fx.db, { project: 'prj_1' }), null, 'the tick makes no second request');
+  }
+  unqualify();
+  // The owner's own request under the key: requested, by you.
+  fx.db.prepare(`DELETE FROM deployment_requests`).run();
+  insert('human', 'deployed');
+  a = auto(fx);
+  assert.equal(a.state, 'requested', a.reason);
+  assert.equal(a.request.requested_by, 'human');
+  // A refused request under the key: refused, as the qualified read says.
+  fx.db.prepare(`DELETE FROM deployment_requests`).run();
+  transact(fx.db, ENGINE_ACTOR, (tx) => policyRequestRefused(tx, { project: 'prj_1', candidate: 'cand_1', environment: 'alpha', key: due.key, refusal: { code: 'config_invalid', reason: 'not a file of the sealed artifact' } }));
+  a = auto(fx);
+  assert.equal(a.state, 'refused', a.reason);
+  fx.db.prepare(`DELETE FROM deployment_requests`).run();
+  // Not due under the key (the policy waits on a phase): the judgement waits on qualification, nothing claimed.
+  fx.db.prepare(`UPDATE phase_plans SET completed_at = NULL`).run();
+  a = auto(fx);
+  assert.equal(a.state, 'will_request_on_configuration', a.reason);
+  assert.match(a.reason, /^Whether the policy \(alpha_deploy on_phase_complete\) will request a deployment to alpha is not judged until the adapter local_service \(version 1\) is qualified on this host: it is not yet; nothing is requested by the engine before then; it also waits until no phase is complete yet\.$/);
+  assert.doesNotMatch(a.reason, /requests the deployment itself/);
+  assert.equal(fx.db.prepare('SELECT COUNT(*) AS n FROM deployment_requests').get().n, 0, 'a read writes no request');
+});

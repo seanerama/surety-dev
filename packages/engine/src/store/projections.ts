@@ -669,7 +669,11 @@ function servedOutputKind(db: Db, project: string, trees: TreeAnswer[] = []): Ou
 // fields, with the generation it observed; beside it the environment's
 // current and last verified generations and the operation under way (row
 // M651; DECISIONS item 71), so a list tells an observation of what ran
-// before from one of what runs now.
+// before from one of what runs now. Beside the verified generation, the
+// candidate that verification was of and when it was recorded (row M653 (a);
+// DECISIONS item 72): last_verified's own `candidate` and `at`, null when
+// there is none, so a reader names the verified candidate without scanning
+// the event log.
 function environmentRows(db: Db, project: string) {
   const now = nowIso();
   const rows = db
@@ -679,11 +683,13 @@ function environmentRows(db: Db, project: string) {
     )
     .all(project) as { id: string; name: string; current_generation: number | null; observed: string | null; last_verified: string | null }[];
   return rows.map((row) => {
-    const verified = parseJson<{ generation?: unknown }>(row.last_verified);
+    const verified = parseJson<{ generation?: unknown; candidate?: unknown; at?: unknown }>(row.last_verified);
     const inFlight = operationInFlight(db, row.id);
     const generations = {
       current_generation: row.current_generation,
       verified_generation: typeof verified?.generation === 'number' ? verified.generation : null,
+      verified_candidate: typeof verified?.candidate === 'string' ? verified.candidate : null,
+      verified_at: typeof verified?.at === 'string' ? verified.at : null,
       operation_in_flight: inFlight ? { kind: inFlight.kind, stage: inFlight.stage } : null,
     };
     const stored = parseJson<{ observed_at?: string | null }>(row.observed);

@@ -918,6 +918,18 @@ export function policyVerdict(db: Db, project: string, candidate: string, env: E
   if (!config) return { verdict: 'unconfigured' };
   if (config.status === 'secrets_changed') return { verdict: 'secrets_changed' };
   if (qualificationFor(db, env) === undefined) return { verdict: 'unqualified' };
+  return keyVerdict(db, project, candidate, env, config);
+}
+
+// The judgement under the environment's request key, past its configuration
+// and its adapter's qualification: a request already made under the key (and
+// not to be made again), a deployment of the candidate pending, outside the
+// approved brief's target, or due. The tick reaches it only once the adapter
+// is qualified (policyVerdict); the readiness's `automatic` reads it while
+// the adapter is not, so that it never says the policy will request what the
+// key check would refuse (row M653 (d); DECISIONS item 72).
+type KeyedVerdict = Exclude<PolicyVerdict, { verdict: 'reserved' | 'unconfigured' | 'secrets_changed' | 'unqualified' }>;
+function keyVerdict(db: Db, project: string, candidate: string, env: EnvRow, config: ConfigRow): KeyedVerdict {
   const key = requestKey(db, { project, candidate, config: config.id });
   const existing = requestOfKey(db, project, key);
   if (existing && !preparing(existing) && !reopened(db, existing, candidate)) return { verdict: 'requested', key, request: existing };
@@ -995,15 +1007,14 @@ export function policyAutomatic(db: Db, args: { project: string; environment: st
   if (config.status === 'secrets_changed') {
     return { policy, state: 'held', reason: `${env.name}'s configuration names secrets whose held values changed: the policy requests nothing for it until the configuration is written again (resolve-secrets).`, request: null, decision: null };
   }
-  if (qualificationFor(db, env) === undefined) {
-    const content = configContent(config);
-    return { policy, state: 'will_request_on_configuration', reason: `${lead} at the first tick after the adapter ${content.adapter} (version ${content.adapter_version}) is qualified on this host: it is not yet${also}.`, request: null };
-  }
+  // A request already made under the key (or a deployment of the candidate
+  // pending): what the key check says, whether or not the adapter is
+  // qualified (row M653 (d); DECISIONS item 72), since the tick would make
+  // no request either way.
   const candidate = g.candidate;
-  if (candidate === null) return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.`, request: null, decision: null };
-  const v = policyVerdict(db, args.project, candidate, env);
-  switch (v.verdict) {
-    case 'requested': {
+  const keyed = (v: PolicyVerdict): Automatic | null => {
+    if (candidate === null) return null;
+    if (v.verdict === 'requested') {
       const r = v.request as RequestRow & { reason?: string | null; created_at?: string };
       if (r.outcome === 'not_issued') {
         const text = refusalText(db, r.id);
@@ -1011,10 +1022,31 @@ export function policyAutomatic(db: Db, args: { project: string; environment: st
       }
       return { policy, state: 'requested', reason: `Candidate ${candidate} was requested for ${env.name} under this configuration (request ${r.id}, by ${r.requested_by === 'policy' ? 'the policy' : 'you'}, ${r.outcome}); the policy makes no other request for it.`, request: requestOf(r) };
     }
-    case 'pending': {
+    if (v.verdict === 'pending') {
       const r = db.prepare(`SELECT * FROM "deployment_requests" WHERE "candidate" = ? AND "environment" = ? ORDER BY rowid DESC LIMIT 1`).get(candidate, env.id) as (RequestRow & { created_at: string }) | undefined;
       return { policy, state: 'requested', reason: `A deployment of candidate ${candidate} to ${env.name} is pending; the policy never joins it.`, request: r ? requestOf(r) : null };
     }
+    return null;
+  };
+  if (qualificationFor(db, env) === undefined) {
+    const content = configContent(config);
+    const unqualified = `the adapter ${content.adapter} (version ${content.adapter_version}) is qualified on this host`;
+    const k = candidate === null || env.name === DESIGN_PREVIEW_ENV ? null : keyVerdict(db, args.project, candidate, env, config);
+    const said = k === null ? null : keyed(k);
+    if (said !== null) return said;
+    // Due under the key once qualified: the tick requests it then. Otherwise
+    // nothing is judged before the qualification, and nothing is claimed.
+    if (k !== null && k.verdict === 'due' && g.waiting === null) {
+      return { policy, state: 'will_request_on_configuration', reason: `${lead} at the first tick after ${unqualified}: it is not yet.`, request: null };
+    }
+    return { policy, state: 'will_request_on_configuration', reason: `Whether the policy (alpha_deploy ${policy}) will request a deployment to ${env.name} is not judged until ${unqualified}: it is not yet; nothing is requested by the engine before then${also}.`, request: null };
+  }
+  if (candidate === null) return { policy, state: 'held', reason: `The policy waits: ${g.waiting}.`, request: null, decision: null };
+  const v = policyVerdict(db, args.project, candidate, env);
+  switch (v.verdict) {
+    case 'requested':
+    case 'pending':
+      return keyed(v)!;
     case 'reserved':
     case 'unconfigured':
     case 'secrets_changed':
