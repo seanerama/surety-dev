@@ -59,7 +59,7 @@ import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { acceptance, defPath, definitionText, governedText, qualifyRunnerByFixture, smoke } from './harness/checks/fixtures.mjs';
-import { environmentRead, qualifyByFixture, unitPrefix } from './harness/deploy/kernel.mjs';
+import { environmentRead, lapseByFixture, qualifyByFixture, unitPrefix } from './harness/deploy/kernel.mjs';
 import {
   FIXTURE_SERVICE,
   RELEASE,
@@ -194,14 +194,22 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     J.v1 = await verificationOf(pctx, J.op1);
     await drive(fx, p, async () => ((await iterationRead(fx, p, it)).iteration.status === 'alpha_ready' ? true : undefined), { what: 'alpha_ready' });
     J.obs1 = await observeOnHost(pctx, env, ticksUntil);
-    J.atAlpha = { ...(await reads(fx, p, env.name)), it: await iterationRead(fx, p, it) };
+    J.atAlphaIt = await iterationRead(fx, p, it);
+    J.atAlpha = { ...(await reads(fx, p, env.name)), it: J.atAlphaIt };
     await tick(fx.engine, p, { rounds: 2 });
     J.policy.atAlpha = policyRows(fx.home, p);
     J.allAtAlpha = deploymentRequestsOf(fx.home, p);
 
-    // The engine killed as M324 kills it, started again with its clock offset; no qualification recorded yet.
+    // The engine killed as M324 kills it and started again with its clock
+    // offset; the adapter's qualification then lapsed (the fixture's own row,
+    // SEAM.md §248): MAIN's state on 2026-12-03, whose restart left the
+    // adapter unqualified (on this harness a restart alone keeps the
+    // fixture's row current).
     await killOwnEngine(fx);
     await fx.start({ args: [CLOCK_OFFSET, String(fx.clockAdvanced ?? 0)] });
+    J.qualificationAtStart = (await adapterRead(fx.engine)).qualification;
+    assert.equal(J.qualificationAtStart?.id, ctx.qualification, `the current row is the fixture's own (${show(J.qualificationAtStart)})`);
+    if (J.qualificationAtStart?.status === 'current') await lapseByFixture(fx.engine, ctx.qualification);
     J.unqualified = { adapter: await adapterRead(fx.engine), ...(await reads(fx, p, env.name)) };
     await tick(fx.engine, p, { rounds: 2 });
     J.policy.unqualified = policyRows(fx.home, p);
@@ -261,11 +269,12 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
 
   test('(c) the control at the Alpha: healthy observation of generation n, current_state available', () => {
     assert.equal(J.obs1.condition, 'healthy', show(J.obs1));
-    assert.equal(J.atAlpha.it.alpha.current_state, 'available', show(J.atAlpha.it.alpha));
+    const o = J.obs1;
+    assert.equal(J.atAlpha.it.alpha.current_state, 'available', show({ alpha: J.atAlpha.it.alpha, served_at: J.atAlpha.it.served_at, obs1: { installed: o.installed, observed_at: o.observed_at, deployment_generation: o.deployment_generation, condition: o.condition }, current_generation: J.atAlpha.env.current_generation, observed: J.atAlpha.env.observed, clock: J.fx.clockAdvanced }));
     assert.equal(J.atAlpha.it.alpha.current?.healthy, true);
   });
 
-  test('(d) after the restart, the adapter not qualified on this start and a request under the key: automatic requested naming the policy\'s request', () => {
+  test('(d) after the restart, the adapter\'s qualification not current and a request under the key: automatic requested naming the policy\'s request', () => {
     assert.notEqual(J.unqualified.adapter.qualification?.status, 'current', `the fixture is live: no qualification current after the start (${show(J.unqualified.adapter.qualification)})`);
     assert.equal(J.policy.atAlpha.length, 1, show(J.policy.atAlpha));
     const a = J.unqualified.project.build?.deploy_readiness?.automatic;
