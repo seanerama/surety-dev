@@ -21,18 +21,23 @@
 //       and the adapter's qualification lapsed (the fixture's own row, as an
 //       engine restart lapses it on a real host): `automatic.state
 //       'requested'` naming that request; across ticks no request is added.
-//       With no request under the key and the adapter never qualified: the
-//       reason says the judgement waits on qualification and claims no
-//       request (no "requests the deployment … at the first tick"); the
-//       state is neither `requested` nor `will_request`; nothing is
-//       requested across ticks; once qualified, the policy requests exactly
-//       once and the state reads `requested` (the control).
+//       With no request under the key and the adapter never qualified, the
+//       reason names qualification, the state is neither `requested` nor
+//       `will_request`, nothing is requested across ticks, and the served
+//       words claim no request the key check would refuse (the brief's
+//       assertion): (d1) the key due once qualified: a claimed request "at
+//       the first tick after" qualification must be borne out by the
+//       control (qualified, exactly one policy request at the next tick,
+//       `requested`); (d2) the key check would ask first (the owner's
+//       configuration outside the brief's bound target): no claim of a
+//       request at a tick; the control: once qualified, the engine asks
+//       `deployment_target_approval` and requests nothing.
 // The real-unit half ((a) after a restart, (b), (c), (d) after a restart)
 // is M653-preview-recovery-after-an-engine-restart.
 //
 // Readings (the report says them): "names qualification" is a
-// case-insensitive match of `qualif` in the reason; "claims no request" is
-// no match of /requests? the deployment[^.]*at the (first|next) tick/i.
+// case-insensitive match of `qualif` in the reason; "claims a request" is a
+// match of /requests? the deployment[^.]*at the (first|next) tick/i.
 //
 // SAFETY: kernel lane; the scripted roles and deployment adapter in the
 // test's own home; no unit, no systemctl; nothing is run but the test's own
@@ -41,11 +46,11 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 
-import { environmentRead, lapseByFixture, qualifyByFixture, scriptCall } from './harness/deploy/kernel.mjs';
+import { configContent, environmentRead, lapseByFixture, qualifyByFixture, scriptCall } from './harness/deploy/kernel.mjs';
 import { pythonBuilt, pythonConfig, save } from './harness/deploy/configured-service.mjs';
 import { adapterRead } from './harness/deploy/host-runtimes.mjs';
 import { sharedFixture } from './harness/gates.mjs';
-import { CHECK_KINDS, deploymentRequestsOf, iterationRead, projectRead, protoEngine, pump } from './harness/prototype.mjs';
+import { CHECK_KINDS, deploymentRequestsOf, iterationRead, openDecisionsRead, projectRead, protoEngine, pump } from './harness/prototype.mjs';
 import { tick } from './harness/runs.mjs';
 
 const ENGINE = () => ({ config: { lease_ttl: 600 } });
@@ -140,7 +145,7 @@ describe('M653 (a), (d) the verified candidate on the rows; automatic requested 
   });
 });
 
-describe('M653 (d) no request under the key while the adapter was never qualified: the judgement waits on qualification', () => {
+describe('M653 (d1) no request under the key while the adapter was never qualified, the key due once qualified', () => {
   const shared = sharedFixture();
   const J = {};
   before(async () => {
@@ -172,14 +177,14 @@ describe('M653 (d) no request under the key while the adapter was never qualifie
     assert.deepEqual(J.waiting.rows, [], `no deployment_requests row across three ticks (${show(J.waiting.rows)})`);
   });
 
-  test('(d) automatic: the reason says the judgement waits on qualification and claims no request; not requested, not will_request', () => {
+  test('(d1) automatic: names qualification; not requested, not will_request; a claimed request is the one the control makes', () => {
     const a = J.waiting.read.build?.deploy_readiness?.automatic;
     assert.ok(a && typeof a.reason === 'string' && a.reason.length > 0, show(a));
     assert.equal(a.policy, 'on_phase_complete');
     assert.ok(!['requested', 'will_request'].includes(a.state), `no request is made or due while unqualified (${show(a)})`);
     assert.equal(a.request ?? null, null, 'no request named');
     assert.match(a.reason, /qualif/i, `the reason names qualification (${a.reason})`);
-    assert.doesNotMatch(a.reason, PROMISE, `the reason claims no request the key check has not judged (${a.reason})`);
+    if (PROMISE.test(a.reason)) assert.equal(J.qualified.rows.length, 1, `the claimed request is borne out: one policy request at the first tick after qualification (${a.reason}; ${show(J.qualified.rows)})`);
   });
 
   test('(d) the control: once qualified, exactly one policy request at the next tick, automatic requested with it; none added after', () => {
@@ -188,5 +193,56 @@ describe('M653 (d) no request under the key while the adapter was never qualifie
     assert.equal(a?.state, 'requested', show(a));
     assert.equal(a.request?.id, J.qualified.rows[0].id);
     assert.equal(J.later.rows.length, 1, `three further ticks add none (${show(J.later.rows)})`);
+  });
+});
+
+describe('M653 (d2) no request under the key while the adapter was never qualified, the key check asking first', () => {
+  const shared = sharedFixture();
+  const J = {};
+  before(async () => {
+    const fx = await protoEngine(shared.context, ENGINE());
+    J.fx = fx;
+    const node = (await adapterRead(fx.engine)).runtime;
+    J.bound = configContent({ runtime: { path: node.path, sha256: node.sha256 }, start: [node.path, 'server.mjs'], port: 18653 });
+    const { p } = await pythonBuilt(fx, {
+      name: 'M653 d ask',
+      before: async (id) => {
+        J.boundSaved = await save(fx, id, 'alpha', J.bound, 'the configuration the brief binds');
+      },
+    });
+    J.p = p;
+    // The owner's configuration, another identity than the brief's bound one: outside the approved target.
+    J.saved = await save(fx, p, 'alpha', await pythonConfig(fx, { env: { ...DATA_DIR } }), 'the owner\'s Python configuration');
+    await scriptCall(fx.engine, J.saved.environment.id, 'deploy', [{ result: 'issued', apply: true }]);
+    await tick(fx.engine, p, { rounds: 3 });
+    J.adapter = await adapterRead(fx.engine);
+    J.waiting = { read: await projectRead(fx, p), rows: deploymentRequestsOf(fx.home, p) };
+    // The control: qualified, the engine asks first and requests nothing.
+    await qualifyByFixture(fx.engine);
+    await tick(fx.engine, p, { rounds: 2 });
+    J.qualified = { read: await projectRead(fx, p), rows: deploymentRequestsOf(fx.home, p), open: (await openDecisionsRead(fx, p)).filter((d) => d.kind === 'deployment_target_approval') };
+  });
+  after(() => shared.cleanup());
+
+  test('(d2) the fixture is live: build complete, another identity than the bound one, the adapter never qualified, no request', () => {
+    assert.equal(J.waiting.read.build?.complete, true);
+    assert.notEqual(J.saved.config.config_identity, J.boundSaved.config.config_identity, 'another identity');
+    assert.equal(J.adapter.qualification?.status, 'none', show(J.adapter.qualification));
+    assert.deepEqual(J.waiting.rows, [], show(J.waiting.rows));
+  });
+
+  test('(d2) automatic while unqualified: names qualification, claims no request at a tick; not requested, not will_request', () => {
+    const a = J.waiting.read.build?.deploy_readiness?.automatic;
+    assert.ok(a && typeof a.reason === 'string' && a.reason.length > 0, show(a));
+    assert.ok(!['requested', 'will_request'].includes(a.state), show(a));
+    assert.equal(a.request ?? null, null);
+    assert.match(a.reason, /qualif/i, `the reason names qualification (${a.reason})`);
+    assert.doesNotMatch(a.reason, PROMISE, `no claim of a request: the key check would ask the owner first (${a.reason})`);
+  });
+
+  test('(d2) the control: once qualified the engine asks deployment_target_approval and requests nothing', () => {
+    assert.equal(J.qualified.open.length, 1, show(J.qualified.open));
+    assert.deepEqual(J.qualified.rows, [], show(J.qualified.rows));
+    assert.equal(J.qualified.read.build?.deploy_readiness?.automatic?.state, 'held', show(J.qualified.read.build?.deploy_readiness?.automatic));
   });
 });
