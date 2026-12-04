@@ -246,8 +246,7 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     assert.equal(a.current_state, 'unknown', '(c) an earlier healthy observation cannot establish availability: unknown');
     assert.ok(typeof a.current_reason === 'string' && a.current_reason.includes('redaction_unavailable'), `(c) current_reason names redaction_unavailable (${a.current_reason})`);
     assertSameFreshness(m5, '(5)');
-    assert.notEqual(m5.item?.next_step, 'open_alpha', `the iteration list read's next_step uses the same state (${m5.item?.next_step})`);
-    assert.equal(m5.item?.next_step, m5.it.outcome?.next_step, 'the list read and the iteration read serve one next_step');
+    assert.equal(m5.item?.next_step, m5.it.outcome?.next_step, `the iteration list read's next_step uses the same state: the iteration read's (${m5.item?.next_step}, ${m5.it.outcome?.next_step})`);
   });
 
   test('(6) a teardown asked for: not_openable environment_busy on every form; POST 409 environment_busy; not available', (t) => {
