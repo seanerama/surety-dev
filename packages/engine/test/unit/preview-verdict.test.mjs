@@ -168,6 +168,7 @@ test('M654 (a)(b): the verdict from the relay route\'s checks in order, the same
   // Opened: open with its url; closed again: openable.
   transact(db, ENGINE_ACTOR, (tx) => relayOpened(tx, { environment: 'env_1', attempt: 'att_1', generation: 3, port: 8123 }));
   r = sameVerdict(fx, { state: 'open', reason: null, reason_text: null, url: 'http://127.0.0.1:8123/' }, 'opened');
+  t.diagnostic(`served with the relay open: ${JSON.stringify({ preview: r.env.preview, relay: r.env.relay })}`);
   assert.equal(r.env.relay.url, r.env.preview.url, 'the url is the relay\'s');
   transact(db, ENGINE_ACTOR, (tx) => relayClosed(tx, { environment: 'env_1', reason: 'command' }));
   sameVerdict(fx, OPENABLE, 'closed by command');
@@ -257,6 +258,7 @@ test('M654 (c): alpha.current_state from the verdict and the environment read\'s
   at = fx.observe('healthy');
   settings('inc_2');
   let a = alpha();
+  t.diagnostic(`served after a restart, beside a fresh healthy observation: ${JSON.stringify({ preview: a.preview, current: a.current, current_state: a.current_state, current_reason: a.current_reason })}`);
   assert.deepEqual([a.preview.reason, a.current_state, a.current?.healthy, a.current?.freshness], ['redaction_unavailable', 'unknown', true, 'fresh']);
   assert.match(a.current_reason, /^redaction_unavailable: The service of local survived an engine restart/);
   assert.match(a.current_reason, new RegExp(`the last observation of its current generation 3 \\(observed ${at.replace(/[.]/g, '\\.')}, fresh\\) reports healthy; an observation cannot establish`));
