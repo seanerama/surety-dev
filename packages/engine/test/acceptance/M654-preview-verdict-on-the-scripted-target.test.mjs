@@ -14,7 +14,7 @@
 // POST …/relay can never open here (`relay_unavailable`, commands.ts): the
 // row's `openable` and `open`, POST …/relay 201, and the stale case beside
 // an openable verdict are on a real unit, in
-// M654-preview-verdict-after-an-engine-restart (objection 243). At every
+// M654-preview-verdict-after-an-engine-restart (objection 244). At every
 // step below, the environment read, GET …/environments' row, the project
 // read's `environments[]` row, the iteration read's `alpha.preview` and the
 // iteration list read's `alpha.preview` are read, then POST …/relay:
@@ -37,7 +37,7 @@
 // `redaction_unavailable`; (6) a teardown asked for: `environment_busy`;
 // (7) the teardown finalized: `no_running_service`.
 //
-// Readings (objection 243; the report says them): with `relay_unavailable`
+// Readings (objection 244; the report says them): with `relay_unavailable`
 // (no service host) beside a healthy observation the row's "available only
 // when … open or openable" and M611 (e)'s kernel-lane `available` disagree:
 // the case records `current_state` and asserts only the freshness; after a
@@ -201,7 +201,7 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     assert.deepEqual([m1.env.supervision, m1.env.observed?.condition, m1.env.observed?.freshness, m1.env.relay], ['attached', 'healthy', 'fresh', null], `the fixture is live (${show({ supervision: m1.env.supervision, observed: m1.env.observed, relay: m1.env.relay })})`);
     assertRefused(m1, 'relay_unavailable', '(1)');
     assertSameFreshness(m1, '(1)');
-    t.diagnostic(`(1) current_state ${m1.it.alpha.current_state}; current_reason ${m1.it.alpha.current_reason}; current ${show(m1.it.alpha.current)} (objection 243: not asserted)`);
+    t.diagnostic(`(1) current_state ${m1.it.alpha.current_state}; current_reason ${m1.it.alpha.current_reason}; current ${show(m1.it.alpha.current)} (objection 244: not asserted)`);
   });
 
   test('(2) stale, no new observation: the verdict unchanged; the iteration read\'s alpha.current.freshness stale, the environment read\'s', (t) => {
@@ -212,7 +212,7 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     assertRefused(m2, 'relay_unavailable', '(2)');
     assert.ok(m2.it.alpha.current && typeof m2.it.alpha.current === 'object', `alpha.current is served beside a stale observation (${show(m2.it.alpha)})`);
     assert.equal(m2.it.alpha.current.freshness, 'stale', `(c) alpha.current.freshness 'stale', equal to the environment read's (${show(m2.it.alpha.current)})`);
-    t.diagnostic(`(2) current_state ${m2.it.alpha.current_state} (objection 243: not asserted beside relay_unavailable)`);
+    t.diagnostic(`(2) current_state ${m2.it.alpha.current_state} (objection 244: not asserted beside relay_unavailable)`);
   });
 
   test('(3) expired, no new observation: the verdict unchanged; the environment read expired, the iteration read not_observed', (t) => {
@@ -264,7 +264,7 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     const { m7 } = J;
     assert.equal(m7.env.running ?? null, null, `the fixture is live: nothing runs (${show(m7.env.running)})`);
     assertRefused(m7, 'no_running_service', '(7)');
-    assert.ok(['down', 'torn_down'].includes(m7.it.alpha.current_state), `(c) down (M654) or torn_down (M611 (e)); objection 243 (${m7.it.alpha.current_state})`);
+    assert.ok(['down', 'torn_down'].includes(m7.it.alpha.current_state), `(c) down (M654) or torn_down (M611 (e)); objection 244 (${m7.it.alpha.current_state})`);
   });
 
   test('(e) PreviewState and PreviewReason are code enums of the contract, committed, contract check clean; every served state and reason is one of them', (t) => {
