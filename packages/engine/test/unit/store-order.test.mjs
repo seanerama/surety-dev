@@ -259,6 +259,8 @@ const shared = (row, read) => {
   for (const k of Object.keys(row.observed)) if (k in read.observed) assert.deepEqual(row.observed[k], read.observed[k], `observed.${k}: list ${JSON.stringify(row.observed[k])}, read ${JSON.stringify(read.observed[k])}`);
   assert.equal(row.current_generation, read.current_generation);
   assert.equal(row.verified_generation, read.last_verified?.generation ?? null);
+  assert.equal(row.verified_candidate, read.last_verified?.candidate ?? null);
+  assert.equal(row.verified_at, read.last_verified?.at ?? null);
   assert.deepEqual(row.operation_in_flight, read.operation_in_flight === null ? null : { kind: read.operation_in_flight.kind, stage: read.operation_in_flight.stage });
 };
 
@@ -319,4 +321,28 @@ test('item 71 (M650): the environment read serves the current version as declare
   const text = JSON.stringify(read.config.declared);
   assert.ok(!text.includes('deploy/'), `no reference served in declared: ${text}`);
   assert.ok(!text.includes('hmac-sha256'), `no digest served in declared: ${text}`);
+});
+
+// ---- DECISIONS item 72 (row M653 (a)): the verified candidate and its time on the row ---------
+
+test('item 72 (M653 (a)): the list row and the project read serve verified_candidate and verified_at from last_verified, null when none, the environment read unchanged', (t) => {
+  const { db, env } = environment(t);
+  const none = listed(db);
+  assert.deepEqual([none.verified_generation, none.verified_candidate, none.verified_at], [null, null, null], 'no last_verified: all three null');
+  shared(none, envRead(db));
+  observe(db, env);
+  const at = '2026-12-03T17:10:00.000Z';
+  const lastVerified = { candidate: 'cand_verified', artifact_digest: HEX, config_identity: 'sha256:alpha', generation: 3, round: 'vr_1', operation: 'op_v', at, verification: 'dv_1' };
+  db.prepare('UPDATE environment_records SET last_verified = ? WHERE environment = ?').run(JSON.stringify(lastVerified), env);
+  const row = listed(db);
+  assert.deepEqual([row.verified_generation, row.verified_candidate, row.verified_at], [3, 'cand_verified', at]);
+  shared(row, envRead(db));
+  assert.deepEqual(envRead(db).last_verified, lastVerified, 'the environment read\'s last_verified unchanged');
+  const { readEnvironments } = projections;
+  const fromList = readEnvironments(db, { project: 'prj_1' }).environments.find((e) => e.name === 'alpha');
+  const fromProject = readProject(db, { project: 'prj_1' }).project.environments.find((e) => e.name === 'alpha');
+  for (const r of [fromList, fromProject]) assert.deepEqual([r.verified_candidate, r.verified_at], ['cand_verified', at]);
+  // A malformed record names nothing: not a string, null.
+  db.prepare('UPDATE environment_records SET last_verified = ? WHERE environment = ?').run(JSON.stringify({ generation: 3, candidate: 7 }), env);
+  assert.deepEqual([listed(db).verified_candidate, listed(db).verified_at], [null, null]);
 });

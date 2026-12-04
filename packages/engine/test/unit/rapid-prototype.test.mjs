@@ -478,3 +478,69 @@ test('replacement (the owner\'s ruling of 2026-10-29): a newer deployment applie
   // A teardown of beta then withdraws cand_p2's (S3, now nowhere current).
   assert.deepEqual(transact(db, ENGINE_ACTOR, (tx) => withdrawAlpha(tx, { project: planned.id, environment: 'env_b', operation: 'op_tdb' })), ['cand_p2']);
 });
+
+// ---- DECISIONS item 72 (row M653 (c)): the Alpha's state as observed ------------------------
+
+test('M653 (c): alpha.current_state is available only on a fresh healthy observation of the current generation; degraded, down or unknown as observed (current.healthy false, the detail code named); not_observed when none is fresh; torn_down after a teardown', async (t) => {
+  const { db, create } = scratch(t);
+  const p = await create({ mode: 'rapid_prototype' });
+  db.pragma('foreign_keys = OFF');
+  db.prepare(`INSERT INTO environments (id, created_at, project, name, adapter, adapter_config_ref, verify_spec, current_generation) VALUES ('env_1', ?, ?, 'local', 'local_service', 'x', '{}', 3)`).run(AT, p.id);
+  db.prepare(`INSERT INTO spec_revisions (id, created_at, project, version, git_path, git_blob, semantic_digest, approved_by, approved_at) VALUES ('sr_1', ?, ?, 1, '.surety/spec/spec.md', 'blob', 'digest', 'human', ?)`).run(AT, p.id, AT);
+  db.prepare(`INSERT INTO candidates (id, created_at, project, seq, revision, lineage, nominated_at, nominated_by, progress, spec_revision) VALUES ('cand_1', ?, ?, 1, 'rev', 'lin', ?, 'engine_cadence', 'alpha_deployed', 'sr_1')`).run(AT, p.id, AT);
+  db.prepare(`INSERT INTO deployment_requests (id, created_at, project, request_key, requested_by, candidate, environment, authorization, outcome) VALUES ('dreq_1', ?, ?, 'k1', 'policy', 'cand_1', 'env_1', 'auth_1', 'deployed')`).run(AT, p.id);
+  db.prepare(
+    `INSERT INTO operations (id, created_at, project, seq, kind, target, subject, idempotency_key, semantic_generation, status, deadline_at, orchestration_stage, authorization, finalized_at)
+     VALUES ('op_1', ?, ?, 101, 'deploy', ?, '{}', 'key_1', 1, 'succeeded', ?, 'ended', 'auth_1', ?)`,
+  ).run(AT, p.id, JSON.stringify({ environment: 'env_1' }), AT, AT);
+  db.pragma('foreign_keys = ON');
+  db.prepare(`UPDATE prototype_iterations SET brief_spec_revision = 'sr_1', approved_at = ?, status = 'building' WHERE id = ?`).run(AT, p.iteration);
+  transact(db, ENGINE_ACTOR, (tx) => recordIterationAlpha(tx, { project: p.id, candidate: 'cand_1', request: 'dreq_1', operation: 'op_1' }));
+  let n = 0;
+  const observe = (condition, detail, { generation = 3, at = new Date().toISOString() } = {}) => {
+    n += 1;
+    db.prepare(
+      `INSERT INTO observation_history (id, created_at, project, environment, observed_at, source, condition, detail, read_interval, expected_revision, deployment_generation, facts, installed) VALUES (?, ?, ?, 'env_1', ?, 'test', ?, ?, '{}', 1, ?, '{}', 1)`,
+    ).run(`obs_${n}`, at, p.id, at, condition, detail === null ? null : JSON.stringify(detail), generation);
+    return at;
+  };
+  const alpha = () => readIteration(db, { project: p.id, iteration: p.iteration }).alpha;
+  // None: not_observed.
+  let a = alpha();
+  assert.deepEqual([a.current, a.current_state], [null, 'not_observed'], a.current_reason);
+  // Healthy and fresh: available.
+  observe('healthy', null);
+  a = alpha();
+  assert.deepEqual([a.current?.healthy, a.current_state, a.current_reason], [true, 'available', null]);
+  // Daily Five after the engine restart: degraded {supervision_unknown}, fresh, of the current generation.
+  const at = observe('degraded', { code: 'supervision_unknown' });
+  a = alpha();
+  assert.deepEqual(a.current, { observed_at: at, healthy: false, condition: 'degraded' }, 'current keeps its shape, healthy false');
+  assert.equal(a.current_state, 'degraded', a.current_reason);
+  assert.match(a.current_reason, /^supervision_unknown: the engine restarted, or lost the service's control channel, and no longer supervises the unit/);
+  assert.match(a.current_reason, /environment local, .*current generation 3 \(observed .*\) reports degraded: not available now/);
+  assert.equal(iterationReceipt(db, { project: p.id, iteration: p.iteration }).alpha.current_state, 'degraded', 'the receipt says the same');
+  assert.equal(listIterations(db, { project: p.id }).iterations[0].next_step, 'open_alpha', 'not gone: the stored next step stands');
+  // Every other condition as observed; a code with no gloss named as recorded; none recorded said so.
+  for (const [condition, detail, state, reason] of [
+    ['down', null, 'down', /^no detail code recorded\. /],
+    ['unknown', { code: 'state_unread' }, 'unknown', /^state_unread: a required state of the environment was not read\. /],
+    ['degraded', { code: 'some_new_code' }, 'degraded', /^some_new_code\. Its deployment/],
+  ]) {
+    observe(condition, detail);
+    a = alpha();
+    assert.deepEqual([a.current?.healthy, a.current?.condition, a.current_state], [false, condition, state], a.current_reason);
+    assert.match(a.current_reason, reason);
+  }
+  // A degraded observation of an older generation, or past the bound: not_observed, never available.
+  observe('degraded', { code: 'supervision_unknown' }, { generation: 2 });
+  assert.deepEqual([alpha().current, alpha().current_state], [null, 'not_observed']);
+  // Healthy again on the current generation (the redeploy verified and observed): available again.
+  observe('healthy', null);
+  assert.equal(alpha().current_state, 'available');
+  // Torn down: torn_down, whatever the last observation.
+  transact(db, ENGINE_ACTOR, (tx) => withdrawAlpha(tx, { project: p.id, environment: 'env_1', operation: 'op_td' }));
+  observe('degraded', { code: 'supervision_unknown' });
+  assert.equal(alpha().current_state, 'torn_down', alpha().current_reason);
+  assert.match(alpha().history_note, /current_state is available only while that observation is healthy; degraded, down or unknown/);
+});
