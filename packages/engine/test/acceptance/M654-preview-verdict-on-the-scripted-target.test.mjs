@@ -37,12 +37,11 @@
 // `redaction_unavailable`; (6) a teardown asked for: `environment_busy`;
 // (7) the teardown finalized: `no_running_service`.
 //
-// Readings (objection 244; the report says them): with `relay_unavailable`
-// (no service host) beside a healthy observation the row's "available only
-// when … open or openable" and M611 (e)'s kernel-lane `available` disagree:
-// the case records `current_state` and asserts only the freshness; after a
-// finalized teardown the row's `down` and M611 (e)'s `torn_down` disagree:
-// either is accepted, never `available`.
+// Rulings on objection 244 (the driver, 2026-12-04; row M654 (c) amended):
+// under `relay_unavailable` and `environment_busy` the service's state is
+// known, so `current_state` follows the observation as M653 (c) says
+// (`available` beside a fresh or stale healthy one, R2); after a finalized
+// teardown `torn_down` (M611 (e), R3).
 //
 // SAFETY: kernel lane; the scripted roles and deployment adapter in the
 // test's own home; no unit, no systemctl, no relay listener (none can open
@@ -194,17 +193,17 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     assertRefused(J.m0, 'no_running_service', '(0)');
   });
 
-  test('(1) at the Alpha, fresh healthy, supervision attached, no service host: not_openable relay_unavailable on every form; POST 409 relay_unavailable; the freshness one value', (t) => {
+  test('(1) at the Alpha, fresh healthy, supervision attached, no service host: not_openable relay_unavailable on every form; POST 409 relay_unavailable; available, the freshness one value', (t) => {
     diag(t, J.m1, '(1)');
     const { m1 } = J;
     assert.equal(J.obs1.condition, 'healthy', show(J.obs1));
     assert.deepEqual([m1.env.supervision, m1.env.observed?.condition, m1.env.observed?.freshness, m1.env.relay], ['attached', 'healthy', 'fresh', null], `the fixture is live (${show({ supervision: m1.env.supervision, observed: m1.env.observed, relay: m1.env.relay })})`);
     assertRefused(m1, 'relay_unavailable', '(1)');
     assertSameFreshness(m1, '(1)');
-    t.diagnostic(`(1) current_state ${m1.it.alpha.current_state}; current_reason ${m1.it.alpha.current_reason}; current ${show(m1.it.alpha.current)} (objection 244: not asserted)`);
+    assert.equal(m1.it.alpha.current_state, 'available', `(c) R2: under relay_unavailable the observation rules, healthy and fresh: available (${show({ current_state: m1.it.alpha.current_state, current_reason: m1.it.alpha.current_reason, current: m1.it.alpha.current })})`);
   });
 
-  test('(2) stale, no new observation: the verdict unchanged; the iteration read\'s alpha.current.freshness stale, the environment read\'s', (t) => {
+  test('(2) stale, no new observation: the verdict unchanged; available, the iteration read\'s alpha.current.freshness stale, the environment read\'s', (t) => {
     diag(t, J.m2, '(2)');
     const { m2 } = J;
     assert.equal(J.hist3, J.hist1, 'no observation was made while the clock was advanced');
@@ -212,7 +211,7 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     assertRefused(m2, 'relay_unavailable', '(2)');
     assert.ok(m2.it.alpha.current && typeof m2.it.alpha.current === 'object', `alpha.current is served beside a stale observation (${show(m2.it.alpha)})`);
     assert.equal(m2.it.alpha.current.freshness, 'stale', `(c) alpha.current.freshness 'stale', equal to the environment read's (${show(m2.it.alpha.current)})`);
-    t.diagnostic(`(2) current_state ${m2.it.alpha.current_state} (objection 244: not asserted beside relay_unavailable)`);
+    assert.equal(m2.it.alpha.current_state, 'available', `(c) R2: healthy and stale under relay_unavailable: available (${m2.it.alpha.current_state})`);
   });
 
   test('(3) expired, no new observation: the verdict unchanged; the environment read expired, the iteration read not_observed', (t) => {
@@ -249,21 +248,22 @@ describe('M654 one verdict on the scripted target: every form alike, the relay r
     assert.equal(m5.item?.next_step, m5.it.outcome?.next_step, `the iteration list read's next_step uses the same state: the iteration read's (${m5.item?.next_step}, ${m5.it.outcome?.next_step})`);
   });
 
-  test('(6) a teardown asked for: not_openable environment_busy on every form; POST 409 environment_busy; not available', (t) => {
+  test('(6) a teardown asked for: not_openable environment_busy on every form; POST 409 environment_busy; current_state as M653 (c), available beside the fresh healthy observation (R2)', (t) => {
     diag(t, J.m6, '(6)');
     const { m6 } = J;
     assert.ok(J.asked.status >= 200 && J.asked.status < 300, `the owner's teardown is asked for (→ ${J.asked.status} ${J.asked.text})`);
     assert.ok(m6.env.teardown_requested_at !== null || m6.env.operation_in_flight?.kind === 'teardown', `the fixture is live: the teardown asked for or under way (${show({ teardown_requested_at: m6.env.teardown_requested_at, op: m6.env.operation_in_flight })})`);
     assertRefused(m6, 'environment_busy', '(6)');
-    assert.notEqual(m6.it.alpha.current_state, 'available', `(c) available only when open or openable (${m6.it.alpha.current_state})`);
+    assert.deepEqual([m6.env.observed?.condition, m6.env.observed?.freshness], ['healthy', 'fresh'], `the observation beside it is fresh and healthy (${show(m6.env.observed)})`);
+    assert.equal(m6.it.alpha.current_state, 'available', `(c) R2: under environment_busy the observation rules as M653 (c): available (${show({ current_state: m6.it.alpha.current_state, current_reason: m6.it.alpha.current_reason })})`);
   });
 
-  test('(7) the teardown finalized: not_openable no_running_service on every form; POST 409 no_running_service; down or torn_down, never available', (t) => {
+  test('(7) the teardown finalized: not_openable no_running_service on every form; POST 409 no_running_service; torn_down (M611 (e), R3)', (t) => {
     diag(t, J.m7, '(7)');
     const { m7 } = J;
     assert.equal(m7.env.running ?? null, null, `the fixture is live: nothing runs (${show(m7.env.running)})`);
     assertRefused(m7, 'no_running_service', '(7)');
-    assert.ok(['down', 'torn_down'].includes(m7.it.alpha.current_state), `(c) down (M654) or torn_down (M611 (e)); objection 244 (${m7.it.alpha.current_state})`);
+    assert.equal(m7.it.alpha.current_state, 'torn_down', `(c) R3: after a finalized teardown torn_down (${m7.it.alpha.current_reason})`);
   });
 
   test('(e) PreviewState and PreviewReason are code enums of the contract, committed, contract check clean; every served state and reason is one of them', (t) => {
