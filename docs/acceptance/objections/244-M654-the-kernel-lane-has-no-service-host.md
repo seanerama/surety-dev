@@ -24,3 +24,10 @@ M653-preview-recovery-after-an-engine-restart, case "(c) in that state current_s
 - M611 (e) (M7 plan §3; the test's header): "teardown … iteration 2's `alpha.current_state` `torn_down`".
 - `packages/engine/src/deploy/commands.ts:94-95`; `packages/engine/src/deploy/release-operator.ts:135-136`.
 - Observed on main e8090657 with this branch's kernel file: (1) POST 409 `relay_unavailable`, `current_state 'available'`; (7) POST 409 `no_running_service`, `current_state 'torn_down'`.
+
+## Rulings (the driver, 2026-12-04; DECISIONS item 73; row M654 (c) amended on the companion 9c1dac10)
+- R1: the placement stands. On the kernel lane the true verdict is `relay_unavailable`. `openable`, `open`, POST 201 and stale-beside-openable are proven on the real unit.
+- R2: under `relay_unavailable` and `environment_busy`, `current_state` follows the observation as M653 (c) says (`available` beside a healthy one). The verdict alone withholds Open. Kernel cases (1), (2) and (6) now assert `available`.
+- R3: after a finalized teardown the state is `torn_down` (M611 (e)); `down` is for a running service lost otherwise. Kernel case (7) asserts `torn_down`.
+- R4: M653-preview-recovery-after-an-engine-restart case (c) amended to `unknown` naming `redaction_unavailable`. The rest of the case is kept: not `available`, the detail code named, `current.healthy` false, the environment read's observation `degraded`.
+Applied in 8ccfbbc4.
