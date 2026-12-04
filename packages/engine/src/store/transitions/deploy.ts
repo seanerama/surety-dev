@@ -32,7 +32,7 @@ import { type AlphaGapState, gapAuthoringUnderWay, gapReason, queueAlphaGapAutho
 import { cancelExecution, readDue, refuseUnsupervised, registerExecutions } from './checks.js';
 import { getWorkItem, observeTrigger, transitionWork } from './work.js';
 import { quarantineDomain, recordPeak } from './runs.js';
-import { effectivePreviewMax, effectiveProfileMax, engineSettings, projectOptions, projectPolicy } from './settings.js';
+import { effectivePreviewMax, effectiveProfileMax, engineSettings, projectOptions, projectPolicy, serviceHostRunning } from './settings.js';
 import { hostEligibility, observedHostFacts, type HostQualificationRow } from './trust.js';
 import { seamHostChecks } from '../../testing/seam.js';
 import { serviceAdmissionHold } from './envelope.js';
@@ -4162,30 +4162,82 @@ export const RELAY_HOST = '127.0.0.1';
 // the URL a browser on this host opens.
 const relayServed = (r: RelayRow): RelayRow & { host: string; url: string } => ({ ...r, host: RELAY_HOST, url: `http://${RELAY_HOST}:${r.port}/` });
 
-// What `POST …/relay` opens a relay to: the running generation's service and
-// its configured port. Refused when none runs, or when its supervision is
-// unknown (`redaction_unavailable`, D4 §§5.2, 7.3).
-export function relayTarget(db: Db, args: { project: string; environment: string }): { environment: string; name: string; attempt: string; generation: number | null; port: number; relay: RelayRow | null } {
-  const env = environmentByName(db, args.project, args.environment);
-  if (!env || env.prefix === null) throw notFound('environment', args.environment);
+// "Can this preview be opened now?" (row M654; DECISIONS item 73): one
+// answer, served alike by the environment read, its list rows, the
+// iteration reads and the relay route. `open` while a relay is open to the
+// running, supervised service (its url); `openable` when that service runs
+// with supervision `attached`, no teardown is asked for or under way, the
+// port it was launched with is readable and this engine runs a service
+// host; otherwise `not_openable` with the code the relay route refuses with
+// and the engine's sentence. Relay preconditions only: an observation never
+// makes a preview openable or unopenable (with supervision lost the verdict
+// is `redaction_unavailable` however fresh and healthy the last observation
+// is; an attached service with no observation, or a stale one, is
+// `openable`). `relay_port_in_use` is the host's, at open time, and no
+// verdict.
+export const PREVIEW_STATES = ['open', 'openable', 'not_openable'] as const;
+export type PreviewState = (typeof PREVIEW_STATES)[number];
+export const PREVIEW_REASONS = ['environment_busy', 'no_running_service', 'redaction_unavailable', 'relay_unavailable'] as const;
+export type PreviewReason = (typeof PREVIEW_REASONS)[number];
+export interface PreviewVerdict {
+  state: PreviewState;
+  reason: PreviewReason | null;
+  reason_text: string | null;
+  url: string | null;
+}
+
+type RelayTarget = { environment: string; name: string; attempt: string; generation: number | null; port: number; relay: RelayRow | null };
+
+// The relay route's checks, in its order (the first that fails is the
+// refusal): a teardown asked for or under way; no running service; its
+// supervision not attached; the port it was launched with unreadable; no
+// service host in this engine.
+function relayChecks(db: Db, env: EnvRow): { refusal: Refusal } | { target: RelayTarget } {
   // Not while a teardown is asked for or under way (the slice-28 review, m3).
   const tearing = db
     .prepare(`SELECT o."id" FROM "operations" o WHERE o."kind" = 'teardown' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" IS NOT NULL AND o."orchestration_stage" <> 'ended' LIMIT 1`)
     .get(env.id) as { id: string } | undefined;
   if (env.teardown_requested_at !== null || tearing) {
-    throw new Refusal(409, 'environment_busy', `A teardown of ${env.name} is asked for or under way: no relay opens.`, 'Wait for the teardown to finish, deploy again, then open the relay.', { environment: env.id, ...(tearing ? { operation: tearing.id } : {}) });
+    return { refusal: new Refusal(409, 'environment_busy', `A teardown of ${env.name} is asked for or under way: no relay opens.`, 'Wait for the teardown to finish, deploy again, then open the relay.', { environment: env.id, ...(tearing ? { operation: tearing.id } : {}) }) };
   }
-  const svc = runningService(db, env.id);
-  if (svc === null) throw new Refusal(409, 'no_running_service', `No service of ${env.name} runs: there is nothing to relay to.`, 'Deploy the environment, then open its relay.', { environment: env.id });
+  // An environment with no deployment prefix (no adapter) runs nothing.
+  const svc = env.prefix === null ? null : runningService(db, env.id);
+  if (svc === null) return { refusal: new Refusal(409, 'no_running_service', `No service of ${env.name} runs: there is nothing to relay to.`, 'Deploy the environment, then open its relay.', { environment: env.id }) };
   if (svc.supervision !== 'attached') {
-    throw new Refusal(409, 'redaction_unavailable', `The service of ${env.name} survived an engine restart or lost its control channel: the engine cannot screen it, so no relay opens.`, 'Redeploy or tear down the environment; then open the relay to the new service.', { environment: env.id, attempt: svc.attempt });
+    return { refusal: new Refusal(409, 'redaction_unavailable', `The service of ${env.name} survived an engine restart or lost its control channel: the engine cannot screen it, so no relay opens.`, 'Redeploy or tear down the environment; then open the relay to the new service.', { environment: env.id, attempt: svc.attempt }) };
   }
   const rec = db.prepare('SELECT "running" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { running: string | null } | undefined;
   const running = parseJson<{ config?: string }>(rec?.running ?? null);
   const config = running?.config ? getConfig(db, running.config) : undefined;
   const port = config ? configContent(config).port : undefined;
-  if (!Number.isInteger(port)) throw new Refusal(409, 'no_running_service', `The configuration ${env.name}'s service was launched with could not be read.`, 'Redeploy the environment.', { environment: env.id });
-  return { environment: env.id, name: env.name, attempt: svc.attempt, generation: svc.generation, port: port as number, relay: relayOf(db, env.id) };
+  if (!Number.isInteger(port)) return { refusal: new Refusal(409, 'no_running_service', `The configuration ${env.name}'s service was launched with could not be read.`, 'Redeploy the environment.', { environment: env.id }) };
+  // The host's side of the relay (deploy/service-host.ts), reported by the
+  // main thread when it started (settings.ts serviceHostRunning).
+  if (!serviceHostRunning()) return { refusal: new Refusal(409, 'relay_unavailable', 'This engine runs no service host (no real deployment adapter), so it has no relay to open.', 'Open the relay on an engine that deploys with local_service.', { environment: env.id }) };
+  return { target: { environment: env.id, name: env.name, attempt: svc.attempt, generation: svc.generation, port: port as number, relay: relayOf(db, env.id) } };
+}
+
+// The verdict for one environment, from the store as it stands.
+export function previewVerdict(db: Db, environment: string | EnvRow): PreviewVerdict {
+  const env = typeof environment === 'string' ? getEnv(db, environment) : environment;
+  if (!env) throw notFound('environment', typeof environment === 'string' ? environment : '');
+  const r = relayOf(db, env.id);
+  if (r !== null && relayCheck(db, { environment: env.id, attempt: r.attempt })) return { state: 'open', reason: null, reason_text: null, url: relayServed(r).url };
+  const checked = relayChecks(db, env);
+  if ('target' in checked) return { state: 'openable', reason: null, reason_text: null, url: null };
+  return { state: 'not_openable', reason: checked.refusal.code as PreviewReason, reason_text: checked.refusal.reason, url: null };
+}
+
+// What `POST …/relay` opens a relay to: the running generation's service and
+// its configured port. Refused exactly as the preview verdict says
+// (relayChecks): when none runs, when its supervision is unknown
+// (`redaction_unavailable`, D4 §§5.2, 7.3), and the rest.
+export function relayTarget(db: Db, args: { project: string; environment: string }): RelayTarget {
+  const env = environmentByName(db, args.project, args.environment);
+  if (!env) throw notFound('environment', args.environment);
+  const checked = relayChecks(db, env);
+  if ('refusal' in checked) throw checked.refusal;
+  return checked.target;
 }
 
 // Whether a relay connection may reach the service now: the relay is still
@@ -4302,6 +4354,9 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
         const r = relayOf(db, env.id);
         return r === null ? null : relayServed(r);
       })(),
+      // Can this preview be opened now (row M654): the relay route's own
+      // answer, never an observation's.
+      preview: previewVerdict(db, env),
       deployment_generation: env.deployment_generation,
       current_generation: env.current_generation,
       last_verified: parseJson<Record<string, unknown>>(rec?.last_verified ?? null),

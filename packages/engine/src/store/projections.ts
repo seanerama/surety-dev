@@ -19,7 +19,7 @@ import { projectNotFound } from './transitions/project.js';
 import { effectiveVersion } from './transitions/protected.js';
 import { dispatchBlocker, heldByPlan, requalificationHold } from './transitions/runs.js';
 import { type EnvelopeHold, envelopeHold } from './transitions/envelope.js';
-import { type Automatic, DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, policyAutomatic, readEnvironment } from './transitions/deploy.js';
+import { type Automatic, DESIGN_PREVIEW_ENV, deployParts, journalEvents, operationInFlight, policyAutomatic, previewVerdict, readEnvironment } from './transitions/deploy.js';
 import { observedRead, readLogs } from './transitions/observe.js';
 import { projectOptions, projectPolicy } from './transitions/settings.js';
 import { HOLDING_STATUSES, OPEN_ITERATION_STATUSES, currentDeploymentRequest, currentIteration, prototypeBlocker } from './transitions/prototype.js';
@@ -686,6 +686,9 @@ function environmentRows(db: Db, project: string) {
     const verified = parseJson<{ generation?: unknown; candidate?: unknown; at?: unknown }>(row.last_verified);
     const inFlight = operationInFlight(db, row.id);
     const generations = {
+      // Can this preview be opened now (row M654): the environment read's
+      // `preview`, the same object.
+      preview: previewVerdict(db, row.id),
       current_generation: row.current_generation,
       verified_generation: typeof verified?.generation === 'number' ? verified.generation : null,
       verified_candidate: typeof verified?.candidate === 'string' ? verified.candidate : null,

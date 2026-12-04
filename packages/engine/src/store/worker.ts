@@ -87,7 +87,7 @@ import {
   storedRecords,
 } from './transitions/records.js';
 import { type CredentialFacts, admitTurn as admitAssistantTurn, admittedTurns, assistantStateBody, authorizeTurnLaunch, claimOf, endTurn, recordTurnUsage, requestTurnCancel, turnDispatched, turnLaunched, turnLimitCheck, turnOf, unendedTurns } from './transitions/assistant.js';
-import { type EngineSettings, engineSettings, setEngineSettings } from './transitions/settings.js';
+import { type EngineSettings, engineSettings, setEngineSettings, setServiceHost } from './transitions/settings.js';
 import { setCheckLimits } from '../checks/limits.js';
 import { ENGINE_ACTOR, type Actor, type Tx, transact } from './transitions/tx.js';
 import { chainBoundary, resumeWork } from './transitions/work.js';
@@ -1004,6 +1004,9 @@ const OPS: Record<string, (args: any) => unknown> = {
   'engine.started': (a: { incarnation: string }) => transact(store(), ENGINE_ACTOR, (tx) => schedulerStarted(tx, a.incarnation)),
   // What this start's host checks observed (no store write; SEAM.md §123).
   'host.observed': (a: HostObserved) => setHostObserved(a),
+  // Whether a service host runs in this engine now (no store write; row
+  // M654): the relay route and the preview verdict read it.
+  'deploy.service_host': (a: { present: boolean }) => setServiceHost(a?.present === true),
   // The runner self-test's boxes running now, for the resource envelope (no
   // store write; review m6).
   'envelope.self_test_boxes': (a: { boxes: SelfTestBox[] }) => setSelfTestBoxes(Array.isArray(a.boxes) ? a.boxes : []),

@@ -1183,6 +1183,17 @@
       "continuation_failed",
       "not_dispatched",
       "usage_limit"
+    ],
+    "PreviewState": [
+      "open",
+      "openable",
+      "not_openable"
+    ],
+    "PreviewReason": [
+      "environment_busy",
+      "no_running_service",
+      "redaction_unavailable",
+      "relay_unavailable"
     ]
   },
   "tables": {
