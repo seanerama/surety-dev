@@ -196,6 +196,9 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   assert.equal(er.last_failure.generation, 2);
   assert.equal(er.next_action.action, 'redeploy_verified_candidate');
   assert.deepEqual(er.next_action.body, { candidate: ctx.candidate.id, environment: 'alpha' });
+  // R-K3a: the route names the image record the redeploy will deploy (the verified one, not the failed newest).
+  assert.deepEqual([er.next_action.image_record?.id, er.next_action.image_record?.image_digest], [rec.body.image.id, good]);
+  assert.ok(er.next_action.text.includes(rec.body.image.id) && er.next_action.text.includes(good), er.next_action.text);
   assert.equal(er.preview.state, 'openable', 'the serving generation is openable (the failed attempt is not what runs)');
   assert.equal(er.supervision, 'attached');
   const live = JSON.parse(readFileSync(join(bin, 'state.json'), 'utf8')).objects.filter((o) => o.kind === 'Deployment').map((o) => o.name);

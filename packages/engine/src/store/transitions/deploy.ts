@@ -2189,19 +2189,7 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
   // deploys the image record that was verified for it (last_verified names
   // it), never a newer record of that candidate; any other request deploys
   // the candidate's newest record.
-  const verifiedRec = parseJson<{ candidate?: string; image_record?: string }>((tx.db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined)?.last_verified ?? null);
-  // (Read with Verifier 2's M657 (c): a newer record never deployed here is a
-  // fresh release of the candidate and deploys; a newer record that was
-  // already deployed here and is not the verified one is never redeployed.)
-  const newest = kube && content?.mode === 'service' ? imageRecordFor(tx.db, env.id, auth.candidate) : null;
-  const newestDeployed =
-    newest !== null &&
-    (tx.db.prepare(`SELECT 1 FROM "operations" WHERE "kind" = 'deploy' AND json_extract("target", '$.environment') = ? AND json_extract("finalizer_inputs", '$.image.record') = ? LIMIT 1`).get(env.id, newest.id) as unknown) !== undefined;
-  const pinnedRecord =
-    kube && content?.mode === 'service' && verifiedRec?.candidate === auth.candidate && typeof verifiedRec.image_record === 'string' && newest?.id !== verifiedRec.image_record && newestDeployed
-      ? imageRecordById(tx.db, verifiedRec.image_record)
-      : null;
-  const record = kube && content?.mode === 'service' ? (pinnedRecord ?? imageRecordFor(tx.db, env.id, auth.candidate)) : null;
+  const record = kube && content?.mode === 'service' ? recordToDeploy(tx.db, env.id, auth.candidate) : null;
   if (kube && content?.mode === 'service' && record === null) return { skipped: 'image_not_recorded' };
   const mapping = (JSON.parse(auth.source_delivery_mapping) as { mapping?: string }).mapping ?? null;
   const artifact = getArtifact(tx.db, item.project, auth.artifact_digest);
@@ -4880,6 +4868,7 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
   // at the gate (CANDIDATE_SUPERSEDED), so it is not offered as the route;
   // the read says what serves and what would replace the failed release.
   const supersededBy = verified ? ((db.prepare('SELECT "superseded_by" FROM "candidates" WHERE "id" = ?').get(verified) as { superseded_by: string | null } | undefined)?.superseded_by ?? null) : null;
+  const redeployRecord = lastFailure && verified && supersededBy === null ? recordToDeploy(db, env.id, verified) : null;
   // Nothing serves (no `running`, e.g. after a teardown): no recovery is
   // offered here; the readiness read names the next step.
   const next =
@@ -4892,7 +4881,8 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
           method: 'POST',
           path: `/v1/projects/${env.project}/deployments`,
           body: { candidate: verified, environment: env.name },
-          text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} still serves. To recover, redeploy the verified candidate ${verified}: the engine starts no rollback of its own.`,
+          image_record: redeployRecord ? { id: redeployRecord.id, image_digest: redeployRecord.image_digest, version: redeployRecord.version } : null,
+          text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} still serves. To recover, redeploy the verified candidate ${verified}${redeployRecord ? `: it deploys image record ${redeployRecord.id} (${redeployRecord.image_digest}${redeployRecord.version ? `, ${redeployRecord.version}` : ''})` : ''}. The engine starts no rollback of its own.`,
         }
       : lastFailure && verified
         ? {
@@ -5141,6 +5131,21 @@ const imageOf = (r: ImageRow): ImageRecord => ({
   identity_source: r.identity_source,
   recorded_at: r.recorded_at,
 });
+
+// The image record a deployment of `candidate` to a service-mode
+// environment deploys (driver rulings R-K3, R-K3a): the record verified for
+// the environment's verified candidate when the candidate's newest record
+// was already deployed here and is not that one (a failed release is never
+// redeployed); otherwise the newest record (a never-deployed newer record is
+// a fresh release). null: none recorded.
+export function recordToDeploy(db: Db, environment: string, candidate: string): ImageRecord | null {
+  const newest = imageRecordFor(db, environment, candidate);
+  if (newest === null) return null;
+  const verified = parseJson<{ candidate?: string; image_record?: string }>((db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(environment) as { last_verified: string | null } | undefined)?.last_verified ?? null);
+  if (verified?.candidate !== candidate || typeof verified.image_record !== 'string' || verified.image_record === newest.id) return newest;
+  const deployed = db.prepare(`SELECT 1 FROM "operations" WHERE "kind" = 'deploy' AND json_extract("target", '$.environment') = ? AND json_extract("finalizer_inputs", '$.image.record') = ? LIMIT 1`).get(environment, newest.id) !== undefined;
+  return deployed ? (imageRecordById(db, verified.image_record) ?? newest) : newest;
+}
 
 // The newest image recorded for a candidate in an environment, or null.
 export function imageRecordFor(db: Db, environment: string, candidate: string): ImageRecord | null {
