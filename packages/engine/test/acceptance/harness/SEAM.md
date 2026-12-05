@@ -8842,3 +8842,13 @@ R-K1 (the driver, on the Builder's objection 245): amend M617 (a), M620 (a) and 
   - After the first reconcile (the observer's read, through the fake) it is still `openable`. No write is made, and the fake holds the same objects.
 - **(d) The enums.** The test asserts the exported and committed `PreviewState` and `PreviewReason` (M654's four reasons, nothing added), and that every served state and reason is a member. The console's Open (U80) is the console's row.
 - **Observed once, not reproduced.** In one run (on 3785bc71, before the stop window was recorded), the first read after the restart served `relay_unavailable` with "the cluster's last read failed cluster_unreachable (kubectl get: deadline, …)". The failure was stamped just before the restart. The likely cause is an observer read cut short by the engine's own stop, recorded as the cluster unreachable. That is unconfirmed: the stop window and the calls during the stop are now recorded as a diagnostic, and the next runs read none.
+
+## 594. M624's journey as a harness function, shared with M663 (b) (rows M624, M663 (b); the coordinator's request of 2026-12-05; the Verifier, on `verify/k8s-stateful-app`)
+
+- **`harness/deploy/k8s-static-journey.mjs`** holds M624's (a) bootstrap and (b) journey. The code is moved unchanged, and every assertion is kept and still asserted as the journey goes. It exports:
+  - `applyOwnerBootstrap({doc, manifest, kubectl, admin, adminContext, kenv, clusterName, suretyContext, out, tokenDuration?, secrets, say})`: the procedure's four owner steps, word for word, on a running cluster. Returns `{scoped, stdout}`.
+  - `runStaticSiteJourney({fx, kubectl, scoped, ref, suretyContext, location, images, kc, preview, qualification, log?})`. It runs with a started sandbox engine and an admin kubectl runner `kc` (`adminKubectl({kubectl, admin, adminContext, kenv})`). It returns the recorded facts: `{project, candidate, pinned {path, sha256, version}, connection {permissions, allowed, skew, client_version, data_verbs, absent_context}, qualification {qualified, cases}, serving_verified, logs, relay {port, listen, page_status}, teardown {left, namespaces}}`.
+  - `SERVE_KEY`.
+- **What stays in M624's file:** the gate, creating and removing the cluster (k3s-in-docker, its API on 127.0.0.1), the admin kubeconfig, the engine (`sandboxEngine`, `realAdapterStarts`, start with `REAL_ADAPTER`) and (c).
+- **One change of order:** the owner's foreign ConfigMap is now made after the engine starts, at the journey's beginning, rather than right after the bootstrap. It still exists before every engine action on the cluster.
+- **Neither function creates or removes a cluster, a container or an engine.** The caller owns them.
