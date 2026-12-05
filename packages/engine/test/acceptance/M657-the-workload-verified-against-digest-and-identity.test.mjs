@@ -63,6 +63,7 @@ describe('M657 (a), (b) one Deployment and one Service, verified against the dig
     J.ctx = ctx;
     const { fx, project, kube } = ctx;
     J.img = await operatorImage(ctx, ctx.candidate.id, 'v1');
+    J.erBefore = (await envRead(ctx)).env;
     J.request = await requestDeployment(fx.engine, project, ctx.candidate.id, 'alpha');
     // (a) the rollout held progressing while the deploy effect reads it.
     await requestTick(fx.engine, project);
@@ -165,6 +166,19 @@ describe('M657 (a), (b) one Deployment and one Service, verified against the dig
     assert.equal(J.check.kind, 'post_deploy_behavior');
     assert.equal(J.result?.exit_status, 0, show(J.result));
   });
+
+  test('(d) R-K4: the environment read serves verification {generation, outcome, identity {expected_digest, running_digest, artifact_digest, version, result}, behaviour [[check, result]], at} for the current generation; null before any verification', (t) => {
+    t.diagnostic(`before ${show(J.erBefore.verification)}; after ${show(J.er.verification)}`);
+    assert.ok('verification' in J.erBefore, '(d) the read serves verification (absent: not yet served)');
+    assert.equal(J.erBefore.verification, null, 'null before any verification');
+    const v = J.er.verification;
+    assert.ok(v && typeof v === 'object', `(d) served after the verification (${show(v)})`);
+    assert.deepEqual([v.generation, v.outcome], [1, 'verified']);
+    assert.deepEqual([v.identity?.expected_digest, v.identity?.running_digest, v.identity?.artifact_digest, v.identity?.version], [J.img.digest, J.img.digest, J.img.artifact, 'v1'], show(v.identity));
+    assert.ok(typeof v.identity.result === 'string' && v.identity.result.length > 0, show(v.identity));
+    assert.ok(Array.isArray(v.behaviour) && v.behaviour.length >= 1 && v.behaviour.every((x) => Array.isArray(x) && x.length === 2), show(v.behaviour));
+    assert.ok(!Number.isNaN(Date.parse(v.at)), show(v));
+  });
 });
 
 // A first generation verified, then a second release of the same candidate
@@ -234,7 +248,7 @@ describe('M657 (c) a running digest that differs: not_verified image_digest_mism
     t.diagnostic(`request ${show(J.requestRow)}; op ${show(J.opRow)}`);
     assert.equal(J.d1.verification.outcome, 'verified', 'the fixture is live: generation 1 verified');
     assert.equal(J.requestRow?.outcome, 'not_verified', `the deployment request settled not_verified (${show(J.requestRow)})`);
-    assert.notEqual(J.verifications.at(-1)?.outcome, 'verified', show(J.verifications.at(-1)));
+    assert.equal(J.verifications.at(-1)?.outcome, 'failed', `the verification row failed (${show(J.verifications.at(-1))})`);
     const m = differing(J).find((r) => r.detail?.code === 'image_digest_mismatch');
     assert.ok(m, show(differing(J)));
     assert.ok(J.deployed2 && [J.img1.digest, J.img2.digest].includes(J.deployed2.image_digest), `the operation deployed a recorded image of the candidate (${show(J.deployed2)})`);
@@ -260,7 +274,8 @@ describe('M657 (c) an identity that differs: identity_differs; generation 1 keep
     t.diagnostic(`verifications: ${show(J.verifications.map((v) => ({ outcome: v.outcome, identity_reads: v.identity_reads })))}; detail ${show(J.detail)}`);
     t.diagnostic(`request ${show(J.requestRow)}; op ${show(J.opRow)}; receipts ${show(J.receipts)}`);
     assert.equal(J.requestRow?.outcome, 'not_verified', `the deployment request settled not_verified (${show(J.requestRow)})`);
-    assert.notEqual(J.verifications.at(-1)?.outcome, 'verified', show(J.verifications.at(-1)));
+    assert.equal(J.verifications.at(-1)?.outcome, 'failed', `the verification row failed (${show(J.verifications.at(-1))})`);
+    assert.deepEqual(J.decisions.filter((d) => d.status === 'open' && (d.subject_id === J.op2.id || d.subject_id === J.requestRow?.work_item)), [], 'never an open question about the release');
     const m = differing(J).find((r) => r.detail?.code === 'identity_differs');
     assert.ok(m, show(differing(J)));
     assert.equal(m.detail.read, `sha256:${'8'.repeat(64)}`);

@@ -13,7 +13,7 @@
 // (c) the disposal of the fixture's own data is a separate step outside
 //     Surety (the test, as the operator), recorded after the evidence:
 //     no kubectl call of the engine's makes it;
-// (d) (R-K2) the environment read serves `teardown {removes: [{kind,
+// (d) (R-K2; amended 14841014) the environment read serves `teardown {removes: [{kind,
 //     name}], survives: [{kind, name, reason}], text}` from the store's
 //     recorded objects and the configuration only: removes the labelled
 //     Deployment and Service the scoped teardown deletes, survives the
@@ -146,5 +146,12 @@ describe('M662 scoped teardown leaves the data and foreign objects', () => {
     assert.ok(!J.preview.survives.some((x) => removes.includes(`${x.kind}/${x.name}`)));
     assert.ok(typeof J.preview.text === 'string' && J.preview.text.length > 0);
     assert.deepEqual(J.previewCalls.map((c) => c.argv.join(' ')), [], 'never a cluster read or mutation');
+  });
+
+  test('(d) R-K2: after the teardown `removes` lists only objects the store still records (none), and next_action never says a generation still serves', (t) => {
+    t.diagnostic(`after: teardown ${show(J.read.teardown)}; next_action ${show(J.read.next_action)}`);
+    assert.ok(J.read.teardown && typeof J.read.teardown === 'object', show(J.read.teardown));
+    assert.deepEqual(J.read.teardown.removes, [], 'nothing of the app is recorded after a finalized teardown');
+    assert.ok(J.read.next_action === null || !/still serves|keeps serving/i.test(J.read.next_action?.text ?? ''), show(J.read.next_action));
   });
 });
