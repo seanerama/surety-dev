@@ -204,11 +204,12 @@ describe('M660 (b), (c) the failed release an image of the same candidate: the o
       J.healthy = (await envRead(J.ctx)).env.observed;
     }
     J.erAfter = (await envRead(J.ctx)).env;
+    const appMark = kube.app().length;
     J.relay = await fx.engine.post(`/v1/projects/${project}/environments/alpha/relay`, {});
     const u = J.relay.body?.relay?.url?.replace(/\/$/, '');
     J.read = u ? await call(`${u}/tickets/1`) : null;
     J.write = u ? await call(`${u}/tickets/1/status`, 'POST', { status: 'resolved' }) : null;
-    J.appAfter = kube.app().filter((r) => r.url.startsWith('/tickets/1'));
+    J.appAfter = kube.app().slice(appMark).filter((r) => r.url.startsWith('/tickets/1'));
     await fx.engine.request('DELETE', `/v1/projects/${project}/environments/alpha/relay`);
   });
   after(() => shared.cleanup());
