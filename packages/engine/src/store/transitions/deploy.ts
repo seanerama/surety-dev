@@ -2190,7 +2190,17 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
   // it), never a newer record of that candidate; any other request deploys
   // the candidate's newest record.
   const verifiedRec = parseJson<{ candidate?: string; image_record?: string }>((tx.db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined)?.last_verified ?? null);
-  const pinnedRecord = kube && content?.mode === 'service' && verifiedRec?.candidate === auth.candidate && typeof verifiedRec.image_record === 'string' ? imageRecordById(tx.db, verifiedRec.image_record) : null;
+  // (Read with Verifier 2's M657 (c): a newer record never deployed here is a
+  // fresh release of the candidate and deploys; a newer record that was
+  // already deployed here and is not the verified one is never redeployed.)
+  const newest = kube && content?.mode === 'service' ? imageRecordFor(tx.db, env.id, auth.candidate) : null;
+  const newestDeployed =
+    newest !== null &&
+    (tx.db.prepare(`SELECT 1 FROM "operations" WHERE "kind" = 'deploy' AND json_extract("target", '$.environment') = ? AND json_extract("finalizer_inputs", '$.image.record') = ? LIMIT 1`).get(env.id, newest.id) as unknown) !== undefined;
+  const pinnedRecord =
+    kube && content?.mode === 'service' && verifiedRec?.candidate === auth.candidate && typeof verifiedRec.image_record === 'string' && newest?.id !== verifiedRec.image_record && newestDeployed
+      ? imageRecordById(tx.db, verifiedRec.image_record)
+      : null;
   const record = kube && content?.mode === 'service' ? (pinnedRecord ?? imageRecordFor(tx.db, env.id, auth.candidate)) : null;
   if (kube && content?.mode === 'service' && record === null) return { skipped: 'image_not_recorded' };
   const mapping = (JSON.parse(auth.source_delivery_mapping) as { mapping?: string }).mapping ?? null;
