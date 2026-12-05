@@ -8852,3 +8852,18 @@ R-K1 (the driver, on the Builder's objection 245): amend M617 (a), M620 (a) and 
 - **What stays in M624's file:** the gate, creating and removing the cluster (k3s-in-docker, its API on 127.0.0.1), the admin kubeconfig, the engine (`sandboxEngine`, `realAdapterStarts`, start with `REAL_ADAPTER`) and (c).
 - **One change of order:** the owner's foreign ConfigMap is now made after the engine starts, at the journey's beginning, rather than right after the bootstrap. It still exists before every engine action on the cluster.
 - **Neither function creates or removes a cluster, a container or an engine.** The caller owns them.
+
+## 595. M655 (c): a read interrupted by the engine's own stop (the plan's M655 (c) as amended on the companion 14841014; the Builder's 6f687ad3; the Verifier, on `verify/k8s-stateful-app`)
+
+- **The fake kubectl's `hold_get_ms`.** A `get` of deployments or pods (the observer's read) answers only after that many milliseconds. Each hold is recorded in `held.jsonl` (argv, pid, at) before it begins.
+- **The case, after (c)'s restart:**
+  1. With `hold_get_ms` 20,000, the test asks for ticks until a hold is recorded.
+  2. It stops the engine through its handle.
+  3. It sets `hold_get_ms` back to 0 and starts the engine again.
+- **Asserted:**
+  - The hold began before the stop.
+  - The stop took less than the hold, so the read was interrupted, not waited out.
+  - `environments.cluster_read` holds no `failure` before the hold, at the stop or after the restart.
+  - The first read after the restart is `openable` on every form.
+- **Not signalled by the test:** a held fake left after the stop ends by itself within 20 s. The test counts any that are left, as a diagnostic, and signals none.
+- **This settles §593's "observed once".** It was a read cut short by the stop and stored as `cluster_unreachable`, the Builder's finding in 6f687ad3, fixed there.

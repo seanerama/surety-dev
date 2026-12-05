@@ -32,7 +32,11 @@
 //       answering the reconcile): the first read after the restart and the
 //       read after the first reconcile serve `openable`, and
 //       `alpha.current_state` is as M654 (c) says, from the environment
-//       read's own observation; no observation is invented;
+//       read's own observation; no observation is invented; and a read
+//       interrupted by the engine's own stop (the fake holding the
+//       observer's read open across the stop, hold_get_ms) stores no cluster
+//       failure, the first read after that restart `openable` (the plan as
+//       amended on the companion 14841014);
 //   (d) every served state and reason is one of the contract's
 //       `PreviewState`/`PreviewReason`, and none outside them appears.
 // The console's Open (row (d) of the plan, U80) is the console's row.
@@ -44,7 +48,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -54,7 +58,8 @@ import { configure, environmentRead, qualifyByFixture, teardown } from './harnes
 import { foreignConfigMap, freePort, kubeContent, kubeFixture, kubeconfigYaml, registerKubeconfig, verbOf, writeKubeconfig } from './harness/deploy/kubernetes.mjs';
 import { sharedFixture } from './harness/gates.mjs';
 import { eventsOfType } from './harness/journal.mjs';
-import { tick } from './harness/runs.mjs';
+import { requestTick, tick } from './harness/runs.mjs';
+import { withStore } from './harness/store.mjs';
 import { CHECK_KINDS, SERVER as APP_SERVER, answerOpen, ownerPolicy, builderScript, defaultScripts, iterationRead, iterationsRead, projectRead, pump, result, statusIs, toBrief, usage, write } from './harness/prototype.mjs';
 
 const show = (v) => JSON.stringify(v)?.slice(0, 3000);
@@ -129,6 +134,9 @@ function assertNotFromObservation(m, what) {
   const v = m.env.preview;
   if (v.reason_text && m.env.observed?.detail) assert.notEqual(v.reason_text, m.env.observed.detail, `${what}: reason_text is the engine's sentence, not the observation's detail`);
 }
+
+// The environment's stored cluster read (environments.cluster_read), as the store holds it.
+const clusterRead = (home, env) => withStore(home, (db) => JSON.parse(db.prepare('SELECT "cluster_read" FROM "environments" WHERE "id" = ?').get(env)?.cluster_read ?? 'null'));
 
 const relayPost = (fx, p) => fx.engine.post(`/v1/projects/${p}/environments/alpha/relay`, {});
 const relayDelete = (fx, p) => fx.engine.request('DELETE', `/v1/projects/${p}/environments/alpha/relay`);
@@ -342,6 +350,28 @@ describe('M655 (c) an engine restart with the Deployment still rolled out', () =
     J.r = await relayPost(fx, p);
     J.after = await moment(fx, p, it);
     J.d = await relayDelete(fx, p);
+    // A read interrupted by the engine's own stop (the plan's M655 (c) as
+    // amended on the companion 14841014): the fake holds the observer's read
+    // open (hold_get_ms) and the engine is stopped while it is held.
+    const heldFile = join(kube.dir, 'held.jsonl');
+    const held = () => (existsSync(heldFile) ? readFileSync(heldFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+    J.clusterReadBeforeHold = clusterRead(fx.home, J.env.id);
+    kube.setScenario({ hold_get_ms: 20_000 });
+    for (let i = 0; i < 60 && held().length === 0; i++) {
+      await requestTick(fx.engine, p);
+      await sleep(700);
+    }
+    J.held = held();
+    J.holdStopAt = new Date().toISOString();
+    const t0 = Date.now();
+    await fx.engine.stop();
+    J.holdStopMs = Date.now() - t0;
+    J.heldAliveAfterStop = J.held.filter((h) => existsSync(`/proc/${h.pid}`)).length;
+    kube.setScenario({ hold_get_ms: 0 });
+    J.clusterReadAtStop = clusterRead(fx.home, J.env.id);
+    await fx.start({ env: { HOME: fx.userHome } });
+    J.clusterReadAfterHold = clusterRead(fx.home, J.env.id);
+    J.interrupted = await moment(fx, p, it);
   });
   after(() => shared.cleanup());
 
@@ -372,6 +402,19 @@ describe('M655 (c) an engine restart with the Deployment still rolled out', () =
     for (const e of J.observedSince) assert.ok(J.reconcileCalls.length > 0, `an observation after the restart (${show(e)}) follows a read of the cluster`);
     assert.equal(J.r.status, 201, `(b) POST …/relay after the restart opens when the read said openable (${J.r.text})`);
     assertVerdict(J.after, 'open', null, 'after the open');
+  });
+
+  test('(c) a read interrupted by the engine\'s own stop is never recorded as a cluster failure: the stored cluster read holds no failure, and the first read after the restart is openable', (t) => {
+    t.diagnostic(`held: ${show(J.held)}; stop at ${J.holdStopAt} took ${J.holdStopMs} ms; held fakes alive after the stop: ${J.heldAliveAfterStop}`);
+    t.diagnostic(`cluster_read failure before ${show(J.clusterReadBeforeHold?.failure ?? null)}, at the stop ${show(J.clusterReadAtStop?.failure ?? null)}, after the restart ${show(J.clusterReadAfterHold?.failure ?? null)}`);
+    diag(t, J.interrupted, 'first read after the interrupted stop');
+    assert.ok(J.held.length >= 1, 'the fixture is live: an observer read was held open by the fake');
+    assert.ok(J.held.every((h) => Date.parse(h.at) <= Date.parse(J.holdStopAt)), `each hold began before the stop (${show(J.held)})`);
+    assert.ok(J.holdStopMs < 20_000, `the stop did not wait out the held read (${J.holdStopMs} ms): the read was interrupted`);
+    assert.equal(J.clusterReadBeforeHold?.failure ?? null, null, 'no cluster failure stored before the hold');
+    assert.equal(J.clusterReadAtStop?.failure ?? null, null, `no cluster failure stored by the interrupted read (${show(J.clusterReadAtStop)})`);
+    assert.equal(J.clusterReadAfterHold?.failure ?? null, null, `none after the restart either (${show(J.clusterReadAfterHold)})`);
+    assertVerdict(J.interrupted, 'openable', null, 'the first read after the interrupted stop');
   });
 });
 

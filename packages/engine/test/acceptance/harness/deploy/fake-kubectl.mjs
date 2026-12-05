@@ -22,6 +22,10 @@
 //     client_version: what `kubectl version` says of the client (default
 //                  v1.36.6, the pinned kubectl's minor)
 //     namespaces: { <name>: <uid> }    (per cluster server: the same map)
+//     hold_get_ms: a `get` of deployments or pods (the observer's read)
+//                  answers only after this many ms, each hold recorded in
+//                  held.jsonl first (M655 (c): a read open across the
+//                  engine's stop; SEAM.md §593)
 //     rollout: "available" | "progressing" | "image_pull" | "deadline"
 //     apply_fails: null | "after_configmap" (the ConfigMap made, then the
 //                  connection lost) | "unreachable"
@@ -182,6 +186,12 @@ if (rest[0] === 'auth' && rest[1] === 'can-i') {
   }
   out('yes\n');
   process.exit(0);
+}
+
+// ---- a held read (M655 (c)) ----
+if (rest[0] === 'get' && /deployments|pods/.test(rest[1] ?? '') && Number(scenario.hold_get_ms) > 0) {
+  appendFileSync(join(DIR, 'held.jsonl'), `${JSON.stringify({ argv: rest.slice(0, 3), pid: process.pid, at: new Date().toISOString() })}\n`);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(scenario.hold_get_ms));
 }
 
 // ---- namespaces ----
