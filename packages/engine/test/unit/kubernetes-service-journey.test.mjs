@@ -171,6 +171,13 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   assert.deepEqual([er.serving.generation, er.serving.image_digest, er.serving.version], [1, good, 'v1']);
   assert.equal(er.preview.state, 'openable', JSON.stringify(er.preview));
   assert.equal(er.last_failure, null);
+  // R-K4: the current generation's verification, as recorded.
+  t.diagnostic(`verification: ${JSON.stringify(er.verification)}`);
+  assert.deepEqual([er.verification.generation, er.verification.outcome], [1, 'verified']);
+  assert.deepEqual(er.verification.identity, { expected_digest: good, running_digest: good, artifact_digest: artifact, version: 'v1', result: 'match', code: null });
+  assert.deepEqual(er.verification.behaviour, [['behaves', 'passed']]);
+  assert.match(er.verification.at, /^\d{4}-/);
+  assert.equal(er.verified_verification, null, 'the verified generation is the current one');
 
   // A second image of the candidate whose readiness never holds: the rollout times out.
   const bad = registry.put('ticket', { 'io.surety.artifact_digest': artifact, 'io.surety.version': 'v3-bad' }, 3);
@@ -241,4 +248,14 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   const after = JSON.parse(readFileSync(join(bin, 'state.json'), 'utf8')).objects.filter((o) => o.kind === 'Deployment').map((o) => o.name);
   assert.deepEqual(after.length, 1, `only g3 left: the failed g2 and the replaced g1 removed (${after.join(', ')})`);
   assert.equal(er.recovery.initiated_by, 'owner');
+
+  // After the teardown (R-K4 item 2): nothing serves, no recovery is offered, and the statement
+  // removes nothing the store no longer records.
+  assert.equal((await engine.post(`/v1/projects/${project}/environments/alpha/teardown`, {})).status, 202);
+  await tickUntil(engine, project, () => operationsOf(fx.home, project, 'teardown').find((o) => withStore(fx.home, (db) => db.prepare('SELECT "state" FROM "deploy_journal_state" WHERE "operation" = ?').get(o.id)?.state) === 'finalized'), { max: 20, what: 'the teardown finalized' });
+  er = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
+  t.diagnostic(`after teardown: ${JSON.stringify({ serving: er.serving, last_failure: er.last_failure, next_action: er.next_action, teardown: er.teardown })}`);
+  assert.equal(er.serving, null);
+  assert.equal(er.next_action, null);
+  assert.deepEqual(er.teardown.removes, []);
 });

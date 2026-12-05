@@ -3403,8 +3403,8 @@ export function kubernetesRestore(tx: Tx, args: { operation: string }): { restor
 function kubernetesFailedRelease(db: Db, environment: string): { operation: string; candidate: string | null; generation: number | null; code: string; reason: string | null } | null {
   const serving = servingGeneration(db, environment);
   const last = db
-    .prepare(`SELECT o."id", o."outcome_detail", json_extract(o."finalizer_inputs", '$.candidate') AS "candidate" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' ORDER BY o."seq" DESC LIMIT 1`)
-    .get(environment) as { id: string; outcome_detail: string | null; candidate: string | null } | undefined;
+    .prepare(`SELECT o."id", o."outcome_detail", json_extract(o."finalizer_inputs", '$.candidate') AS "candidate" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' AND o."seq" > ? ORDER BY o."seq" DESC LIMIT 1`)
+    .get(environment, lastTeardownSeq(db, environment)) as { id: string; outcome_detail: string | null; candidate: string | null } | undefined;
   if (!last) return null;
   const detail = parseJson<{ code?: string; reason?: string; generation?: number }>(last.outcome_detail);
   if (detail && (KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '') && (serving === null || (detail.generation ?? 0) > serving)) {
@@ -3424,15 +3424,25 @@ function kubernetesFailedRelease(db: Db, environment: string): { operation: stri
 // The objects of the environment's kubernetes generations whose rollout
 // failed after the generation that serves now (null: none serves), each with
 // its attempt.
+// The seq of the environment's latest finalized teardown (0: none): what a
+// release before it left was removed by it (the R-K4 review's item 2).
+function lastTeardownSeq(db: Db, environment: string): number {
+  const r = db
+    .prepare(`SELECT MAX(o."seq") AS "s" FROM "operations" o JOIN "deploy_journal_state" j ON j."operation" = o."id" WHERE o."kind" = 'teardown' AND json_extract(o."target", '$.environment') = ? AND j."state" = 'finalized'`)
+    .get(environment) as { s: number | null } | undefined;
+  return r?.s ?? 0;
+}
+
 function failedKubernetesGenerations(db: Db, environment: string): { resource: string; attempt: string }[] {
   const serving = servingGeneration(db, environment) ?? 0;
   const rows = db
     .prepare(
       `SELECT a."id" AS "attempt", a."deployment_generation" AS "g", i."create_units" FROM "operation_attempts" a JOIN "operations" o ON o."id" = a."operation" JOIN "attempt_intents" i ON i."attempt" = a."id"
        WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND json_extract(o."finalizer_inputs", '$.adapter') = 'kubernetes'
-         AND json_extract(o."outcome_detail", '$.code') IN ('rollout_timeout', 'image_pull_failed') AND a."deployment_generation" > ? ORDER BY a.rowid`,
+         AND json_extract(o."outcome_detail", '$.code') IN ('rollout_timeout', 'image_pull_failed') AND a."deployment_generation" > ?
+         AND o."seq" > ? ORDER BY a.rowid`,
     )
-    .all(environment, serving) as { attempt: string; g: number; create_units: string }[];
+    .all(environment, serving, lastTeardownSeq(db, environment)) as { attempt: string; g: number; create_units: string }[];
   return rows.flatMap((r) => (JSON.parse(r.create_units) as string[]).map((resource) => ({ resource, attempt: r.attempt })));
 }
 
@@ -4796,6 +4806,36 @@ function imageOfGeneration(db: Db, environment: string, generation: unknown): Im
   };
 }
 
+export const VERIFICATION_IDENTITY_RESULTS = ['match', 'differs', 'unread'] as const;
+
+// A generation's newest verification as recorded (R-K4): its outcome, the
+// identity facts the attempt and the round recorded (the expected image
+// digest the intent froze, the running digest and version the adapter read
+// once the generation was available, the artifact digest, the identity
+// read's result and code), the behaviour checks' results, and when. null
+// when no verification of that generation has been recorded.
+function verificationOfGeneration(db: Db, environment: string, generation: unknown): Record<string, unknown> | null {
+  if (typeof generation !== 'number') return null;
+  const v = db
+    .prepare('SELECT "operation", "attempt", "outcome", "artifact_digest", "identity_reads", "behavioral_results", "computed_at" FROM "deployment_verifications" WHERE "environment" = ? AND "deployment_generation" = ? ORDER BY rowid DESC LIMIT 1')
+    .get(environment, generation) as { operation: string; attempt: string; outcome: string; artifact_digest: string | null; identity_reads: string; behavioral_results: string; computed_at: string } | undefined;
+  if (!v) return null;
+  const op = getOp(db, v.operation);
+  const fi = op ? frozenOf(op).image : undefined;
+  const facts = parseJson<{ image_digest?: string | null; version?: string | null }>((db.prepare('SELECT "workload_facts" FROM "operation_attempts" WHERE "id" = ?').get(v.attempt) as { workload_facts: string | null } | undefined)?.workload_facts ?? null);
+  const reads = parseJson<{ match?: string; detail?: { code?: string } | null }[]>(v.identity_reads) ?? [];
+  const result = reads.some((x) => x.match === 'differs') ? 'differs' : reads.length > 0 && reads.every((x) => x.match === 'match') ? 'match' : 'unread';
+  const code = reads.find((x) => typeof x.detail?.code === 'string')?.detail?.code ?? null;
+  const behaviour = (parseJson<{ key?: string; state?: string }[]>(v.behavioral_results) ?? []).map((x) => [x.key ?? null, x.state ?? null]);
+  return {
+    generation,
+    outcome: v.outcome,
+    identity: { expected_digest: fi?.image_digest ?? null, running_digest: facts?.image_digest ?? null, artifact_digest: v.artifact_digest, version: facts?.version ?? null, result, code },
+    behaviour,
+    at: v.computed_at,
+  };
+}
+
 // What the environment read says of a kubernetes environment's release
 // (M656 (b), M660 (a), M661 (a)):
 // - `image`: the recorded image of the current generation and of the
@@ -4840,8 +4880,12 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
   // at the gate (CANDIDATE_SUPERSEDED), so it is not offered as the route;
   // the read says what serves and what would replace the failed release.
   const supersededBy = verified ? ((db.prepare('SELECT "superseded_by" FROM "candidates" WHERE "id" = ?').get(verified) as { superseded_by: string | null } | undefined)?.superseded_by ?? null) : null;
+  // Nothing serves (no `running`, e.g. after a teardown): no recovery is
+  // offered here; the readiness read names the next step.
   const next =
-    lastFailure && verified && supersededBy === null
+    servingGen === null
+      ? null
+      : lastFailure && verified && supersededBy === null
       ? {
           action: 'redeploy_verified_candidate',
           candidate: verified,
@@ -4863,7 +4907,13 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
           }
         : null;
   const recovery = db.prepare(`SELECT "id", "recovery" FROM "deployment_requests" WHERE "environment" = ? AND "recovery" IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(env.id) as { id: string; recovery: string } | undefined;
+  const current = verificationOfGeneration(db, env.id, env.current_generation);
+  const verifiedV = typeof lastVerified?.generation === 'number' && lastVerified.generation !== env.current_generation ? verificationOfGeneration(db, env.id, lastVerified.generation) : null;
   return {
+    // Driver ruling R-K4 (U79 (a)): the current generation's verification
+    // as recorded, and the verified generation's where it differs.
+    verification: current,
+    verified_verification: verifiedV,
     image: { current: imageOfGeneration(db, env.id, env.current_generation), verified: imageOfGeneration(db, env.id, lastVerified?.generation) },
     serving,
     last_failure: lastFailure,

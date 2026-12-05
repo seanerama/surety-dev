@@ -30,7 +30,7 @@ import { projectOptionSpecs } from '../config/project-policy.js';
 import { DEFAULT_MIGRATIONS_DIR } from '../paths.js';
 import { migrate } from '../store/migrate.js';
 import { FRESHNESS, NOW_STATES, PROVENANCE } from '../store/projections.js';
-import { PREVIEW_REASONS, PREVIEW_STATES, TEARDOWN_REMOVED_KINDS, TEARDOWN_SURVIVOR_KINDS } from '../store/transitions/deploy.js';
+import { PREVIEW_REASONS, PREVIEW_STATES, TEARDOWN_REMOVED_KINDS, TEARDOWN_SURVIVOR_KINDS, VERIFICATION_IDENTITY_RESULTS } from '../store/transitions/deploy.js';
 import { OBSERVED_CONDITIONS } from '../store/transitions/environments.js';
 import { EVENT_OWNERS, EVENT_TYPES } from '../store/transitions/event-types.js';
 import { FAILURE_CODES } from '../deploy/adapters/kubernetes.js';
@@ -320,6 +320,9 @@ const CODE_ENUMS: Record<string, readonly string[]> = {
   // `teardown` names (what it removes, what survives it).
   TeardownRemovedKind: TEARDOWN_REMOVED_KINDS,
   TeardownSurvivorKind: TEARDOWN_SURVIVOR_KINDS,
+  // Driver ruling R-K4: the identity result a kubernetes environment read's
+  // `verification` names.
+  VerificationIdentityResult: VERIFICATION_IDENTITY_RESULTS,
 };
 
 // ---- the document ---------------------------------------------------------------------------
