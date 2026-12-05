@@ -1196,6 +1196,27 @@
       "no_running_service",
       "redaction_unavailable",
       "relay_unavailable"
+    ],
+    "ClusterFailure": [
+      "cluster_unreachable",
+      "location_mismatch",
+      "forbidden",
+      "image_pull_failed",
+      "rollout_timeout",
+      "port_forward_failed",
+      "context_not_found",
+      "kubectl_version_skew",
+      "credential_missing",
+      "credential_unreadable",
+      "credential_expired",
+      "credential_rejected"
+    ],
+    "CredentialState": [
+      "ok",
+      "missing",
+      "unreadable",
+      "expired",
+      "rejected"
     ]
   },
   "tables": {

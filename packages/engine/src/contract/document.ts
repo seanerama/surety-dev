@@ -33,6 +33,8 @@ import { FRESHNESS, NOW_STATES, PROVENANCE } from '../store/projections.js';
 import { PREVIEW_REASONS, PREVIEW_STATES } from '../store/transitions/deploy.js';
 import { OBSERVED_CONDITIONS } from '../store/transitions/environments.js';
 import { EVENT_OWNERS, EVENT_TYPES } from '../store/transitions/event-types.js';
+import { FAILURE_CODES } from '../deploy/adapters/kubernetes.js';
+import { CREDENTIAL_STATES } from '../deploy/credential-state.js';
 import { LIFECYCLES } from '../store/transitions/lifecycle.js';
 import { KINDS, MANIFEST_KEYS } from '../store/transitions/queue.js';
 import { ROLE_OF } from '../store/transitions/runs.js';
@@ -305,6 +307,12 @@ const CODE_ENUMS: Record<string, readonly string[]> = {
   // Row M654 (DECISIONS item 73): the preview verdict's state and reason.
   PreviewState: PREVIEW_STATES,
   PreviewReason: PREVIEW_REASONS,
+  // The kubernetes adapter (the M7 plan §3c, §3n; COMPARISON §2): the
+  // failure class a cluster read records (environments.cluster_read
+  // failure.code, the refusal codes of its calls) and a deploy credential's
+  // state (the environment read's credential.state).
+  ClusterFailure: FAILURE_CODES,
+  CredentialState: CREDENTIAL_STATES,
 };
 
 // ---- the document ---------------------------------------------------------------------------
