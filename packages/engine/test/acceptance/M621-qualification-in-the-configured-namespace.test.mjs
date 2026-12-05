@@ -3,7 +3,7 @@
 // ("Prepare a separate qualification bootstrap procedure without broadening
 // the everyday deployment credential"); QUALIFICATION-BOOTSTRAP.md;
 // RECORD-k8s-followup.md (78d99dfb, 3e5f8d80, K3); CREDENTIAL-LIFETIME-AND-
-// ROTATION.md §7; contract/kubernetes.json; SEAM.md §§582, 586.
+// ROTATION.md §7; contract/kubernetes.json; SEAM.md §§583, 587.
 //
 // (a) POST /v1/adapters/kubernetes/qualify {location} with
 //     allow_qualification absent: 409 naming the owner's word;
@@ -137,7 +137,7 @@ describe('M621 qualification in the configured namespace', () => {
     assert.ok(applied.length >= 3, `the run created objects (${applied.length})`);
     // Labelled: the engine's generations managed-by surety; the run's own
     // stand-in for a foreign object (teardown's control) with the run's
-    // label, surety.dev/qualification=<the run> (SEAM.md §586).
+    // label, surety.dev/qualification=<the run> (SEAM.md §587).
     const run = J.res.body.qualification_run;
     for (const o of applied) {
       assert.equal(o.namespace, QNS, `${o.kind}/${o.name} in the qualification namespace`);

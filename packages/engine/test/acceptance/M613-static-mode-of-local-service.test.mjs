@@ -6,7 +6,8 @@
 // (a) `GET /v1/adapters/local_service` before and after the adapter's
 //     qualification: the runtime path and SHA-256 the engine itself runs,
 //     the modes `service` and `static`, the static server's digest, the
-//     qualification `none` then `current`; any other adapter 404;
+//     qualification `none` then `current`; an adapter the engine does not
+//     serve (`no_such_adapter`, and `scripted`) 404 (objection 225);
 // (b) `PUT …/config` with `mode: static` and no `start`: accepted with the
 //     defaults root `.` and entry `index.html`, the environment read saying
 //     `mode: static` and `static {entry, server_digest}`; with `start`:
@@ -47,7 +48,9 @@ describe('M613 (a) the adapter capability read, before and after the qualificati
     J.before = await fx.engine.get('/v1/adapters/local_service');
     J.qualification = await qualifyByFixture(fx.engine);
     J.after = await fx.engine.get('/v1/adapters/local_service');
-    J.other = await fx.engine.get('/v1/adapters/kubernetes');
+    // An adapter name no design defines and no engine serves (objection 225;
+    // SEAM.md §581): `kubernetes` is served where the kubernetes adapter is.
+    J.other = await fx.engine.get('/v1/adapters/no_such_adapter');
     J.scripted = await fx.engine.get('/v1/adapters/scripted');
   });
   after(() => shared.cleanup());
@@ -75,7 +78,7 @@ describe('M613 (a) the adapter capability read, before and after the qualificati
   });
 
   test('(a) another adapter is 404', () => {
-    assertRefused(J.other, 404, 'not_found', 'GET /v1/adapters/kubernetes');
+    assertRefused(J.other, 404, 'not_found', 'GET /v1/adapters/no_such_adapter');
     assertRefused(J.scripted, 404, 'not_found', 'GET /v1/adapters/scripted');
   });
 });

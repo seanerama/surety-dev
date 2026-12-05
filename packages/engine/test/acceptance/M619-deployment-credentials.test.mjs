@@ -6,8 +6,8 @@
 // or expired deployment credentials should block that location with an
 // actionable explanation, not stop the whole engine or disappear silently");
 // CREDENTIAL-LIFETIME-AND-ROTATION.md §§5, 6; RECORD-k8s-followup.md (the
-// 4b2d19bc and 5f67a8b5 addenda); contract/kubernetes.json; SEAM.md §§582,
-// 584.
+// 4b2d19bc and 5f67a8b5 addenda); contract/kubernetes.json; SEAM.md §§583,
+// 585.
 //
 // (a) POST /v1/setup/deploy-secrets {ref, path, format kubeconfig} for a
 //     0600 file: 200 {secret {ref, path, format, loaded, bytes, contexts,
@@ -30,7 +30,7 @@
 //     connection check and the read; the token itself never served.
 //
 // "Protected" is the amended row's: a regular 0600 (or 0400) file outside
-// the engine home (objection 228; SEAM.md §590).
+// the engine home (objection 228; SEAM.md §591).
 
 import assert from 'node:assert/strict';
 import { chmodSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

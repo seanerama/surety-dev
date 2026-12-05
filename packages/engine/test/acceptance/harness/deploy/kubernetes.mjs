@@ -1,6 +1,6 @@
 // Fixtures and reads for the static-site Kubernetes preview rows M617 to
 // M623 (the M7 plan §3c DRAFT 1; D4 §§2, 5, 7, 13; SHAPES.md (kubernetes);
-// SEAM.md §§582 to 584). Kernel lane: a harness engine, the scripted roles
+// SEAM.md §§583 to 585). Kernel lane: a harness engine, the scripted roles
 // and check boundary, and the REAL kubernetes adapter of the engine calling
 // the Verifier's fake kubectl (`fake-kubectl.mjs` beside this file), which
 // contacts no cluster and holds no credential. No kubectl of the host is

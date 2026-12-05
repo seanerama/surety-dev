@@ -1,7 +1,7 @@
 // The Verifier's copy of the Builder's fake kubectl (test/unit/fixtures/
 // kubernetes/fake-kubectl.mjs at build/kubernetes-adapter 6c1d1ecb), held
 // in the acceptance harness so the instrument rows M617 to M623 rely on is
-// the Verifier's (SEAM.md §582). Two additions, both records only: each
+// the Verifier's (SEAM.md §583). Two additions, both records only: each
 // call line also names the directory of the kubeconfig file it was given,
 // the HOME and KUBECONFIG of its environment; `servers.jsonl` names the
 // API server each call that resolved a context would reach; `applied.jsonl`

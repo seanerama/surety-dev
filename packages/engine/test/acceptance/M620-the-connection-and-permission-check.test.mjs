@@ -3,7 +3,7 @@
 // owner's rulings of 2026-10-29 (the scoped ServiceAccount as the everyday
 // credential; namespace listing disabled); RECORD-k8s-followup.md (the
 // least-privilege list, 3a473868's subresources, 5f67a8b5);
-// contract/kubernetes.json; SEAM.md §§582, 585.
+// contract/kubernetes.json; SEAM.md §§583, 586.
 //
 // (a) POST …/connection-check {} against a reachable cluster with the
 //     scoped credential: reachable, server and client versions, the skew,

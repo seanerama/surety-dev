@@ -1,7 +1,7 @@
 // M624, a static site on a disposable cluster, end to end (slice 52; sandbox
 // lane). The M7 plan §3c M624 (DRAFT 1); D4 §2.6, §13.2;
 // QUALIFICATION-BOOTSTRAP.md; RECORD-k8s-followup.md (the disposable-cluster
-// results of 5b630a5f); SEAM.md §§582, 589. Adapted from the Builder's
+// results of 5b630a5f); SEAM.md §§583, 590. Adapted from the Builder's
 // hand-run journey `test/unit/kubernetes-k3s-scoped.sandbox.mjs` (5b630a5f),
 // held here as the Verifier's own.
 //
