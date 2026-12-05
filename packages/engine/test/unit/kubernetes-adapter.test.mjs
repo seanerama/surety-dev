@@ -1182,3 +1182,36 @@ test('M662: a service-mode teardown deletes exactly the Deployment and the Servi
   for (const d of deletes) assert.match(JSON.parse(d.stdin).preconditions.uid, /^[0-9a-f-]{36}$/);
   assert.deepEqual(f.state().objects.map((o) => `${o.kind}/${o.name}`).sort(), ['ConfigMap/someone-elses', 'PersistentVolumeClaim/data-ticket-db-0', 'Secret/ticket-db', 'StatefulSet/ticket-db']);
 });
+
+// ---- an interrupted read is the engine's, never the cluster's (Verifier 1's M655 finding) ---------
+
+const { runKubectl } = await import(join(dist, 'invoke', 'kubectl.js'));
+
+test('a kubectl call its caller aborts (the engine stopping) is `aborted`, never a deadline; the adapter records no cluster failure for it', async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'k8s-abort-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const slow = join(dir, 'kubectl');
+  writeFileSync(slow, `#!${process.execPath}\nsetTimeout(() => {}, 30000);\n`);
+  chmodSync(slow, 0o755);
+  const ctl = new AbortController();
+  const pending = runKubectl(slow, ['get', 'pods'], { home: dir, timeoutMs: 20_000, outputBytes: 65536, signal: ctl.signal });
+  setTimeout(() => ctl.abort(), 200);
+  const r = await pending;
+  assert.equal(r.ok, false);
+  assert.notEqual(r.failure, 'deadline', JSON.stringify(r));
+  assert.ok(['aborted', 'unavailable'].includes(r.failure), JSON.stringify(r));
+  const before = await runKubectl(slow, ['get', 'pods'], { home: dir, timeoutMs: 20_000, outputBytes: 65536, signal: AbortSignal.abort() });
+  assert.equal(before.failure, 'aborted');
+  // A real deadline is still one (the cluster did not answer in time).
+  const late = await runKubectl(slow, ['get', 'pods'], { home: dir, timeoutMs: 100, outputBytes: 65536 });
+  assert.equal(late.failure, 'deadline');
+  // Through the adapter: an observer read aborted at the stop records nothing.
+  const f = fixture(t);
+  assert.equal((await f.k.deploy(f.cap(1), ac())).result, 'issued');
+  const call = await f.k.kubectl(f.loc, ['get', 'pods'], { signal: AbortSignal.abort() });
+  assert.deepEqual([call.ok, call.failure, call.code], [false, 'aborted', null]);
+  const recorded = f.engineCalls.length;
+  await assert.rejects(f.k.status({ environment: ENV, project: 'proj_x' }, [{ target: 'app', unit: objectsOf(ENV, 1)[0], generation: 1, digest: f.digest, instance: null }], AbortSignal.abort()));
+  const failures = f.engineCalls.slice(recorded).filter((x) => x.name === 'deploy.cluster_read' && x.args.failure !== null);
+  assert.deepEqual(failures, [], 'no cluster failure recorded for an interrupted read');
+});

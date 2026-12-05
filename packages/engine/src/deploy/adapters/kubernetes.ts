@@ -132,6 +132,9 @@ export interface Failure {
   // context_not_found: the kubeconfig's context names (names only, never a
   // cluster's or a user's data); null when they could not be read.
   contexts?: string[] | null;
+  // The read was interrupted by its caller (the engine stopping, an effect's
+  // own deadline): no answer of the cluster, so never recorded as its failure.
+  interrupted?: boolean;
 }
 
 // kubectl's supported version skew against its server: one minor version
@@ -196,7 +199,7 @@ export const CONTEXT_MISSING = /cannot locate context|context was not found for 
 
 const firstLine = (s: string): string => s.trim().split('\n')[0]?.slice(0, 300) ?? '';
 
-type Call = { ok: true; stdout: string; stderr: string } | { ok: false; failure: 'unavailable' | 'deadline' | 'output_exceeded'; code: FailureCode | 'not_found' | null; detail: string; contexts?: string[] | null };
+type Call = { ok: true; stdout: string; stderr: string } | { ok: false; failure: 'unavailable' | 'deadline' | 'output_exceeded' | 'aborted'; code: FailureCode | 'not_found' | null; detail: string; contexts?: string[] | null };
 
 interface TargetInfo {
   environment: string;
@@ -509,6 +512,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
   async versions(l: Located, signal?: AbortSignal): Promise<{ client: string | null; server: string } | Failure> {
     const v = await this.json(l, ['version'], { namespaced: false, signal });
     if ('failed' in v) {
+      if (v.failed.failure === 'aborted') return { code: 'cluster_unreachable', reason: v.failed.detail, interrupted: true };
       if (v.failed.code === 'context_not_found') return { code: 'context_not_found', reason: v.failed.detail, contexts: v.failed.contexts ?? null };
       if (v.failed.code !== null && v.failed.code.startsWith('credential_')) return { code: v.failed.code as FailureCode, reason: v.failed.detail, action: credentialState(this.rt.home, l.loc.kubeconfig).action };
       return { code: 'cluster_unreachable', reason: v.failed.detail };
@@ -626,6 +630,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
     if (ctx !== null) return ctx;
     const v = await this.kubectl(l, ['config', 'view', '--minify', '--raw', '-o', `jsonpath=${CLUSTER_TEMPLATE}`], { namespaced: false, signal });
     if (!v.ok) {
+      if (v.failure === 'aborted') return { code: 'cluster_unreachable', reason: v.detail, interrupted: true };
       if (v.failure === 'unavailable' && v.code === null && /context|does not exist|not found/i.test(v.detail)) return { code: 'unbindable', reason: `the kubeconfig names no context ${JSON.stringify(l.loc.context)} (${v.detail})` };
       return { code: 'unbindable', reason: v.detail };
     }
@@ -640,6 +645,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
     }
     const u = await this.kubectl(l, ['get', 'namespace', 'kube-system', '-o', 'jsonpath={.metadata.uid}'], { namespaced: false, signal });
     if (!u.ok) {
+      if (u.failure === 'aborted') return { code: 'cluster_unreachable', reason: u.detail, interrupted: true };
       if (u.code === 'forbidden') return { code: 'forbidden', reason: `reading the kube-system namespace (the cluster's identity) was refused: ${u.detail}` };
       if (u.code !== null && u.code.startsWith('credential_')) return { code: u.code as FailureCode, reason: u.detail, action: credentialState(this.rt.home, l.loc.kubeconfig).action };
       return { code: 'cluster_unreachable', reason: `the cluster at ${server} was not reached: ${u.detail}` };
@@ -665,6 +671,8 @@ export class KubernetesAdapter implements DeploymentAdapter {
   }
 
   private async record(env: string, x: { status?: RolloutStatus | null; failure: Failure | null; operation?: string }): Promise<void> {
+    // An interrupted read is the engine's own, never the cluster's answer.
+    if (x.failure?.interrupted === true) return;
     const failure = x.failure ? { code: x.failure.code, reason: x.failure.reason, at: new Date().toISOString(), ...(x.operation ? { operation: x.operation } : {}) } : null;
     await this.rt.engine('deploy.cluster_read', { environment: env, ...(x.status !== undefined ? { status: x.status } : {}), failure }).catch((err) => log('kubernetes read', err, { environment: env }));
   }

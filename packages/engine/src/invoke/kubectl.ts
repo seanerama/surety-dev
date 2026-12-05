@@ -20,7 +20,10 @@ import { type ChildProcess, spawn } from 'node:child_process';
 
 const SYSTEM_DIRS = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
 
-export type KubectlFailure = 'unavailable' | 'deadline' | 'output_exceeded';
+// `aborted`: the caller's signal ended the call (the engine stopping, an
+// effect's own deadline): the engine's interruption, never the cluster's
+// answer, so never read as cluster_unreachable.
+export type KubectlFailure = 'unavailable' | 'deadline' | 'output_exceeded' | 'aborted';
 export type KubectlResult = { ok: true; code: number; stdout: string; stderr: string } | { ok: false; failure: KubectlFailure; detail: string };
 
 export const kubectlEnv = (home: string): Record<string, string> => ({ PATH: SYSTEM_DIRS.join(':'), LANG: 'C.UTF-8', HOME: home });
@@ -32,7 +35,7 @@ export function runKubectl(
   opts: { home: string; timeoutMs: number; outputBytes: number; signal?: AbortSignal | undefined; input?: string | Buffer },
 ): Promise<KubectlResult> {
   if (!path.startsWith('/')) return Promise.resolve({ ok: false, failure: 'unavailable', detail: 'kubectl is not named by an absolute path' });
-  if (opts.signal?.aborted) return Promise.resolve({ ok: false, failure: 'deadline', detail: 'the call passed its deadline before it started' });
+  if (opts.signal?.aborted) return Promise.resolve({ ok: false, failure: 'aborted', detail: 'the call was interrupted before it started' });
   return new Promise((resolve) => {
     const ctl = new AbortController();
     const abort = () => ctl.abort();
@@ -82,7 +85,7 @@ export function runKubectl(
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', abort);
-      if (why !== null || opts.signal?.aborted) return resolve({ ok: false, failure: why ?? 'deadline', detail: `kubectl ${args.find((a) => !a.startsWith('-')) ?? ''}: ${why ?? 'deadline'}` });
+      if (why !== null || opts.signal?.aborted) return resolve({ ok: false, failure: why ?? 'aborted', detail: `kubectl ${args.find((a) => !a.startsWith('-')) ?? ''}: ${why ?? 'interrupted by its caller'}` });
       resolve({ ok: true, code: code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
     });
   });
