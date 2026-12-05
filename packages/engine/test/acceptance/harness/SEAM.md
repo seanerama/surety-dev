@@ -8821,3 +8821,24 @@ R-K1 (the driver, on the Builder's objection 245): amend M617 (a), M620 (a) and 
   - The table's events are held both ways over `deploy.credential_*` and `deploy.image_*`.
   - Each of the table's `enums` equals the contract's exactly.
   - Columns are held one way: each listed column must be declared.
+
+## 593. Row M655: the Kubernetes preview verdict is M654's (the M7 plan §3n M655; COMPARISON §3; the Builder's `build/k8s-stateful-app` 0915f567 and 3785bc71; the Verifier, on `verify/k8s-stateful-app`)
+
+- **The fixture.** It is a rapid prototype, built as `harness/prototype.mjs` builds M654's. The brief's environment `alpha` is a Kubernetes location in static mode on the Verifier's fake kubectl (§583).
+  - Stage 1's scripted Builder writes `index.html` beside `server.mjs`, with no `package.json`, so the output is `static_site`.
+  - The kubeconfig is registered by its file (`POST /v1/setup/deploy-secrets`), so it survives a restart without a start flag.
+  - The observer runs on cadence 10 s with `identity_observation_every` 1, set through the owner's policy route, as in M620 and M622.
+  - The relay is the fake's port-forward, bound on 127.0.0.1. It opens on the kernel lane, unlike M654's scripted target, which has no service host.
+- **The forms.** Each step reads the environment read, GET …/environments' row, the project read's row, the iteration read's `alpha.preview` and the iteration list read's `alpha.preview`. All must be one object.
+- **(b) POST …/relay.** It is sent only where a read just served the verdict. A 201 is followed by the `open` read and then DELETE.
+- **(4) A stored credential failure.**
+  - The fake answers 401 (`unauthorized`), and the connection check records `credential.state rejected`.
+  - With the cluster accepting again but the file not re-registered, the verdict stays `relay_unavailable`. The stored rejection is cleared by the credential's own action, re-registration (M619 (c)), not by the cluster.
+- **(5) A stored cluster failure.**
+  - The engine's own cluster read (the observer) stores `cluster_unreachable`, and the verdict reads `relay_unavailable`. Its `reason_text` names the failure.
+  - Right after the owner's connection check finds the cluster unreachable, and before any tick, the verdict is still `openable`. That moment is recorded, not asserted, because the row names a stored failure and the connection check is not one.
+- **(c) The restart.** The engine is stopped through its handle and started with the fixture's HOME. Two reads are asserted:
+  - The first read, with no tick, is `openable` with `current_state` following the pre-restart observation (M654 (c) under `openable`). No `environment.observed` is recorded between `engine.started` and that read.
+  - After the first reconcile (the observer's read, through the fake) it is still `openable`. No write is made, and the fake holds the same objects.
+- **(d) The enums.** The test asserts the exported and committed `PreviewState` and `PreviewReason` (M654's four reasons, nothing added), and that every served state and reason is a member. The console's Open (U80) is the console's row.
+- **Observed once, not reproduced.** In one run (on 3785bc71, before the stop window was recorded), the first read after the restart served `relay_unavailable` with "the cluster's last read failed cluster_unreachable (kubectl get: deadline, …)". The failure was stamped just before the restart. The likely cause is an observer read cut short by the engine's own stop, recorded as the cluster unreachable. That is unconfirmed: the stop window and the calls during the stop are now recorded as a diagnostic, and the next runs read none.
