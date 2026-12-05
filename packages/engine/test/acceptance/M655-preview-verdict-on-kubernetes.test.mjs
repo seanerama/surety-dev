@@ -55,7 +55,7 @@ import { foreignConfigMap, freePort, kubeContent, kubeFixture, kubeconfigYaml, r
 import { sharedFixture } from './harness/gates.mjs';
 import { eventsOfType } from './harness/journal.mjs';
 import { tick } from './harness/runs.mjs';
-import { CHECK_KINDS, SERVER as APP_SERVER, answerOpen, builderScript, defaultScripts, iterationRead, iterationsRead, projectRead, pump, result, statusIs, toBrief, usage, write } from './harness/prototype.mjs';
+import { CHECK_KINDS, SERVER as APP_SERVER, answerOpen, ownerPolicy, builderScript, defaultScripts, iterationRead, iterationsRead, projectRead, pump, result, statusIs, toBrief, usage, write } from './harness/prototype.mjs';
 
 const show = (v) => JSON.stringify(v)?.slice(0, 3000);
 const PAGE = '<!doctype html>\n<html><head><title>tasks</title></head><body><h1>Tasks</h1></body></html>\n';
@@ -158,6 +158,8 @@ describe('M655 (a), (b) the Kubernetes preview verdict at each step: every form 
     const k = await k8sPrototype(shared.context, 'M655 verdict');
     Object.assign(J, k);
     const { fx, kube, p, it } = k;
+    // The observer on a short cadence (as M620, M622): the engine's own cluster reads.
+    J.policy = await ownerPolicy(fx, p, { observation_cadence: 10, identity_observation_every: 1 }, 'the observation cadence');
     // (0) configured, no generation deployed.
     J.m0 = await moment(fx, p, it, { iteration: false });
     J.r0 = await relayPost(fx, p);
@@ -179,17 +181,32 @@ describe('M655 (a), (b) the Kubernetes preview verdict at each step: every form 
     J.check4 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
     J.m4 = await moment(fx, p, it);
     J.r4 = await relayPost(fx, p);
+    // Recovered as the credential's action says: the file registered again (the cluster accepting it again).
     kube.setCluster({ unauthorized: false });
+    J.m4still = await moment(fx, p, it);
+    J.reRegistered = await registerKubeconfig(fx, REF, J.file);
     J.check4ok = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
     J.m4ok = await moment(fx, p, it);
-    // (5) a stored connection failure: the cluster unreachable.
+    // (5) a stored connection failure: the cluster unreachable. The owner's
+    // connection check says so at once (what the verdict then says is
+    // recorded, not asserted: the row names a stored failure); the engine's
+    // own cluster read (the observer, cadence 10 s) stores it.
     kube.setCluster({ reachable: false });
     J.check5 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
-    J.m5 = await moment(fx, p, it);
+    J.m5check = await moment(fx, p, it);
+    for (let i = 0; i < 40 && J.m5?.env.preview?.state !== 'not_openable'; i++) {
+      await sleep(700);
+      await tick(fx.engine, p);
+      J.m5 = await moment(fx, p, it);
+    }
     J.r5 = await relayPost(fx, p);
     kube.setCluster({ reachable: true });
     J.check5ok = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
-    J.m5ok = await moment(fx, p, it);
+    for (let i = 0; i < 40 && J.m5ok?.env.preview?.state !== 'openable'; i++) {
+      await sleep(700);
+      await tick(fx.engine, p);
+      J.m5ok = await moment(fx, p, it);
+    }
     // (6) a teardown asked for, no tick asked for since.
     J.asked = await teardown(fx.engine, p, 'alpha');
     J.m6 = await moment(fx, p, it);
@@ -236,26 +253,30 @@ describe('M655 (a), (b) the Kubernetes preview verdict at each step: every form 
     assert.equal(J.r3.status, 201, `(b) POST …/relay opens when the read said openable (${J.r3.text})`);
   });
 
-  test('(4) the deploy credential rejected (a stored connection failure): not_openable relay_unavailable on every form, the engine\'s sentence; POST 409 relay_unavailable; a successful check makes it openable again', (t) => {
+  test('(4) the deploy credential rejected (a stored connection failure): not_openable relay_unavailable on every form, the engine\'s sentence; POST 409 relay_unavailable; re-registered as its action says, openable again', (t) => {
     diag(t, J.m4, '(4)');
     assert.equal(J.check4.body?.credential?.state, 'rejected', `the fixture is live: the connection check records the credential rejected (${show(J.check4.body)})`);
     assert.equal(J.m4.env.credential?.state, 'rejected', `the environment read's credential (${show(J.m4.env.credential)})`);
     assertVerdict(J.m4, 'not_openable', 'relay_unavailable', '(4)');
     assertNotFromObservation(J.m4, '(4)');
     assertRelayRefused(J.r4, 'relay_unavailable', '(4)');
+    diag(t, J.m4still, '(4) the cluster accepting again, before the re-registration');
+    assertVerdict(J.m4still, 'not_openable', 'relay_unavailable', '(4) the stored rejection, before the re-registration');
     diag(t, J.m4ok, '(4) restored');
-    assert.equal(J.check4ok.body?.failure ?? null, null, `the fixture is live: the cluster accepts the credential again (${show(J.check4ok.body?.failure)})`);
+    assert.deepEqual([J.check4ok.status, J.check4ok.body?.failure], [200, null], `the fixture is live: after the re-registration the check passes (${J.check4ok.status} ${show(J.check4ok.body?.failure ?? J.check4ok.body)})`);
     assertVerdict(J.m4ok, 'openable', null, '(4) restored');
   });
 
-  test('(5) the cluster unreachable (a stored connection failure): not_openable relay_unavailable on every form; POST 409 relay_unavailable; reachable again, openable', (t) => {
+  test('(5) the cluster unreachable (a stored connection failure, the engine\'s own read): not_openable relay_unavailable on every form; POST 409 relay_unavailable; reachable again, openable', (t) => {
+    diag(t, J.m5check, '(5) right after the connection check, before any tick (recorded, not asserted)');
     diag(t, J.m5, '(5)');
-    assert.equal(J.check5.body?.failure?.code, 'cluster_unreachable', `the fixture is live (${show(J.check5.body)})`);
+    assert.deepEqual([J.check5.status, J.check5.body?.failure?.code], [200, 'cluster_unreachable'], `the fixture is live (${J.check5.status} ${show(J.check5.body)})`);
     assertVerdict(J.m5, 'not_openable', 'relay_unavailable', '(5)');
     assertNotFromObservation(J.m5, '(5)');
     assertRelayRefused(J.r5, 'relay_unavailable', '(5)');
     diag(t, J.m5ok, '(5) restored');
-    assert.equal(J.check5ok.body?.failure ?? null, null, `the fixture is live: reachable again (${show(J.check5ok.body?.failure)})`);
+    assert.deepEqual([J.check5ok.status, J.check5ok.body?.failure], [200, null], `the fixture is live: reachable again, the check passes (${J.check5ok.status} ${show(J.check5ok.body?.failure ?? J.check5ok.body)})`);
+    assert.ok(/unreachable|deadline/.test(J.m5.env.preview.reason_text ?? ''), `(5): the engine's sentence names the stored failure (${J.m5.env.preview.reason_text})`);
     assertVerdict(J.m5ok, 'openable', null, '(5) restored');
   });
 
@@ -283,20 +304,35 @@ describe('M655 (c) an engine restart with the Deployment still rolled out', () =
     Object.assign(J, k);
     const { fx, kube, p, it } = k;
     await pump(fx, p, statusIs(fx, p, it, 'alpha_ready'), { answer: CHECK_KINDS, max: 120, what: 'alpha_ready on the Kubernetes location' });
+    // The observer on a short cadence (as M620, M622), so the cluster is read
+    // at the Alpha and, after the restart, at the first reconcile.
+    await ownerPolicy(fx, p, { observation_cadence: 10, identity_observation_every: 1 }, 'the observation cadence');
+    J.observedBefore = null;
+    for (let i = 0; i < 60 && J.observedBefore?.condition !== 'healthy'; i++) {
+      await sleep(700);
+      await tick(fx.engine, p);
+      J.observedBefore = (await environmentRead(fx.engine, p, 'alpha')).observed;
+    }
     J.before = await moment(fx, p, it);
     J.objectsBefore = kube.objects();
+    J.callsBeforeStop = kube.calls().length;
+    J.stopAt = new Date().toISOString();
     await fx.engine.stop();
+    J.stoppedAt = new Date().toISOString();
     J.callsAtStop = kube.calls().length;
+    J.callsDuringStop = kube.calls().slice(J.callsBeforeStop);
     await fx.start({ env: { HOME: fx.userHome } });
     J.started = eventsOfType(fx.home, 'engine.started').at(-1);
     // The first read after the restart, no tick asked for.
     J.first = await moment(fx, p, it);
     J.observedAtFirst = eventsOfType(fx.home, 'environment.observed', J.started?.seq ?? 0).filter((e) => e.subject?.environment === J.env.id);
-    // The first reconcile: ticks until the engine has read the cluster since the restart (the fake answering).
-    for (let i = 0; i < 20; i++) {
+    // The first reconcile: ticks until the engine has read the cluster since
+    // the restart (the fake answering) and recorded what it read.
+    for (let i = 0; i < 40; i++) {
+      await sleep(700);
       await tick(fx.engine, p);
-      if (kube.calls().slice(J.callsAtStop).some((c) => verbOf(c) === 'get')) break;
-      await sleep(500);
+      const read = kube.calls().slice(J.callsAtStop).some((c) => verbOf(c) === 'get');
+      if (read && eventsOfType(fx.home, 'environment.observed', J.started?.seq ?? 0).some((e) => e.subject?.environment === J.env.id)) break;
     }
     J.reconcileCalls = kube.calls().slice(J.callsAtStop);
     J.reconciled = await moment(fx, p, it);
@@ -309,13 +345,15 @@ describe('M655 (c) an engine restart with the Deployment still rolled out', () =
   });
   after(() => shared.cleanup());
 
-  test('(c) before the restart: openable at the Alpha (the fixture)', (t) => {
+  test('(c) before the restart: openable at the Alpha, observed healthy (the fixture)', (t) => {
     diag(t, J.before, 'before');
+    assert.equal(J.observedBefore?.condition, 'healthy', `the fixture is live: the cluster observed healthy before the restart (${show(J.observedBefore)})`);
     assertVerdict(J.before, 'openable', null, 'before the restart');
   });
 
   test('(c) the first read after the restart: openable on every form; no observation invented; current_state as M654 (c)', (t) => {
     diag(t, J.first, 'first read');
+    t.diagnostic(`stop: ${J.stopAt} to ${J.stoppedAt}; calls during the stop: ${show(J.callsDuringStop.map((c) => c.argv.filter((a) => !a.startsWith('--')).slice(0, 3).join(' ')))}`);
     assert.ok(J.started, 'engine.started of the new incarnation');
     assert.deepEqual(J.observedAtFirst, [], `no environment.observed between engine.started and the first read (${show(J.observedAtFirst)})`);
     assertVerdict(J.first, 'openable', null, 'the first read after the restart');
@@ -326,6 +364,7 @@ describe('M655 (c) an engine restart with the Deployment still rolled out', () =
     diag(t, J.reconciled, 'reconciled');
     t.diagnostic(`calls since the restart: ${show(J.reconcileCalls.map((c) => c.argv.filter((a) => !a.startsWith('--')).slice(0, 3).join(' ')))}`);
     assert.ok(J.reconcileCalls.some((c) => verbOf(c) === 'get'), 'the fixture is live: the engine read the cluster after the restart');
+    assert.ok(J.observedSince.length >= 1, `the fixture is live: the first reconcile recorded what it read (${show(J.observedSince)})`);
     assert.deepEqual(J.writes.map((c) => c.argv.join(' ')), [], 'the reconcile wrote nothing to the cluster');
     assert.deepEqual(J.objectsAfter, J.objectsBefore, 'the cluster holds the same objects');
     assertVerdict(J.reconciled, 'openable', null, 'after the first reconcile');
