@@ -8798,3 +8798,26 @@ The rest of the kubernetes slice's contract changes need no Verifier table:
   - No operation, authorization or attempt intent is created (counted before and after the request and three ticks).
   This supersedes §584's "accepted, its effect never issued".
 - **New case:** a cluster read that fails at the request (the cluster unreachable) refuses nothing there. The request is 201, its effect is never issued, and nothing is written. The effect's own binding read decides.
+
+## 592. One adapter with the service mode: the kubernetes table after objection 245 (rows M617 (a), M620 (a), M73; the M7 plan §3n M656 (a), (b), M658 (b); the driver's ruling R-K1 of 2026-12-05; the Builder's `build/k8s-stateful-app` 8ed00502; the Verifier, on `verify/k8s-stateful-app`)
+
+R-K1 (the driver, on the Builder's objection 245): amend M617 (a), M620 (a) and `contract/kubernetes.json` for the service mode, one adapter, one qualification. Applied as follows.
+
+- **`contract/kubernetes.json`:**
+  - `modes` `["static", "service"]`.
+  - `outputs` `[{node_service, hosted true}, {static_site, hosted true, downloadable true}]`. The ruling says "node_service hosted". The node_service entry carries no `downloadable` key, which follows the engine's shape where the ruling is silent.
+  - `connection_check_keys` gains `data_verbs`.
+  - `data_verb_keys` `{allowed, namespace, resource, verb}`, and `data_verbs` lists the nine: create, patch and delete on secrets, persistentvolumeclaims and statefulsets.apps (M658 (b)).
+  - `events` gains `deploy.image_recorded`.
+  - `columns` gains `kubernetes_image_records` (M656 (a)'s record keys), `operation_attempts.workload_facts` and `deployment_requests.recovery`.
+  - `enums`: `ClusterFailure` (= `failure_codes`, from the rows), `CredentialState` (= `credential_states`, M619 (c) plus `ok`) and `ImageIdentitySource` `[image_label, runtime_identity]`. No row names the last one's values; M656 (a) names the two sources ("its `/__surety/identity` or its recorded label").
+- **M617 (a):** `modes` and `outputs` are read from the table. `deferred` still names image build and image publish. The label is unchanged (its relabel is the owner's decision).
+- **M620 (a):**
+  - The answer's keys include `data_verbs`.
+  - A new case: exactly the nine data verbs, in the location's namespace, each `allowed false`, none in `permissions`. The check's `failure` stays null. No kubectl call writes a Secret, PVC or StatefulSet.
+  - The former "no secrets asked" assertion becomes: of a data resource only a data verb is asked, and nothing is watched.
+- **The fake kubectl:** the scoped ServiceAccount never holds the nine data verbs (QUALIFICATION-BOOTSTRAP.md). `can-i` answers no for them, and a write of one is Forbidden, whatever a scenario's `denied` says.
+- **M73:**
+  - The table's events are held both ways over `deploy.credential_*` and `deploy.image_*`.
+  - Each of the table's `enums` equals the contract's exactly.
+  - Columns are held one way: each listed column must be declared.

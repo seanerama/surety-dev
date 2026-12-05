@@ -2,12 +2,14 @@
 // (DRAFT 1); D4 §2.1, §13.1; the owner's rulings of 2026-10-29 (the label;
 // namespace listing disabled; pin a compatible kubectl); SHAPES.md
 // (kubernetes) §§1, 6 and RECORD-k8s-followup.md (K2, the 5f67a8b5
-// addendum); contract/kubernetes.json; SEAM.md §§583, 584.
+// addendum); contract/kubernetes.json; SEAM.md §§583, 584, 592.
 //
 // (a) GET /v1/adapters/kubernetes: label, description, deferred, credential
 //     naming the scoped ServiceAccount the bootstrap creates (surety-deployer)
 //     and the register route (amended for objection 227), image_path, access_methods,
-//     artifact_max_bytes, modes static only, outputs, qualification;
+//     artifact_max_bytes, modes static and service, outputs node_service
+//     hosted and static_site hosted and downloadable (objection 245, the
+//     driver's ruling R-K1; SEAM.md §592), qualification;
 //     namespaces never listed (the adapter read; the connection check:
 //     null with the sentence; no call lists them or asks to);
 // (b) kubectl_candidates [{path, sha256, version, source}], each version
@@ -84,7 +86,7 @@ describe('M617 the kubernetes adapter read', () => {
     assert.match(sa.statement, /POST \/v1\/setup\/deploy-secrets/, 'the statement names the register route');
   });
 
-  test('(a) the image path, access, the artifact bound, static mode only, the outputs and the qualification state', () => {
+  test('(a) the image path, access, the artifact bound, modes static and service, the outputs (node_service hosted; static_site hosted and downloadable) and the qualification state', () => {
     const r = J.read.body;
     assert.equal(r.image_path, KUBERNETES.image_path);
     assert.deepEqual(r.access_methods, KUBERNETES.access_methods);
