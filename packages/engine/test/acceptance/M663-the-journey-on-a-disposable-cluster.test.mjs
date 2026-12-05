@@ -15,7 +15,9 @@
 //     history); upgrade to v2 (M659 (a)-(c)); v3-bad and the owner's route
 //     (M660 (a)-(c); the superseded case as DECISIONS item 74 rules today);
 //     restart and clean up (M661, M662);
-// (b) M624 rerun on the same cluster as the static regression control;
+// (b) M624 rerun on the same cluster as the static regression control
+//     (harness/deploy/k8s-static-journey.mjs runStaticSiteJourney, after the
+//     fixture data is disposed of);
 // (c) the cluster and the registry removed (by exact name, in t.after);
 //     the evidence lists what worked, what the operator did (image build
 //     and publish, the database fixture, the bootstrap) and that nothing
@@ -51,6 +53,7 @@ import { changePolicy } from './harness/journal.mjs';
 import { sandboxEngine } from './harness/sandbox/lane.mjs';
 import { withStore } from './harness/store.mjs';
 import { REGISTRY_ALIAS, buildAndPush, removeAll, startRegistry } from './harness/deploy/ticket/build.mjs';
+import { runStaticSiteJourney } from './harness/deploy/k8s-static-journey.mjs';
 import { TICKET_PACKAGE, ticketServer } from './harness/deploy/ticket/server-source.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -523,14 +526,22 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
   const disposed = kc('-n', NS, 'delete', 'statefulset/ticket-db', 'service/ticket-db', 'secret/ticket-db', 'persistentvolumeclaim/data-ticket-db-0', '--wait=false');
   steps.disposal = { by: 'operator (the admin kubeconfig)', exit: disposed.status, out: disposed.stdout.trim().split('\n') };
   log('fixture data disposed of', steps.disposal);
+
+  // (b) M624 on the same cluster, the static regression control: the first Verifier's journey
+  // (harness/deploy/k8s-static-journey.mjs, SEAM.md §594) with the engine of this journey, the
+  // scoped kubeconfig its bootstrap wrote (registered again under a ref of its own), the same
+  // namespaces. Its teardown asserts the namespace holds only its foreign ConfigMap after, so the
+  // operator's own foreign ConfigMap is removed first and the database's pod awaited gone.
+  const s0 = Date.now();
+  kc('-n', NS, 'delete', 'configmap', 'someone-elses');
+  for (let i = 0; i < 120 && kc('-n', NS, 'get', 'configmaps,deployments.apps,replicasets.apps,services,pods', '-o', 'name').stdout.trim().split('\n').filter((n) => n !== '' && !n.endsWith('kube-root-ca.crt')).length > 0; i++) await sleep(1000);
+  steps.static_control = { started: at(), namespace_before: kc('-n', NS, 'get', 'configmaps,deployments.apps,replicasets.apps,services,pods,persistentvolumeclaims', '-o', 'name').stdout.trim().split('\n') };
+  const staticLocation = { name: `${TAG}-static`, kubeconfig: `deploy/${TAG}_static`, context: SURETY_CONTEXT, namespace: NS, qualification_namespace: QUAL };
+  const facts = await runStaticSiteJourney({ fx, kubectl: KUBECTL, scoped: out, ref: `deploy/${TAG}_static`, suretyContext: SURETY_CONTEXT, location: staticLocation, images: IMAGES, kc, preview: NS, qualification: QUAL, log: (...a) => log('M624 control:', ...a) });
+  steps.static_control = { ...steps.static_control, duration: `${Math.round((Date.now() - s0) / 1000)} s`, facts };
+  log('M624 control on the same cluster', steps.static_control);
+  assert.equal(facts.serving_verified, true, '(b) the static control: serving_verified');
   steps.duration = at();
   log('done');
 });
 
-test('M663 (b) M624 rerun on the same cluster as the static regression control', () => {
-  assert.equal(process.env[GATE], '1', `M663 runs only with ${GATE}=1. It was not run: this is a failure, not a pass.`);
-  // The port of M624 (slice 52, the first Verifier's file) creates and removes its own
-  // cluster inside its one test and exports no step this file could run against
-  // the journey's cluster; it is not run here. A failure, never a pass.
-  assert.fail('(b) not run: M624\'s static journey is not callable on this cluster (its logic is inside its own test); see the report for the harness change it needs');
-});
