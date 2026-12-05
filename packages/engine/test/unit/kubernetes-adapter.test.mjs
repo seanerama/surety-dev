@@ -1133,6 +1133,10 @@ test('M659 (a), M660 (a): g2 replaces g1 make-before-break; g3 failing its rollo
   assert.equal((await f.k.deploy(f.scap(1), ac())).result, 'issued');
   const prior1 = objectsOf(ENV, 1, 'service').map((unit) => ({ unit, instance: null }));
   assert.equal((await f.k.deploy(f.scap(2, { prior: prior1 }), ac())).result, 'issued');
+  // Service mode keeps g1 until g2 is verified (the Release Operator's settle removes it, M657 (c)).
+  assert.deepEqual(f.state().objects.map((o) => o.name).sort(), [objectBase(ENV, 1), objectBase(ENV, 1), objectBase(ENV, 2), objectBase(ENV, 2)]);
+  // The settle after g2's `verified`: g1 removed by UID.
+  assert.equal(await f.k.removeOwned(ENV, objectsOf(ENV, 1, 'service')), true);
   assert.deepEqual(f.state().objects.map((o) => o.name).sort(), [objectBase(ENV, 2), objectBase(ENV, 2)]);
   f.setScenario({ rollout_by_generation: { 3: 'deadline' } });
   const deletesBefore = f.calls().filter((c) => c.argv.includes('delete')).length;

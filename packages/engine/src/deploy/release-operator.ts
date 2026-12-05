@@ -642,6 +642,7 @@ export class ReleaseOperator {
         stop_units: a.intent?.resources ?? [],
         recorded: d.recorded_units,
         cleanup: a.intent?.cleanup ?? [],
+        keep_prior: Boolean(f.image),
       });
       return { outcome: k.outcome, read: k.read };
     }
@@ -676,6 +677,20 @@ export class ReleaseOperator {
       // the review's m1).
       const live = await this.rt.read<{ count: number }>('deploy.live_executions', { operation: d.id });
       if (live.count > 0) return false;
+      // A kubernetes service-mode deploy (M657 (c), M659 (a)): once its
+      // round is decided, the prior generation is deleted only after a
+      // `verified`; on any other outcome the new generation's objects are
+      // deleted and the prior one is recorded serving again. Idempotent: a
+      // delete of an object already gone is `absent`.
+      if (d.frozen.adapter === 'kubernetes' && d.frozen.image && this.kubernetes) {
+        const due = await this.rt.read<{ outcome: string; environment: string; retire: string[]; remove: string[] } | null>('deploy.kubernetes_settle', { operation: d.id });
+        if (due !== null) {
+          const units = due.outcome === 'verified' ? due.retire : due.remove;
+          const done = await this.kubernetes.removeOwned(due.environment, units);
+          if (!done) return false;
+          if (due.outcome !== 'verified') await this.rt.engine('deploy.kubernetes_restore', { operation: d.id });
+        }
+      }
       await pausePoint('deploy.before_completion');
       const candidate = d.frozen.candidate!;
       const facts = await gateFacts(this.rt, d.project, candidate);

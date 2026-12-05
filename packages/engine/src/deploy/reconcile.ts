@@ -203,6 +203,11 @@ export interface KubernetesReconcileInputs {
   stop_units: string[];
   recorded: string[];
   cleanup?: string[];
+  // A service-mode deploy (M657 (c), M659 (a)): the prior generation is kept
+  // serving until this one is verified, and its identity is the
+  // verification's to judge: g available with the prior as frozen beside it
+  // is `applied`, whatever identity the read found.
+  keep_prior?: boolean;
 }
 
 export function judgeKubernetesReconcile(result: { ok: Reconciliation } | { failure: AdapterReadFailure }, x: KubernetesReconcileInputs): Judged {
@@ -248,6 +253,10 @@ export function judgeKubernetesReconcile(result: { ok: Reconciliation } | { fail
   // take a failed rollout as failed, never as a question (M660 (a)).
   (read as Record<string, unknown>).prior_intact = x.prior.length > 0 && x.prior.every((p) => inventory.some((e) => e.resource === p.unit && (!isDeployment(p.unit) || e.state === 'active')));
   if (gEntries.length === g.size && gDep && gDep.state === 'active') {
+    if (x.keep_prior === true) {
+      if (unread(gDep.instance)) return answer('unknown');
+      return others.length === 0 && (priorEntries.length === 0 || (read as Record<string, unknown>).prior_intact === true) ? answer('applied') : answer('partial');
+    }
     if (unread(gDep.tree) || unread(gDep.instance)) return answer('unknown');
     if (gDep.tree !== x.digest) return answer('conflicting');
     return priorEntries.length === 0 && others.length === 0 ? answer('applied') : answer('partial');

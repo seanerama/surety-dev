@@ -1089,6 +1089,8 @@ export class KubernetesAdapter implements DeploymentAdapter {
     const kept = (why: string) => {
       if (priorUnits.length > 0) step('replace', `${priorUnits.join(', ')}: kept serving (${why})`);
     };
+    // In service mode the prior generation is kept serving until this one is
+    // verified (M657 (c)): removed by the Release Operator after the round.
     for (;;) {
       if (signal.aborted) {
         kept('the effect was aborted before this generation was available');
@@ -1103,7 +1105,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
           const facts = await this.workloadFacts(l, env, cap.generation, signal);
           await this.rt.engine('deploy.workload_facts', { attempt: cap.attempt, facts });
           step('workload', `image ${facts.image_digest ?? 'unread'}, identity ${facts.artifact_digest ?? 'unread'}, version ${facts.version ?? 'unread'}${facts.schema ? `, schema ${JSON.stringify(facts.schema)}` : ''}`);
-          await remove(priorUnits);
+          kept(`generation ${cap.generation} is available; the prior is removed once it is verified`);
           return { result: uncertain ? 'uncertain' : 'issued', steps };
         }
         if (r.status.phase === 'failed' && r.failure) {
@@ -1160,6 +1162,23 @@ export class KubernetesAdapter implements DeploymentAdapter {
       else facts.schema = sc.ok;
     }
     return facts;
+  }
+
+  // Delete owned objects of an environment by name, label and UID (the
+  // service mode's settle after a decided round). true when every one is
+  // deleted or already gone.
+  async removeOwned(env: string, units: readonly string[]): Promise<boolean> {
+    const info = await this.info(env);
+    if (info === null) return false;
+    let ok = true;
+    for (const u of units) {
+      if (ownObject(env, u) !== null) return false;
+      const l = this.locate(info, { unit: u }) ?? this.locate(info, { running: true });
+      if (l === null) return false;
+      const d = await this.deleteOwned(l, env, u);
+      if (typeof d !== 'string') ok = false;
+    }
+    return ok;
   }
 
   // One generation's rollout, read: its Deployment and its pods.
@@ -1344,7 +1363,10 @@ export class KubernetesAdapter implements DeploymentAdapter {
         const gen = Number(((p.metadata as Record<string, unknown>)?.labels as Record<string, unknown> | undefined)?.[L_GEN]);
         return gen !== g && rolloutOf({ status: {}, metadata: {} }, [p]).pod?.ready === true;
       });
-      if (other) {
+      // In service mode the prior generation is kept serving until this one
+      // is verified (M657 (c)): its pods are expected beside g, and the
+      // identity is read from g's own pod, never through a Service.
+      if (other && !info.images?.[String(g)]) {
         const gen = Number(((other.metadata as Record<string, unknown>).labels as Record<string, unknown>)[L_GEN]);
         out.push({ ...base, read: 'unread', match: 'differs', instance: 'unread', generation: gen, duration_ms: nowMs() - started, detail: { field: 'generation', expected: g, read: gen } });
         continue;

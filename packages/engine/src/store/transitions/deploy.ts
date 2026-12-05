@@ -837,14 +837,11 @@ function markRecovery(tx: Tx, id: string, args: { requested_by: string; candidat
   if (args.requested_by !== 'human' || args.authorization === null || args.outcome !== 'pending') return;
   const env = getEnv(tx.db, args.environment);
   if (!env || env.adapter !== 'kubernetes') return;
-  const last = tx.db
-    .prepare(`SELECT o."id", o."outcome_detail" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' ORDER BY o."seq" DESC LIMIT 1`)
-    .get(env.id) as { id: string; outcome_detail: string | null } | undefined;
-  const detail = parseJson<{ code?: string; generation?: number }>(last?.outcome_detail ?? null);
-  if (!detail || !(KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '')) return;
+  const failed = kubernetesFailedRelease(tx.db, env.id);
+  if (failed === null) return;
   const rec = tx.db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined;
   if (parseJson<{ candidate?: string }>(rec?.last_verified ?? null)?.candidate !== args.candidate) return;
-  const recovery = { initiated_by: 'owner', from_generation: detail.generation ?? null, serving_generation: servingGeneration(tx.db, env.id), to_generation: null, at: tx.at, failed_operation: last!.id };
+  const recovery = { initiated_by: 'owner', from_generation: failed.generation, serving_generation: servingGeneration(tx.db, env.id), to_generation: null, at: tx.at, failed_operation: failed.operation };
   tx.db.prepare('UPDATE "deployment_requests" SET "recovery" = ? WHERE "id" = ?').run(canonical(recovery), id);
 }
 
@@ -3340,6 +3337,74 @@ export function recordReconcile(tx: Tx, args: { attempt: string; outcome: string
   }
 }
 
+// A kubernetes service-mode deploy's settle once its round is decided (M657
+// (c), M659 (a)): the newest verification's outcome, the prior units to
+// delete after a `verified`, the new generation's units to delete after any
+// other outcome. null while no verification is recorded.
+export function kubernetesSettle(db: Db, args: { operation: string }): { outcome: string; environment: string; retire: string[]; remove: string[] } | null {
+  const op = getOp(db, args.operation);
+  if (!op || op.kind !== 'deploy' || frozenOf(op).adapter !== 'kubernetes' || !frozenOf(op).image) return null;
+  const v = db.prepare('SELECT "outcome", "attempt" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op.id) as { outcome: string; attempt: string } | undefined;
+  if (!v) return null;
+  const intent = db.prepare('SELECT "create_units", "prior" FROM "attempt_intents" WHERE "attempt" = ?').get(v.attempt) as { create_units: string; prior: string } | undefined;
+  if (!intent) return null;
+  return { outcome: v.outcome, environment: frozenOf(op).environment, retire: (JSON.parse(intent.prior) as { unit: string }[]).map((p) => p.unit), remove: JSON.parse(intent.create_units) as string[] };
+}
+
+// After a service-mode generation was not verified and its objects deleted:
+// the prior generation is recorded running and current again (it never
+// stopped serving). Idempotent.
+export function kubernetesRestore(tx: Tx, args: { operation: string }): { restored: boolean } {
+  const settle = kubernetesSettle(tx.db, args);
+  if (settle === null || settle.outcome === 'verified') return { restored: false };
+  const op = getOp(tx.db, args.operation)!;
+  const env = frozenOf(op).environment;
+  const priorGen = settle.retire.map((u) => parseObject(u)?.generation).find((g): g is number => typeof g === 'number');
+  const newGen = settle.remove.map((u) => parseObject(u)?.generation).find((g): g is number => typeof g === 'number');
+  const rec = tx.db.prepare('SELECT "running" FROM "environment_records" WHERE "environment" = ?').get(env) as { running: string | null } | undefined;
+  const running = parseJson<{ generation?: number }>(rec?.running ?? null);
+  if (running?.generation !== newGen) return { restored: false };
+  let next: string | null = null;
+  if (typeof priorGen === 'number') {
+    const p = tx.db
+      .prepare(
+        `SELECT o."finalizer_inputs" AS "f" FROM "operation_attempts" a JOIN "operations" o ON o."id" = a."operation"
+         WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND a."deployment_generation" = ? ORDER BY a.rowid DESC LIMIT 1`,
+      )
+      .get(env, priorGen) as { f: string } | undefined;
+    const pf = p ? (JSON.parse(p.f) as FrozenIntent) : null;
+    if (pf) next = JSON.stringify({ config: pf.config_version, config_version: pf.config_number, config_identity: pf.config_identity, secret_digests: pf.secret_digests, generation: priorGen });
+  }
+  tx.db.prepare('UPDATE "environment_records" SET "running" = ? WHERE "environment" = ?').run(next, env);
+  if (typeof priorGen === 'number') tx.db.prepare('UPDATE "environments" SET "current_generation" = ? WHERE "id" = ? AND "current_generation" = ?').run(priorGen, env, newGen ?? -1);
+  bumpRevision(tx, env);
+  return { restored: true };
+}
+
+// The latest kubernetes release of an environment that failed after the
+// generation serving now: a rollout failure (outcome_detail) or a
+// verification that was not `verified` (its identity read's code named).
+function kubernetesFailedRelease(db: Db, environment: string): { operation: string; candidate: string | null; generation: number | null; code: string; reason: string | null } | null {
+  const serving = servingGeneration(db, environment);
+  const last = db
+    .prepare(`SELECT o."id", o."outcome_detail", json_extract(o."finalizer_inputs", '$.candidate') AS "candidate" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' ORDER BY o."seq" DESC LIMIT 1`)
+    .get(environment) as { id: string; outcome_detail: string | null; candidate: string | null } | undefined;
+  if (!last) return null;
+  const detail = parseJson<{ code?: string; reason?: string; generation?: number }>(last.outcome_detail);
+  if (detail && (KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '') && (serving === null || (detail.generation ?? 0) > serving)) {
+    return { operation: last.id, candidate: last.candidate, generation: detail.generation ?? null, code: detail.code!, reason: detail.reason ?? null };
+  }
+  const v = db.prepare('SELECT "outcome", "deployment_generation", "identity_reads" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(last.id) as { outcome: string; deployment_generation: number; identity_reads: string } | undefined;
+  if (v && v.outcome !== 'verified' && (serving === null || v.deployment_generation > serving)) {
+    const reads = parseJson<{ detail?: { code?: string; expected?: unknown; read?: unknown } | null }[]>(v.identity_reads) ?? [];
+    const coded = reads.find((x) => typeof x.detail?.code === 'string')?.detail;
+    const code = coded?.code ?? `verification_${v.outcome}`;
+    const reason = coded ? `the verification of generation ${v.deployment_generation} read ${code} (expected ${JSON.stringify(coded.expected)}, read ${JSON.stringify(coded.read)})` : `the verification of generation ${v.deployment_generation} was ${v.outcome}`;
+    return { operation: last.id, candidate: last.candidate, generation: v.deployment_generation, code, reason };
+  }
+  return null;
+}
+
 // The objects of the environment's kubernetes generations whose rollout
 // failed after the generation that serves now (null: none serves), each with
 // its attempt.
@@ -4753,12 +4818,7 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
       read_at: facts?.read_at ?? null,
     };
   }
-  const last = db
-    .prepare(`SELECT o."id", o."outcome_detail", o."finalized_at", o."created_at", json_extract(o."finalizer_inputs", '$.candidate') AS "candidate" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' ORDER BY o."seq" DESC LIMIT 1`)
-    .get(env.id) as { id: string; outcome_detail: string | null; finalized_at: string | null; created_at: string; candidate: string | null } | undefined;
-  const detail = parseJson<{ code?: string; reason?: string; generation?: number }>(last?.outcome_detail ?? null);
-  const failedAfter = detail && (KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '') && (servingGen === null || (detail.generation ?? 0) > servingGen);
-  const lastFailure = failedAfter ? { operation: last!.id, candidate: last!.candidate, generation: detail!.generation ?? null, code: detail!.code, reason: detail!.reason ?? null } : null;
+  const lastFailure = kubernetesFailedRelease(db, env.id);
   const verified = typeof lastVerified?.candidate === 'string' ? lastVerified.candidate : null;
   // The verified candidate superseded by a newer one: its redeploy is refused
   // at the gate (CANDIDATE_SUPERSEDED), so it is not offered as the route;
