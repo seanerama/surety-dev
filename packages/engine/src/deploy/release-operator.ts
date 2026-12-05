@@ -682,15 +682,7 @@ export class ReleaseOperator {
       // `verified`; on any other outcome the new generation's objects are
       // deleted and the prior one is recorded serving again. Idempotent: a
       // delete of an object already gone is `absent`.
-      if (d.frozen.adapter === 'kubernetes' && d.frozen.image && this.kubernetes) {
-        const due = await this.rt.read<{ outcome: string; environment: string; retire: string[]; remove: string[] } | null>('deploy.kubernetes_settle', { operation: d.id });
-        if (due !== null) {
-          const units = due.outcome === 'verified' ? due.retire : due.remove;
-          const done = await this.kubernetes.removeOwned(due.environment, units);
-          if (!done) return false;
-          if (due.outcome !== 'verified') await this.rt.engine('deploy.kubernetes_restore', { operation: d.id });
-        }
-      }
+      if (!(await this.settleKubernetes(d))) return false;
       await pausePoint('deploy.before_completion');
       const candidate = d.frozen.candidate!;
       const facts = await gateFacts(this.rt, d.project, candidate);
@@ -700,6 +692,23 @@ export class ReleaseOperator {
     let more = false;
     for (const r of open) more = (await this.driveRound(d, r.id)) || more;
     return more;
+  }
+
+  // A kubernetes service-mode deploy's settle once its round is decided
+  // (M657 (c), M659 (a)): after a `verified` the prior generation's objects
+  // are deleted by UID; after any other outcome the new generation's are,
+  // and the prior generation is recorded serving again. Run when the round
+  // is decided and again before completion (idempotent: an object already
+  // gone is `absent`). false: not settled yet.
+  private async settleKubernetes(d: DeployDetail): Promise<boolean> {
+    if (d.frozen.adapter !== 'kubernetes' || !d.frozen.image || !this.kubernetes) return true;
+    const due = await this.rt.read<{ outcome: string; environment: string; retire: string[]; remove: string[] } | null>('deploy.kubernetes_settle', { operation: d.id });
+    if (due === null) return true;
+    const units = due.outcome === 'verified' ? due.retire : due.remove;
+    const done = await this.kubernetes.removeOwned(due.environment, units);
+    if (!done) return false;
+    if (due.outcome !== 'verified') await this.rt.engine('deploy.kubernetes_restore', { operation: d.id });
+    return true;
   }
 
   // One step of one open round. true: it can go further now.
@@ -728,6 +737,7 @@ export class ReleaseOperator {
     const step = await this.rt.engine<{ state: string; step?: string }>('deploy.round_step', { round: rd.id, incarnation: this.rt.incarnation });
     if (step.state === 'superseded') return true;
     if (step.state === 'decided') {
+      await this.settleKubernetes(d);
       await recorded();
       return false;
     }
@@ -758,6 +768,7 @@ export class ReleaseOperator {
     }
     const r = rd.executions.length > 0 ? await read() : { reads: null, failure: null };
     await finalize(r);
+    await this.settleKubernetes(d);
     return false;
   }
 }
