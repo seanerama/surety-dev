@@ -1,0 +1,361 @@
+// M655, the Kubernetes preview verdict is M654's verdict (the M7 plan §3n,
+// row M655; slice 51, kernel lane; the director brief of 2026-12-04:
+// "Preserve its single preview-availability verdict wherever the new
+// adapter reports state"). SEAM.md §593.
+//
+// The fixture is a rapid prototype (harness/prototype.mjs, as M654's) whose
+// brief's environment `alpha` is a Kubernetes location in static mode on the
+// Verifier's fake kubectl (harness/deploy/kubernetes.mjs, as M620 to M623):
+// the scripted roles build a static page (index.html beside server.mjs), the
+// policy deploys it on the phase's completion, the round's post-deploy
+// checks are recorded through the scripted check boundary. The relay is the
+// fake's port-forward, bound on 127.0.0.1.
+//
+// At each step the environment read, GET …/environments' row, the project
+// read's `environments[]` row, the iteration read's `alpha.preview` and the
+// iteration list read's `alpha.preview` are read; then POST …/relay where
+// the step allows it:
+//   (a) every form serves the same `preview {state, reason, reason_text,
+//       url}`: `open` while the relay is open (its url); `openable` when the
+//       current generation's rollout is complete as last reconciled, the
+//       location bound, its kubectl present and no teardown asked for or
+//       under way; otherwise `not_openable` with M654's reasons and no new
+//       value — `no_running_service` (nothing deployed, or the teardown
+//       finalized), `environment_busy` (teardown asked for), and
+//       `relay_unavailable` (a stored connection failure: the deploy
+//       credential's token rejected; the cluster unreachable), each
+//       `reason_text` the engine's own sentence;
+//   (b) POST …/relay's outcome is the verdict a read served just before:
+//       201 when `openable`, 409 with the same code otherwise; after an open
+//       the reads serve `open`, after DELETE …/relay `openable`;
+//   (c) an engine restart with the Deployment still rolled out (the fake
+//       answering the reconcile): the first read after the restart and the
+//       read after the first reconcile serve `openable`, and
+//       `alpha.current_state` is as M654 (c) says, from the environment
+//       read's own observation; no observation is invented;
+//   (d) every served state and reason is one of the contract's
+//       `PreviewState`/`PreviewReason`, and none outside them appears.
+// The console's Open (row (d) of the plan, U80) is the console's row.
+//
+// SAFETY: kernel lane; no cluster, no kubectl of the host (the fake is the
+// only kubectl a location names; the engine's HOME is the fixture's); the
+// relay listens on 127.0.0.1 only. The engine is stopped through its own
+// harness handle; nothing else is signalled.
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import { CLI, REPO_ROOT, engineEnv, makeTempDir, removeDir } from './harness/engine.mjs';
+import { configure, environmentRead, qualifyByFixture, teardown } from './harness/deploy/kernel.mjs';
+import { foreignConfigMap, freePort, kubeContent, kubeFixture, kubeconfigYaml, registerKubeconfig, verbOf, writeKubeconfig } from './harness/deploy/kubernetes.mjs';
+import { sharedFixture } from './harness/gates.mjs';
+import { eventsOfType } from './harness/journal.mjs';
+import { tick } from './harness/runs.mjs';
+import { CHECK_KINDS, SERVER as APP_SERVER, answerOpen, builderScript, defaultScripts, iterationRead, iterationsRead, projectRead, pump, result, statusIs, toBrief, usage, write } from './harness/prototype.mjs';
+
+const show = (v) => JSON.stringify(v)?.slice(0, 3000);
+const PAGE = '<!doctype html>\n<html><head><title>tasks</title></head><body><h1>Tasks</h1></body></html>\n';
+const REF = 'deploy/kube_alpha';
+
+// The verdicts every form served, for (d).
+const served = [];
+
+// A prototype at alpha_ready on a Kubernetes static location. Returns {fx, kube, p, it, env, port, file}.
+async function k8sPrototype(context, name) {
+  const { fx, kube } = await kubeFixture(context, { secretFile: false, objects: [foreignConfigMap()] });
+  defaultScripts(fx);
+  // Stage 1 builds a static page (index.html at the root, no package.json:
+  // output static_site) beside the task server; stage 2 as the default.
+  fx.scripted.kindScript('stage_build', [{ steps: [usage(1500, 500, 700), write('index.html', PAGE), write('server.mjs', APP_SERVER), result()] }, builderScript(2), ...Array(100).fill(builderScript(2))]);
+  const file = writeKubeconfig(join(fx.root, 'secrets', 'alpha.kubeconfig'), kubeconfigYaml());
+  await registerKubeconfig(fx, REF, file);
+  const { id: p, it } = await toBrief(fx, { name });
+  await answerOpen(fx, p, 'spec_approval');
+  const port = await freePort();
+  const done = await configure(fx.engine, p, 'alpha', kubeContent(kube, { local_port: port }));
+  const env = { ...done.environment, name: 'alpha' };
+  await qualifyByFixture(fx.engine, { adapter: 'kubernetes' });
+  return { fx, kube, p, it: it.id, env, port, file };
+}
+
+// Every form at one moment (no POST).
+async function moment(fx, p, it, { iteration = true } = {}) {
+  const env = await environmentRead(fx.engine, p, 'alpha');
+  const list = await fx.engine.get(`/v1/projects/${p}/environments`);
+  assert.equal(list.status, 200, `GET …/environments (→ ${list.status} ${list.text})`);
+  const project = await projectRead(fx, p);
+  const m = { env, row: list.body.environments.find((e) => e.name === 'alpha'), proj: (project.environments ?? []).find((e) => e.name === 'alpha') };
+  if (iteration) {
+    m.it = await iterationRead(fx, p, it);
+    m.item = (await iterationsRead(fx, p)).iterations.find((i) => i.id === it);
+  }
+  for (const [form, v] of forms(m)) if (v && typeof v === 'object') served.push({ form, state: v.state, reason: v.reason ?? null });
+  return m;
+}
+
+function forms(m) {
+  const out = [
+    ['the environment read', m.env?.preview],
+    ["GET …/environments' row", m.row?.preview],
+    ["the project read's row", m.proj?.preview],
+  ];
+  if (m.it) out.push(["the iteration read's alpha", m.it.alpha?.preview], ["the iteration list read's alpha", m.item?.alpha?.preview]);
+  return out;
+}
+
+// (a): every form serves the environment read's object, of the expected state and reason.
+function assertVerdict(m, state, reason, what) {
+  const [, first] = forms(m)[0];
+  for (const [form, v] of forms(m)) {
+    assert.ok(v && typeof v === 'object', `${what}: ${form} serves preview (${show(v)})`);
+    assert.deepEqual([v.state, v.reason ?? null], [state, reason], `${what}: ${form}: ${state} ${reason ?? ''} (${show(v)})`);
+    if (state === 'not_openable') {
+      assert.ok(typeof v.reason_text === 'string' && v.reason_text.length > 0, `${what}: ${form}: reason_text, the engine's sentence (${show(v)})`);
+      assert.equal(v.url ?? null, null, `${what}: ${form}: no url`);
+    } else {
+      assert.equal(v.reason_text ?? null, null, `${what}: ${form}: no reason_text when ${state}`);
+    }
+    if (state === 'openable') assert.equal(v.url ?? null, null, `${what}: ${form}: no url before an open`);
+    assert.deepEqual(v, first, `${what}: ${form} serves the environment read's preview, the same object`);
+  }
+}
+
+// An observation's text never decides the verdict: the sentence is not the observation's detail.
+function assertNotFromObservation(m, what) {
+  const v = m.env.preview;
+  if (v.reason_text && m.env.observed?.detail) assert.notEqual(v.reason_text, m.env.observed.detail, `${what}: reason_text is the engine's sentence, not the observation's detail`);
+}
+
+const relayPost = (fx, p) => fx.engine.post(`/v1/projects/${p}/environments/alpha/relay`, {});
+const relayDelete = (fx, p) => fx.engine.request('DELETE', `/v1/projects/${p}/environments/alpha/relay`);
+
+// (b): POST …/relay refuses 409 with exactly the code the reads served.
+function assertRelayRefused(res, reason, what) {
+  assert.deepEqual([res.status, res.body?.code], [409, reason], `${what} (b): POST …/relay refuses with the code the reads served (${res.text})`);
+}
+
+// M654 (c) under a verdict that does not negate what is known of the service
+// (openable, open, relay_unavailable, environment_busy): current_state follows
+// the environment read's own observation as M653 (c) says.
+function expectedCurrent(env) {
+  const o = env.observed;
+  if (!o || !o.observed_at || o.freshness === 'expired' || o.freshness === 'none') return 'not_observed';
+  if (o.condition === 'healthy' && (o.freshness === 'fresh' || o.freshness === 'stale')) return 'available';
+  return o.condition;
+}
+
+const diag = (t, m, label) =>
+  t.diagnostic(`${label}: ${show({ preview: m.env?.preview, current_state: m.it?.alpha?.current_state, current_reason: m.it?.alpha?.current_reason, observed: m.env?.observed && { condition: m.env.observed.condition, freshness: m.env.observed.freshness, observed_at: m.env.observed.observed_at }, relay: m.env?.relay, status: m.env?.status, running: m.env?.running ?? null })}`);
+
+describe('M655 (a), (b) the Kubernetes preview verdict at each step: every form alike, the relay route agreeing', () => {
+  const shared = sharedFixture();
+  const J = {};
+  before(async () => {
+    const k = await k8sPrototype(shared.context, 'M655 verdict');
+    Object.assign(J, k);
+    const { fx, kube, p, it } = k;
+    // (0) configured, no generation deployed.
+    J.m0 = await moment(fx, p, it, { iteration: false });
+    J.r0 = await relayPost(fx, p);
+    // To the Alpha: built, deployed on the phase's completion, the round's checks recorded.
+    await pump(fx, p, statusIs(fx, p, it, 'alpha_ready'), { answer: CHECK_KINDS, max: 120, what: 'alpha_ready on the Kubernetes location' });
+    // (1) deployed, the relay closed.
+    J.m1 = await moment(fx, p, it);
+    J.r1 = await relayPost(fx, p);
+    // (2) the relay open.
+    J.m2 = await moment(fx, p, it);
+    J.relayCalls = kube.calls().filter((c) => verbOf(c) === 'port-forward');
+    J.d2 = await relayDelete(fx, p);
+    // (3) the relay closed again.
+    J.m3 = await moment(fx, p, it);
+    J.r3 = await relayPost(fx, p);
+    J.d3 = await relayDelete(fx, p);
+    // (4) a stored connection failure: the deploy credential's token rejected (M619 (c)'s path, 401 on every call).
+    kube.setCluster({ unauthorized: true });
+    J.check4 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.m4 = await moment(fx, p, it);
+    J.r4 = await relayPost(fx, p);
+    kube.setCluster({ unauthorized: false });
+    J.check4ok = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.m4ok = await moment(fx, p, it);
+    // (5) a stored connection failure: the cluster unreachable.
+    kube.setCluster({ reachable: false });
+    J.check5 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.m5 = await moment(fx, p, it);
+    J.r5 = await relayPost(fx, p);
+    kube.setCluster({ reachable: true });
+    J.check5ok = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.m5ok = await moment(fx, p, it);
+    // (6) a teardown asked for, no tick asked for since.
+    J.asked = await teardown(fx.engine, p, 'alpha');
+    J.m6 = await moment(fx, p, it);
+    J.r6 = await relayPost(fx, p);
+    // (7) the teardown finalized.
+    await pump(fx, p, async () => {
+      const e = await environmentRead(fx.engine, p, 'alpha');
+      return e.operation_in_flight === null && (e.running ?? null) === null ? true : undefined;
+    }, { max: 40, what: 'the teardown to finalize' });
+    J.m7 = await moment(fx, p, it);
+    J.r7 = await relayPost(fx, p);
+  });
+  after(() => shared.cleanup());
+
+  test('(0) configured, no generation deployed: not_openable no_running_service on the environment read and both rows; POST 409 no_running_service', (t) => {
+    diag(t, J.m0, '(0)');
+    assert.equal(J.m0.env.running ?? null, null, `the fixture is live: nothing runs (${show(J.m0.env.running)})`);
+    assertVerdict(J.m0, 'not_openable', 'no_running_service', '(0)');
+    assertRelayRefused(J.r0, 'no_running_service', '(0)');
+  });
+
+  test('(1) deployed, the rollout complete as last reconciled, the relay closed: openable on every form; POST 201', (t) => {
+    diag(t, J.m1, '(1)');
+    assert.equal(J.m1.it.iteration.status, 'alpha_ready', 'the fixture is live: the iteration is at its Alpha');
+    assert.equal(J.m1.env.relay ?? null, null, 'the relay is closed');
+    assertVerdict(J.m1, 'openable', null, '(1)');
+    assert.equal(J.r1.status, 201, `(b) POST …/relay opens when the read said openable (${J.r1.text})`);
+  });
+
+  test('(2) the relay open: open with the relay\'s url on every form; the port-forward bound on 127.0.0.1', (t) => {
+    diag(t, J.m2, '(2)');
+    const url = J.r1.body?.relay?.url;
+    assert.match(url ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `the relay's url (${show(J.r1.body)})`);
+    assertVerdict(J.m2, 'open', null, '(2)');
+    for (const [form, v] of forms(J.m2)) assert.equal(v.url, url, `(2): ${form}: the open relay's url`);
+    assert.equal(J.m2.env.relay?.url, url, "the environment read's relay is the one opened");
+    assert.ok(J.relayCalls.length >= 1 && J.relayCalls.every((c) => c.argv.includes('--address=127.0.0.1')), `port-forward bound on 127.0.0.1 only (${show(J.relayCalls.map((c) => c.argv))})`);
+    assert.ok([200, 204].includes(J.d2.status), `DELETE …/relay closes it (${J.d2.status} ${J.d2.text})`);
+  });
+
+  test('(3) after DELETE …/relay: openable on every form again; POST 201', (t) => {
+    diag(t, J.m3, '(3)');
+    assertVerdict(J.m3, 'openable', null, '(3)');
+    assert.equal(J.r3.status, 201, `(b) POST …/relay opens when the read said openable (${J.r3.text})`);
+  });
+
+  test('(4) the deploy credential rejected (a stored connection failure): not_openable relay_unavailable on every form, the engine\'s sentence; POST 409 relay_unavailable; a successful check makes it openable again', (t) => {
+    diag(t, J.m4, '(4)');
+    assert.equal(J.check4.body?.credential?.state, 'rejected', `the fixture is live: the connection check records the credential rejected (${show(J.check4.body)})`);
+    assert.equal(J.m4.env.credential?.state, 'rejected', `the environment read's credential (${show(J.m4.env.credential)})`);
+    assertVerdict(J.m4, 'not_openable', 'relay_unavailable', '(4)');
+    assertNotFromObservation(J.m4, '(4)');
+    assertRelayRefused(J.r4, 'relay_unavailable', '(4)');
+    diag(t, J.m4ok, '(4) restored');
+    assert.equal(J.check4ok.body?.failure ?? null, null, `the fixture is live: the cluster accepts the credential again (${show(J.check4ok.body?.failure)})`);
+    assertVerdict(J.m4ok, 'openable', null, '(4) restored');
+  });
+
+  test('(5) the cluster unreachable (a stored connection failure): not_openable relay_unavailable on every form; POST 409 relay_unavailable; reachable again, openable', (t) => {
+    diag(t, J.m5, '(5)');
+    assert.equal(J.check5.body?.failure?.code, 'cluster_unreachable', `the fixture is live (${show(J.check5.body)})`);
+    assertVerdict(J.m5, 'not_openable', 'relay_unavailable', '(5)');
+    assertNotFromObservation(J.m5, '(5)');
+    assertRelayRefused(J.r5, 'relay_unavailable', '(5)');
+    diag(t, J.m5ok, '(5) restored');
+    assert.equal(J.check5ok.body?.failure ?? null, null, `the fixture is live: reachable again (${show(J.check5ok.body?.failure)})`);
+    assertVerdict(J.m5ok, 'openable', null, '(5) restored');
+  });
+
+  test('(6) a teardown asked for: not_openable environment_busy on every form; POST 409 environment_busy', (t) => {
+    diag(t, J.m6, '(6)');
+    assert.ok(J.asked.status >= 200 && J.asked.status < 300, `the owner's teardown is asked for (→ ${J.asked.status} ${J.asked.text})`);
+    assert.ok(J.m6.env.teardown_requested_at != null || J.m6.env.operation_in_flight?.kind === 'teardown', `the fixture is live: the teardown asked for or under way (${show({ teardown_requested_at: J.m6.env.teardown_requested_at, op: J.m6.env.operation_in_flight })})`);
+    assertVerdict(J.m6, 'not_openable', 'environment_busy', '(6)');
+    assertRelayRefused(J.r6, 'environment_busy', '(6)');
+  });
+
+  test('(7) the teardown finalized: not_openable no_running_service on every form; POST 409 no_running_service', (t) => {
+    diag(t, J.m7, '(7)');
+    assert.equal(J.m7.env.running ?? null, null, `the fixture is live: nothing runs (${show(J.m7.env.running)})`);
+    assertVerdict(J.m7, 'not_openable', 'no_running_service', '(7)');
+    assertRelayRefused(J.r7, 'no_running_service', '(7)');
+  });
+});
+
+describe('M655 (c) an engine restart with the Deployment still rolled out', () => {
+  const shared = sharedFixture();
+  const J = {};
+  before(async () => {
+    const k = await k8sPrototype(shared.context, 'M655 restart');
+    Object.assign(J, k);
+    const { fx, kube, p, it } = k;
+    await pump(fx, p, statusIs(fx, p, it, 'alpha_ready'), { answer: CHECK_KINDS, max: 120, what: 'alpha_ready on the Kubernetes location' });
+    J.before = await moment(fx, p, it);
+    J.objectsBefore = kube.objects();
+    await fx.engine.stop();
+    J.callsAtStop = kube.calls().length;
+    await fx.start({ env: { HOME: fx.userHome } });
+    J.started = eventsOfType(fx.home, 'engine.started').at(-1);
+    // The first read after the restart, no tick asked for.
+    J.first = await moment(fx, p, it);
+    J.observedAtFirst = eventsOfType(fx.home, 'environment.observed', J.started?.seq ?? 0).filter((e) => e.subject?.environment === J.env.id);
+    // The first reconcile: ticks until the engine has read the cluster since the restart (the fake answering).
+    for (let i = 0; i < 20; i++) {
+      await tick(fx.engine, p);
+      if (kube.calls().slice(J.callsAtStop).some((c) => verbOf(c) === 'get')) break;
+      await sleep(500);
+    }
+    J.reconcileCalls = kube.calls().slice(J.callsAtStop);
+    J.reconciled = await moment(fx, p, it);
+    J.observedSince = eventsOfType(fx.home, 'environment.observed', J.started?.seq ?? 0).filter((e) => e.subject?.environment === J.env.id);
+    J.objectsAfter = kube.objects();
+    J.writes = J.reconcileCalls.filter((c) => ['apply', 'create', 'patch', 'delete', 'replace'].includes(verbOf(c)));
+    J.r = await relayPost(fx, p);
+    J.after = await moment(fx, p, it);
+    J.d = await relayDelete(fx, p);
+  });
+  after(() => shared.cleanup());
+
+  test('(c) before the restart: openable at the Alpha (the fixture)', (t) => {
+    diag(t, J.before, 'before');
+    assertVerdict(J.before, 'openable', null, 'before the restart');
+  });
+
+  test('(c) the first read after the restart: openable on every form; no observation invented; current_state as M654 (c)', (t) => {
+    diag(t, J.first, 'first read');
+    assert.ok(J.started, 'engine.started of the new incarnation');
+    assert.deepEqual(J.observedAtFirst, [], `no environment.observed between engine.started and the first read (${show(J.observedAtFirst)})`);
+    assertVerdict(J.first, 'openable', null, 'the first read after the restart');
+    assert.equal(J.first.it.alpha.current_state, expectedCurrent(J.first.env), `(c) current_state follows the environment read's observation under openable (${show({ current_state: J.first.it.alpha.current_state, current_reason: J.first.it.alpha.current_reason, observed: J.first.env.observed })})`);
+  });
+
+  test('(c) after the first reconcile (the fake answering the cluster read): openable; nothing deployed or written; current_state as M654 (c); every observation since the restart is one the engine made', (t) => {
+    diag(t, J.reconciled, 'reconciled');
+    t.diagnostic(`calls since the restart: ${show(J.reconcileCalls.map((c) => c.argv.filter((a) => !a.startsWith('--')).slice(0, 3).join(' ')))}`);
+    assert.ok(J.reconcileCalls.some((c) => verbOf(c) === 'get'), 'the fixture is live: the engine read the cluster after the restart');
+    assert.deepEqual(J.writes.map((c) => c.argv.join(' ')), [], 'the reconcile wrote nothing to the cluster');
+    assert.deepEqual(J.objectsAfter, J.objectsBefore, 'the cluster holds the same objects');
+    assertVerdict(J.reconciled, 'openable', null, 'after the first reconcile');
+    assert.equal(J.reconciled.it.alpha.current_state, expectedCurrent(J.reconciled.env), `(c) current_state as M654 (c) (${show({ current_state: J.reconciled.it.alpha.current_state, current_reason: J.reconciled.it.alpha.current_reason, observed: J.reconciled.env.observed })})`);
+    for (const e of J.observedSince) assert.ok(J.reconcileCalls.length > 0, `an observation after the restart (${show(e)}) follows a read of the cluster`);
+    assert.equal(J.r.status, 201, `(b) POST …/relay after the restart opens when the read said openable (${J.r.text})`);
+    assertVerdict(J.after, 'open', null, 'after the open');
+  });
+});
+
+describe('M655 (d) every served verdict is in the contract\'s enums', () => {
+  test('(d) PreviewState and PreviewReason as exported and committed; every state and reason the cases served is one of them', (t) => {
+    const home = makeTempDir('m655c');
+    t.after(() => removeDir(home));
+    const exp = spawnSync(process.execPath, [CLI, 'contract', 'export'], { env: engineEnv(home), cwd: home, encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
+    assert.equal(exp.status, 0, `surety contract export exits 0 (${exp.stderr?.slice(-600)})`);
+    const doc = JSON.parse(exp.stdout);
+    const states = doc.enums?.PreviewState;
+    const reasons = doc.enums?.PreviewReason;
+    assert.deepEqual([...(states ?? [])].sort(), ['not_openable', 'open', 'openable'], `PreviewState (${show(states)})`);
+    assert.deepEqual([...(reasons ?? [])].sort(), ['environment_busy', 'no_running_service', 'redaction_unavailable', 'relay_unavailable'], `PreviewReason: M654's four, no new value (${show(reasons)})`);
+    const committed = JSON.parse(readFileSync(join(REPO_ROOT, 'packages', 'engine', 'api', 'schema.json'), 'utf8'));
+    assert.deepEqual([committed.enums?.PreviewState, committed.enums?.PreviewReason], [states, reasons], 'the committed api/schema.json declares them as exported');
+    assert.ok(served.length > 0, 'the cases served verdicts (this describe runs after the others in this file)');
+    const seen = new Set();
+    for (const s of served) {
+      assert.ok(states.includes(s.state), `${s.form}: state ${s.state} is a PreviewState`);
+      if (s.reason !== null) assert.ok(reasons.includes(s.reason), `${s.form}: reason ${s.reason} is a PreviewReason`);
+      seen.add(`${s.state}/${s.reason}`);
+    }
+    t.diagnostic(`served: ${[...seen].sort().join(', ')}`);
+  });
+});

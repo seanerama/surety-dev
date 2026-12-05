@@ -614,7 +614,8 @@
       "M620-the-connection-and-permission-check.test.mjs",
       "M621-qualification-in-the-configured-namespace.test.mjs",
       "M622-deploy-rollout-verification-logs-and-the-relay.test.mjs",
-      "M623-teardown-ownership-and-reconciliation.test.mjs"
+      "M623-teardown-ownership-and-reconciliation.test.mjs",
+      "M655-preview-verdict-on-kubernetes.test.mjs"
     ],
     "52": [
       "M624-a-static-site-on-a-disposable-cluster.test.mjs"
