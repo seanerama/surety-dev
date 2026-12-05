@@ -1,5 +1,5 @@
 {
-  "$comment": "The static-site Kubernetes preview as the Verifier states it (rows M73, M617 to M623; the M7 plan §3c DRAFT 1; D4 §§2, 5, 7, 13; the owner's Kubernetes rulings of 2026-10-29; SHAPES.md (kubernetes) and RECORD-k8s-followup.md with its addenda in the evidence batch of 2026-10-29; SEAM.md §§583 to 585). `events` and `columns` are in the contract document and M73 holds them both ways; every other key is served over HTTP or by the cluster calls and is read by rows M617 to M623 only. Where the sources were silent the names are the Builder's record's (5f67a8b5, b8a74377), fixed here so a later change to them is a change this table must be told of.",
+  "$comment": "The static-site Kubernetes preview as the Verifier states it (rows M73, M617 to M623; the M7 plan §3c DRAFT 1; D4 §§2, 5, 7, 13; the owner's Kubernetes rulings of 2026-10-29; SHAPES.md (kubernetes) and RECORD-k8s-followup.md with its addenda in the evidence batch of 2026-10-29; SEAM.md §§583 to 585). `events` and `columns` are in the contract document and M73 holds them both ways; every other key is served over HTTP or by the cluster calls and is read by rows M617 to M623 only. Where the sources were silent the names are the Builder's record's (5f67a8b5, b8a74377), fixed here so a later change to them is a change this table must be told of. Objection 245, the driver's ruling R-K1 (2026-12-05; SEAM.md §592): one adapter with the M7 plan §3n service mode — `modes` static and service; `outputs` node_service hosted beside static_site hosted and downloadable; the connection check gains `data_verbs` [{verb, resource, namespace, allowed}] (create, patch, delete on secrets, persistentvolumeclaims, statefulsets.apps; M658 (b)), kept out of `permissions`; `events` gains `deploy.image_recorded`; `columns` gains migration 0055's `kubernetes_image_records` (M656 (a)'s record keys), `operation_attempts.workload_facts` and `deployment_requests.recovery`; `enums` ImageIdentitySource, ClusterFailure (= `failure_codes`) and CredentialState (= `credential_states`), held by M73 exactly.",
   "adapter": "kubernetes",
   "adapter_version": "1",
   "label": "static-site Kubernetes preview",
@@ -7,8 +7,8 @@
   "image_path": "configmap_artifact",
   "access_methods": ["port_forward"],
   "artifact_max_bytes_default": 921600,
-  "modes": ["static"],
-  "outputs": [{ "kind": "static_site", "hosted": true, "downloadable": true }],
+  "modes": ["static", "service"],
+  "outputs": [{ "kind": "node_service", "hosted": true }, { "kind": "static_site", "hosted": true, "downloadable": true }],
   "kubectl_skew_minor_versions": 1,
   "kubectl_candidate_keys": ["path", "sha256", "source", "version"],
   "kubectl_sources": ["surety_tools", "system_path"],
@@ -36,8 +36,14 @@
   },
   "location_read_keys": ["access", "cluster", "context", "kubeconfig", "kubectl", "name", "namespace", "qualification_namespace"],
   "cluster_keys": ["ca_sha256", "id", "server"],
-  "connection_check_keys": ["at", "client_version", "cluster", "contexts", "credential", "failure", "identity", "namespace_exists", "namespaces", "namespaces_refused", "permissions", "qualification_namespace", "qualification_namespace_exists", "reachable", "server_version", "version_skew"],
+  "connection_check_keys": ["at", "client_version", "cluster", "contexts", "credential", "data_verbs", "failure", "identity", "namespace_exists", "namespaces", "namespaces_refused", "permissions", "qualification_namespace", "qualification_namespace_exists", "reachable", "server_version", "version_skew"],
   "permission_keys": ["allowed", "namespace", "resource", "verb", "why"],
+  "data_verb_keys": ["allowed", "namespace", "resource", "verb"],
+  "data_verbs": [
+    "create secrets", "create persistentvolumeclaims", "create statefulsets.apps",
+    "patch secrets", "patch persistentvolumeclaims", "patch statefulsets.apps",
+    "delete secrets", "delete persistentvolumeclaims", "delete statefulsets.apps"
+  ],
   "everyday_cluster_verbs": ["get namespaces/kube-system", "get namespaces/<namespace>"],
   "everyday_namespaced_verbs": [
     "create configmaps", "get configmaps", "list configmaps", "patch configmaps", "delete configmaps",
@@ -52,7 +58,17 @@
   "rollout_phases": ["progressing", "available", "failed", "unknown"],
   "reconcile_outcomes": ["applied", "absent", "partial", "conflicting", "unknown"],
   "qualification_answer_keys": ["adapter", "adapter_qualification", "adapter_version", "cases", "environment", "evidence", "qualification_run", "qualified"],
-  "events": ["deploy.credential_blocked", "deploy.credential_registered"],
+  "events": ["deploy.credential_blocked", "deploy.credential_registered", "deploy.image_recorded"],
   "credential_calls": ["start", "deploy", "qualify", "connection_check", "configure"],
-  "columns": { "environments": ["cluster_read"] }
+  "columns": {
+    "environments": ["cluster_read"],
+    "kubernetes_image_records": ["id", "candidate", "artifact_digest", "image_ref", "image_digest", "built_by", "published_by", "recorded_at"],
+    "operation_attempts": ["workload_facts"],
+    "deployment_requests": ["recovery"]
+  },
+  "enums": {
+    "ImageIdentitySource": ["image_label", "runtime_identity"],
+    "ClusterFailure": ["cluster_unreachable", "location_mismatch", "forbidden", "image_pull_failed", "rollout_timeout", "port_forward_failed", "context_not_found", "kubectl_version_skew", "credential_missing", "credential_unreadable", "credential_expired", "credential_rejected"],
+    "CredentialState": ["ok", "missing", "unreadable", "expired", "rejected"]
+  }
 }

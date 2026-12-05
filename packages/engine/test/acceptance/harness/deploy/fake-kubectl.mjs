@@ -134,7 +134,11 @@ if (rest[0] === 'config' && rest[1] === 'view') {
 if (cluster === null || cluster.reachable === false) fail(`Unable to connect to the server: dial tcp ${server.replace(/^https:\/\//, '')}: i/o timeout`);
 // A credential the server does not accept (an expired or revoked token): 401 on every call.
 if (cluster.unauthorized === true) fail('error: You must be logged in to the server (Unauthorized)');
-const denied = new Set(cluster.denied ?? []);
+// The scoped ServiceAccount never holds a verb on Secrets, PVCs or StatefulSets
+// (QUALIFICATION-BOOTSTRAP.md; the M7 plan §3n M658 (b); objection 245, R-K1;
+// SEAM.md §592): asked, the fake answers no, and such a write is Forbidden.
+const NEVER_HELD = ['create', 'patch', 'delete'].flatMap((v) => ['secrets', 'persistentvolumeclaims', 'statefulsets.apps'].map((r) => `${v} ${r}`));
+const denied = new Set([...(cluster.denied ?? []), ...NEVER_HELD]);
 const forbidden = (verb, resource, name = '') => fail(`Error from server (Forbidden): ${resource}${name ? ` "${name}"` : ''} is forbidden: User "${cluster.username ?? 'fake'}" cannot ${verb} resource "${resource}"`);
 
 const LKEYS = (labels) => labels ?? {};

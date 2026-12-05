@@ -3,7 +3,7 @@
 // owner's rulings of 2026-10-29 (the scoped ServiceAccount as the everyday
 // credential; namespace listing disabled); RECORD-k8s-followup.md (the
 // least-privilege list, 3a473868's subresources, 5f67a8b5);
-// contract/kubernetes.json; SEAM.md §§583, 586.
+// contract/kubernetes.json; SEAM.md §§583, 586, 592.
 //
 // (a) POST …/connection-check {} against a reachable cluster with the
 //     scoped credential: reachable, server and client versions, the skew,
@@ -12,7 +12,11 @@
 //     namespace, allowed, why}] = exactly the everyday verbs (the by-name
 //     namespace reads and the deployment-namespace verbs, pods/portforward
 //     asked as a subresource), cluster {server, id, ca_sha256}, at;
-//     namespaces null;
+//     namespaces null; data_verbs [{verb, resource, namespace, allowed}]:
+//     create, patch and delete on secrets, persistentvolumeclaims and
+//     statefulsets.apps, each allowed false for the scoped credential and
+//     kept out of permissions (the M7 plan §3n M658 (b); objection 245, the
+//     driver's ruling R-K1; SEAM.md §592);
 // (b) with a location body before the write: the same, writing nothing;
 // (c) a verb the credential lacks: forbidden naming the verb, resource and
 //     namespace;
@@ -134,7 +138,26 @@ describe('M620 the connection and permission check', () => {
     for (const c of pf) assert.deepEqual(c.argv.slice(c.argv.indexOf('can-i')), ['can-i', 'create', 'pods', '--subresource=portforward']);
     assert.ok(!canI.some((c) => c.argv.includes('pods/portforward')), 'never as a pod named portforward');
     assert.deepEqual(namespaceListings(J.allCalls).map((c) => c.argv.join(' ')), [], 'no namespace listed, nor asked whether it may be');
-    assert.ok(!J.okCalls.some((c) => c.argv.includes('can-i') && /watch|secrets|events/.test(c.argv.join(' '))), 'no watch, secrets or events asked');
+    // R-K1: the data verbs are asked (create, patch, delete only), never a read or a watch of a Secret.
+    const dataAsks = canI.filter((c) => /secrets|persistentvolumeclaims|statefulsets/.test(c.argv.join(' ')));
+    for (const c of dataAsks) assert.ok(KUBERNETES.data_verbs.includes(c.argv.slice(c.argv.indexOf('can-i') + 1, c.argv.indexOf('can-i') + 3).join(' ')), `only a data verb is asked of a data resource (${c.argv.join(' ')})`);
+    assert.ok(!J.okCalls.some((c) => c.argv.includes('can-i') && /watch|events/.test(c.argv.join(' '))), 'no watch or events asked');
+  });
+
+  test('(a) data_verbs: create, patch and delete on secrets, persistentvolumeclaims and statefulsets.apps in the namespace, each allowed false, none in permissions; never asked for', () => {
+    const d = J.ok.body.data_verbs;
+    assert.ok(Array.isArray(d), JSON.stringify(J.ok.body));
+    for (const x of d) {
+      assert.deepEqual(Object.keys(x).sort(), KUBERNETES.data_verb_keys, JSON.stringify(x));
+      assert.equal(x.namespace, NS, JSON.stringify(x));
+      assert.equal(x.allowed, false, `the scoped credential holds no ${x.verb} on ${x.resource}`);
+    }
+    assert.deepEqual(d.map((x) => `${x.verb} ${x.resource}`).sort(), [...KUBERNETES.data_verbs].sort());
+    const perms = J.ok.body.permissions.map((p) => `${p.verb} ${p.resource}`);
+    for (const v of KUBERNETES.data_verbs) assert.ok(!perms.includes(v), `${v} is not an everyday permission`);
+    assert.equal(J.ok.body.failure, null, 'a data verb the credential lacks is not a failure of the check');
+    const dataWrite = (c) => WRITES.includes(verbOf(c)) && (c.argv.some((x) => /^(secrets?|persistentvolumeclaims?|pvc|statefulsets?(\.apps)?)(\/|$)/.test(x)) || /"?kind"?:\s*"?(Secret|PersistentVolumeClaim|StatefulSet)\b/.test(c.stdin ?? ''));
+    assert.deepEqual(J.allCalls.filter(dataWrite).map((c) => c.argv.join(' ')), [], 'no write of a Secret, PVC or StatefulSet');
   });
 
   test('(b) a location before it is written: the same answer, nothing written or recorded', () => {
