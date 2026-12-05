@@ -335,7 +335,19 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
     const before = operationsOf(fx.home, p.id, 'deploy').map((o) => o.id);
     const request = await deploy(engine, p.id, c.id, 'alpha');
     const op = await ticksUntil(fx, p.id, () => operationsOf(fx.home, p.id, 'deploy').find((o) => !before.includes(o.id)), { what: `${what}: the deploy operation` });
-    const v = await ticksUntil(fx, p.id, () => withStore(fx.home, (db) => db.prepare('SELECT "id", "outcome", "deployment_generation", "missing", "identity_reads", "behavioral_results" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op.id)), { timeoutMs: 900_000, what: `${what}: the verification` });
+    const v = await ticksUntil(fx, p.id, () => withStore(fx.home, (db) => db.prepare('SELECT "id", "outcome", "deployment_generation", "missing", "identity_reads", "behavioral_results" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op.id)), { timeoutMs: 600_000, what: `${what}: the verification` }).catch((err) => {
+      // What the engine and the cluster show when no verification came.
+      log(`${what}: no verification`, withStore(fx.home, (db) => ({
+        operation: db.prepare('SELECT "status", "orchestration_stage", "outcome_detail" FROM "operations" WHERE "id" = ?').get(op.id),
+        attempts: db.prepare('SELECT "id", "status", "deployment_generation", "receipt", substr("reconciliation_reads", -800) AS "reads" FROM "operation_attempts" WHERE "operation" = ?').all(op.id),
+        rounds: db.prepare('SELECT "id", "status", "step" FROM "verification_rounds" WHERE "operation" = ?').all(op.id),
+        executions: db.prepare('SELECT x."id", x."status", c."key" FROM "check_executions" x JOIN "checks" c ON c."id" = x."check" WHERE x."environment" IS NOT NULL ORDER BY x.rowid DESC LIMIT 4').all(),
+        decisions: db.prepare(`SELECT "id", "kind", "status" FROM "decisions" WHERE "status" = 'open'`).all(),
+        work: db.prepare(`SELECT "id", "kind", "status", "blocker" FROM "work_items" WHERE "status" NOT IN ('complete', 'cancelled') ORDER BY "seq"`).all(),
+      })));
+      log('pods', kc('-n', NS, 'get', 'pods', '-o', 'wide').stdout);
+      throw err;
+    });
     log(`${what}: verification ${v.outcome} of generation ${v.deployment_generation} in ${Math.round((Date.now() - d0) / 1000)} s`, { missing: JSON.parse(v.missing ?? 'null'), behaviour: JSON.parse(v.behavioral_results ?? '[]').map((x) => [x.key, x.state]) });
     return { request, op, v };
   };
@@ -447,6 +459,15 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
   const writeR = await call(localPort, 'POST', `/tickets/${ticketId}/status`, { status: 'resolved' });
   steps.recover = { initiated: 'owner', request: { status: asked.status, body: asked.body?.authorization ?? asked.body }, verification: recoveryVerification, recovery: er.recovery, serving: er.serving, last_failure: er.last_failure, relay: rr.status, ticket_read: readR.body, ticket_write: writeR.body, automatic_rollback: false };
   log('after recovery', steps.recover);
+  // Until the owner rules on DECISIONS item 74 (objection 246): the superseded verified candidate's
+  // redeploy is refused CANDIDATE_SUPERSEDED, the read offers a fixed candidate, no recovery is recorded.
+  assert.equal(asked.status, 409, asked.text);
+  assert.equal(asked.body?.code, 'authorization_not_issued');
+  assert.ok((asked.body?.subject?.reasons ?? []).some((r) => r.code === 'CANDIDATE_SUPERSEDED'), JSON.stringify(asked.body));
+  assert.equal(steps.fail_v3.next_action?.action, 'deploy_a_fixed_candidate', JSON.stringify(steps.fail_v3.next_action));
+  assert.equal(steps.fail_v3.next_action?.superseded_verified_candidate, v2.id);
+  assert.equal(er.recovery, null, 'no recovery is recorded on a refused request');
+  assert.equal(er.serving.version, 'v2', 'v2 still serves after the refusal');
   assert.equal(readR.status, 200, 'the ticket is read after the failed release');
   assert.equal(writeR.status, 200, 'and written');
 
