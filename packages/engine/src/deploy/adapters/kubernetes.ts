@@ -866,32 +866,53 @@ export class KubernetesAdapter implements DeploymentAdapter {
       // What the apply made, if anything, is for reconcile to say.
       return { result: 'uncertain', steps };
     }
-    // The prior generation and the authorized cleanup: deleted, owned only.
+    // The authorized cleanup (earlier attempts' objects of this operation,
+    // none of them serving): deleted, owned only.
     let uncertain = false;
-    for (const u of [...cap.prior.map((p) => p.unit), ...cleanup]) {
-      const ul = info ? (this.locate(info, { unit: u }) ?? l) : l;
-      const d = await this.deleteOwned(ul, env, u, signal);
-      step('replace', `${u}: ${typeof d === 'string' ? d : 'left' in d ? d.left : `failed: ${d.failed}`}`);
-      if (typeof d !== 'string') uncertain = true;
-    }
+    const remove = async (units: readonly string[], what: string): Promise<void> => {
+      for (const u of units) {
+        const ul = info ? (this.locate(info, { unit: u }) ?? l) : l;
+        const d = await this.deleteOwned(ul, env, u, signal);
+        step(what, `${u}: ${typeof d === 'string' ? d : 'left' in d ? d.left : `failed: ${d.failed}`}`);
+        if (typeof d !== 'string') uncertain = true;
+      }
+    };
+    await remove(cleanup, 'replace');
+    // Make before break (D4 §5.2; COMPARISON §1, the defect of
+    // build/kubernetes-adapter): the prior generation keeps serving until
+    // this generation's Deployment is available. It is deleted (owned only)
+    // after that, and never when the rollout fails, is still progressing at
+    // the effect's deadline or the effect is aborted: the reconcile read then
+    // finds it there and says so (`partial` with the failure class, or
+    // `unknown` while progressing), and nothing that served is taken down.
+    const priorUnits = cap.prior.map((p) => p.unit);
+    const kept = (why: string) => {
+      if (priorUnits.length > 0) step('replace', `${priorUnits.join(', ')}: kept serving (${why})`);
+    };
     // The rollout, read until available, failed or the deadline.
     for (;;) {
-      if (signal.aborted) return { result: 'uncertain', steps };
+      if (signal.aborted) {
+        kept('the effect was aborted before this generation was available');
+        return { result: 'uncertain', steps };
+      }
       const r = await this.rollout(l, env, cap.generation, signal);
       if (r !== null && !('code' in r)) {
         await this.record(env, { status: r.status, failure: r.failure, operation: cap.operation });
         if (r.status.phase === 'available' && r.pod?.instance) {
           await this.rt.engine('deploy.workload_started', { attempt: cap.attempt, app: { ...r.pod.instance, exe: 'node', exe_sha256: null, argv: kubernetesStart(frozen.static.root, frozen.static.entry) } });
           step('rollout', `available: pod ${r.pod.name}, started at ${r.pod.instance.start_time}`);
+          await remove(priorUnits, 'replace');
           return { result: uncertain ? 'uncertain' : 'issued', steps };
         }
         if (r.status.phase === 'failed' && r.failure) {
           step('rollout', `${r.failure.code}: ${r.failure.reason}`);
-          return { result: 'issued', steps };
+          kept(`generation ${cap.generation}'s rollout failed`);
+          return { result: uncertain ? 'uncertain' : 'issued', steps };
         }
       }
       if (nowMs() > deadline - this.pollMs - 1000) {
         step('rollout', 'still progressing at the effect deadline: the reconcile read takes it up');
+        kept(`generation ${cap.generation} is not available yet`);
         return { result: uncertain ? 'uncertain' : 'issued', steps };
       }
       await sleep(this.pollMs);

@@ -502,6 +502,62 @@ test('replace: deploy g2 deletes g1\'s objects (owned, by UID) and leaves g2 app
   for (const d of deletes) assert.match(JSON.parse(d.stdin).preconditions.uid, /^[0-9a-f-]{36}$/, 'each delete carries its object\'s UID');
 });
 
+// Make before break (D4 §5.2; COMPARISON §1, the defect build/kubernetes-adapter carried: the prior
+// generation was deleted right after the apply, before the new rollout was available).
+test('make before break: g1 is deleted only after g2\'s Deployment is read available; the Deployment never takes a pod down before its replacement is ready (maxUnavailable 0)', async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.k.deploy(f.cap(1), ac())).result, 'issued');
+  const prior = objectsOf(ENV, 1).map((unit) => ({ unit, instance: null }));
+  const r = await f.k.deploy(f.cap(2, { prior }), ac());
+  assert.equal(r.result, 'issued', JSON.stringify(r.steps));
+  const calls = f.calls();
+  const g2Read = calls.findIndex((c) => c.argv.includes('get') && c.argv.includes('deployments.apps') && c.argv.includes(objectBase(ENV, 2)));
+  const firstDelete = calls.findIndex((c) => c.argv.includes('delete'));
+  assert.ok(g2Read >= 0 && firstDelete > g2Read, `the rollout of g2 read (call ${g2Read}) before g1's first delete (call ${firstDelete})`);
+  const order = r.steps.map((s) => s.step);
+  assert.ok(order.lastIndexOf('rollout') < order.indexOf('replace'), `the rollout available before the replace: ${order.join(', ')}`);
+  const dep = f.state().objects.find((o) => o.kind === 'Deployment' && o.name === objectBase(ENV, 2));
+  assert.deepEqual(dep.spec.strategy, { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } });
+});
+
+for (const [rollout, code] of [
+  ['deadline', 'rollout_timeout'],
+  ['image_pull', 'image_pull_failed'],
+]) {
+  test(`make before break: g2's rollout failing (${code}) leaves g1's three objects serving, nothing deleted; reconcile reads partial with the class`, async (t) => {
+    const f = fixture(t);
+    assert.equal((await f.k.deploy(f.cap(1), ac())).result, 'issued');
+    f.setScenario({ rollout_by_generation: { 2: rollout } });
+    const prior = objectsOf(ENV, 1).map((unit) => ({ unit, instance: null }));
+    const r = await f.k.deploy(f.cap(2, { prior }), ac());
+    assert.equal(r.result, 'issued', JSON.stringify(r.steps));
+    assert.equal(f.calls().filter((c) => c.argv.includes('delete')).length, 0, 'no delete is issued');
+    const names = f.state().objects.filter((o) => !o.deletionTimestamp).map((o) => o.name);
+    for (const n of [objectBase(ENV, 1), `${objectBase(ENV, 1)}-artifact`]) assert.ok(names.includes(n), `${n} is still there`);
+    assert.equal(f.state().objects.filter((o) => o.name === objectBase(ENV, 1)).length, 2, 'g1\'s Deployment and Service');
+    assert.ok(r.steps.some((s) => s.step === 'replace' && /kept serving/.test(s.detail)), JSON.stringify(r.steps));
+    const rec = await f.k.reconcile({ operation: 'op_x', kind: 'deploy', environment: ENV, prefix: '', digest: f.digest, targets: ['app'] }, { attempt: 'a', generation: 2, create_units: objectsOf(ENV, 2), prior, cleanup: [], stop_units: [], recorded_units: objectsOf(ENV, 2), expect: [] }, ac());
+    const j = judgeKubernetesReconcile({ ok: rec }, { kind: 'deploy', digest: f.digest, create_units: objectsOf(ENV, 2), prior, stop_units: [], recorded: objectsOf(ENV, 2) });
+    assert.equal(j.outcome, 'partial');
+    assert.equal(j.read.failure.code, code);
+  });
+}
+
+test('make before break: g2 still progressing at the effect deadline leaves g1 serving (nothing deleted), and reconcile reads unknown while it progresses', async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.k.deploy(f.cap(1), ac())).result, 'issued');
+  f.setScenario({ rollout_by_generation: { 2: 'progressing' } });
+  f.rt.config.values.adapter_effect_deadline = 2;
+  const prior = objectsOf(ENV, 1).map((unit) => ({ unit, instance: null }));
+  const r = await f.k.deploy(f.cap(2, { prior }), ac());
+  assert.equal(r.result, 'issued', JSON.stringify(r.steps));
+  assert.equal(f.calls().filter((c) => c.argv.includes('delete')).length, 0, 'no delete is issued');
+  assert.ok(r.steps.some((s) => s.step === 'replace' && /kept serving/.test(s.detail)), JSON.stringify(r.steps));
+  const rec = await f.k.reconcile({ operation: 'op_x', kind: 'deploy', environment: ENV, prefix: '', digest: f.digest, targets: ['app'] }, { attempt: 'a', generation: 2, create_units: objectsOf(ENV, 2), prior, cleanup: [], stop_units: [], recorded_units: objectsOf(ENV, 2), expect: [] }, ac());
+  const j = judgeKubernetesReconcile({ ok: rec }, { kind: 'deploy', digest: f.digest, create_units: objectsOf(ENV, 2), prior, stop_units: [], recorded: objectsOf(ENV, 2) });
+  assert.equal(j.outcome, 'unknown');
+});
+
 // ---- teardown's ownership (D4 §4.6) ---------------------------------------------------------------
 
 test('teardown deletes exactly its frozen objects: a same-named object without the labels, another environment\'s and another generation\'s objects remain; the namespace is never touched', async (t) => {

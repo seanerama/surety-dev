@@ -10,6 +10,8 @@
 //                  v1.36.6, the pinned kubectl's minor)
 //     namespaces: { <name>: <uid> }    (per cluster server: the same map)
 //     rollout: "available" | "progressing" | "image_pull" | "deadline"
+//     rollout_by_generation: { "<g>": <rollout> }  (that generation's
+//                  Deployment and pods instead of `rollout`)
 //     apply_fails: null | "after_configmap" (the ConfigMap made, then the
 //                  connection lost) | "unreachable"
 //     port_forward_fails: false | true
@@ -259,10 +261,11 @@ function untar(gz) {
 }
 
 const now = () => new Date().toISOString();
+const rolloutFor = (o) => (scenario.rollout_by_generation ?? {})[o.labels?.['surety.dev/generation']] ?? scenario.rollout ?? 'available';
 function makePods(dep) {
   const tmpl = dep.spec.template;
   const images = [...(tmpl.spec.initContainers ?? []), ...tmpl.spec.containers].map((c) => ({ name: c.name, image: c.image, digest: /sha256:[0-9a-f]{64}/.exec(c.image)?.[0] }));
-  const r = scenario.rollout ?? 'available';
+  const r = rolloutFor(dep);
   const podName = `${dep.name}-${createHash('sha256').update(dep.uid).digest('hex').slice(0, 10)}-abcde`;
   const status =
     r === 'image_pull'
@@ -281,7 +284,7 @@ function makePods(dep) {
   state.pods.push({ kind: 'Pod', namespace: dep.namespace, name: podName, uid: uid(), labels: tmpl.metadata.labels, creationTimestamp: now(), status, owner: dep.uid });
 }
 function depStatus(dep) {
-  const r = scenario.rollout ?? 'available';
+  const r = rolloutFor(dep);
   const base = { observedGeneration: 1, replicas: 1, updatedReplicas: 1 };
   if (r === 'available') return { ...base, availableReplicas: 1, readyReplicas: 1, conditions: [{ type: 'Available', status: 'True', reason: 'MinimumReplicasAvailable' }, { type: 'Progressing', status: 'True', reason: 'NewReplicaSetAvailable' }] };
   if (r === 'deadline') return { ...base, unavailableReplicas: 1, conditions: [{ type: 'Available', status: 'False', reason: 'MinimumReplicasUnavailable' }, { type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded', message: `ReplicaSet "${dep.name}-x" has timed out progressing.` }] };

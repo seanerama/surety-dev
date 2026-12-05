@@ -162,7 +162,9 @@ export function manifestsOf(x: ManifestInputs): Record<string, unknown>[] {
       replicas: 1,
       revisionHistoryLimit: 1,
       progressDeadlineSeconds: x.progressDeadlineSeconds,
-      strategy: { type: 'RollingUpdate' },
+      // Never fewer ready pods than wanted while one is replaced (make before
+      // break within the generation's Deployment: a restart of its pod).
+      strategy: { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } },
       selector: { matchLabels: selectorOf(x.environment, x.generation) },
       template: {
         metadata: { labels, annotations: { ...annotations, [A_CHECK]: `${tarSha}  ${ARTIFACT_DIR}/${TARBALL}\n` } },
