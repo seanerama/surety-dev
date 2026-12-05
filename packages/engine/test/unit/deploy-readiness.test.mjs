@@ -930,15 +930,20 @@ test('a kubernetes location whose credential is not usable: blocked, naming the 
   const { db, site } = builtStaticSite(t);
   nominationEvaluation(db, await readTreeKind(site.dir, site.revision));
   configure(db, 'alpha', KUBE_CONTENT);
+  // Main's readiness (DECISIONS item 42): a static site is ready only with
+  // the engine's serving check in the effective protected version.
+  effectiveV1(db);
+  db.prepare(`INSERT INTO checks (id, created_at, project, protected_version, key, kind, required, gate_kinds, definition_path, definition_hash, runner_class) VALUES ('chk_s', ?, 'prj_1', 'pv_1', 'surety-static-serving', 'post_deploy_serving', 1, '["alpha_complete"]', 'x', 'h', 'direct')`).run(AT);
   const readWith = (credentials) => readProject(db, { project: 'prj_1', credentials }).project;
   // No credential states given (a caller that judges none): ready, as before.
-  assert.equal(read(db).build.deploy_readiness.state, 'ready');
+  assert.equal(read(db).build.deploy_readiness.state, 'ready', JSON.stringify(read(db).build.deploy_readiness));
   // The main thread holds none of it: missing.
   const missing = readWith({}).build.deploy_readiness;
   assert.equal(missing.state, 'blocked');
   assert.equal(missing.environment, 'alpha');
   assert.equal(missing.decision, null);
   assert.equal(missing.credential.state, 'missing');
+  assert.deepEqual(missing.blocker, { what: 'credential_unusable', subject: 'deploy/kube_alpha' });
   assert.match(missing.reason, /^The environment alpha can host this output \(static site\) with kubernetes in static mode, but a deployment would be refused now: the location's deployment credential deploy\/kube_alpha is missing \(the engine holds no kubeconfig for deploy\/kube_alpha: .*\): Register the kubeconfig: POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_alpha"/);
   assert.match(readWith({}).now.reason, /It cannot be deployed to alpha yet: the location's deployment credential deploy\/kube_alpha is missing/);
   // Expired, as the main thread read it.
@@ -957,5 +962,6 @@ test('a kubernetes location whose credential is not usable: blocked, naming the 
   db.prepare(`UPDATE environment_configs SET status = 'secrets_changed' WHERE status = 'current'`).run();
   const changed = readWith({ 'deploy/kube_alpha': ok }).build.deploy_readiness;
   assert.equal(changed.state, 'blocked');
+  assert.deepEqual(changed.blocker, { what: 'config_secrets_changed', subject: null });
   assert.match(changed.reason, /records a secret value other than the one the engine holds now \(secrets_changed\): write it again, POST \/v1\/projects\/prj_1\/environments\/alpha\/config\/resolve-secrets\.$/);
 });

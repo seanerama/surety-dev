@@ -169,9 +169,9 @@ const MISSING =
 
 // ---- the status, every state -------------------------------------------------------------
 
-test('the served names: six states, five blockers (signoff_pending, DECISIONS item 44)', () => {
+test('the served names: six states, seven blockers (signoff_pending, DECISIONS item 44; credential_unusable and config_secrets_changed, the kubernetes adapter)', () => {
   assert.deepEqual([...SERVING_CHECK_STATES], ['present', 'awaiting_decision', 'approved', 'proposed', 'not_proposed', 'unread']);
-  assert.deepEqual([...BLOCKERS], ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending']);
+  assert.deepEqual([...BLOCKERS], ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending', 'credential_unusable', 'config_secrets_changed']);
 });
 
 test('a service declaring serving: proposed, awaiting_decision, approved, present, each named; holds_deployment false throughout', (t) => {

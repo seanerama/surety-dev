@@ -29,7 +29,15 @@ function upgraded(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const before = join(dir, 'before');
   mkdirSync(before);
-  for (const f of readdirSync(join(root, 'migrations'))) if (f !== MIGRATION) copyFileSync(join(root, 'migrations', f), join(before, f));
+  // Only the migrations numbered before 0053 first, then up to 0053 itself:
+  // a later migration (0054, the kubernetes cluster read) is applied after
+  // 0053 by an upgrade, never before it (migrate.ts refuses that order).
+  const upto = join(dir, 'upto');
+  mkdirSync(upto);
+  for (const f of readdirSync(join(root, 'migrations'))) {
+    if (f < MIGRATION) copyFileSync(join(root, 'migrations', f), join(before, f));
+    if (f <= MIGRATION) copyFileSync(join(root, 'migrations', f), join(upto, f));
+  }
   const db = new Database(join(dir, 'store.db'));
   t.after(() => db.close());
   migrate(db, before);
@@ -56,7 +64,7 @@ function upgraded(t) {
   db.prepare(`INSERT INTO "prototype_iterations" ("id", "created_at", "project", "seq", "mode", "status", "limits_json") VALUES ('it_1', ?, 'prj_1', 1, 'rapid_prototype', 'alpha_ready', '{}')`).run(AT);
   const snapshot = (table) => db.prepare(`SELECT * FROM "${table}" ORDER BY "id"`).all();
   const was = Object.fromEntries(['decisions', 'approvals', 'protected_versions', 'protected_proposals', 'findings', 'prototype_iterations'].map((t) => [t, snapshot(t)]));
-  migrate(db, join(root, 'migrations'));
+  migrate(db, upto);
   return { db, was, snapshot };
 }
 
