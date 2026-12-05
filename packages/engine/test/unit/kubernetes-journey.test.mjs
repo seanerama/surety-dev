@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { dirname, join } from 'node:path';
@@ -354,7 +354,10 @@ test('a static site to a kubernetes location through the engine: bound at the wr
     assert.ok(c.argv.includes('--kubeconfig=<kubeconfig>') && c.argv.includes('--context=alpha-ctx'), `every call names the kubeconfig and the context: ${c.argv.join(' ')}`);
   }
   assert.ok(!calls.some((c) => c.argv.includes('delete') && c.argv.some((a) => /\/namespaces\/[^/]+$/.test(a))), 'the namespace is never deleted');
-  assert.equal(existsSync(join(fx.home, 'run')) ? (await import('node:fs')).readdirSync(join(fx.home, 'run')).filter((n) => n.endsWith('.kubeconfig')).length : 0, 0, 'no kubeconfig file left');
+  // A call in flight (the observer's read) holds its 0600 file until it returns: none is left after.
+  const kubeconfigFiles = () => (existsSync(join(fx.home, 'run')) ? readdirSync(join(fx.home, 'run')).filter((n) => n.endsWith('.kubeconfig')).length : 0);
+  for (let i = 0; i < 50 && kubeconfigFiles() > 0; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(kubeconfigFiles(), 0, 'no kubeconfig file left');
 
   // A registered file gone before a start: the engine starts all the same
   // (the owner's ruling of 2026-10-29), records the credential blocked at
