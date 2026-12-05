@@ -103,6 +103,8 @@ describe('M659 upgrade to v2: make-before-break, one migration', () => {
     const ex = await tickUntil(fx.engine, project, () => postDeployExecutions(fx.home, v2.id)[0], { max: 30, what: 'v2\'s behaviour check' });
     await recordExit(fx.engine, ex.id, 0);
     await tickUntil(fx.engine, project, () => (verificationOf(fx.home, J.op2.id)?.outcome === 'verified' ? true : undefined), { max: 20, what: 'v2 verified' });
+    // (a) complete: v1 removed once v2 is verified (since d231acaa the removal may come at a later tick than the verification).
+    await tickUntil(fx.engine, project, () => (kube.deployments().some((d) => /-g1$/.test(d.name)) ? undefined : true), { max: 16, what: 'v1 removed after v2 verified' });
     J.er2 = (await envRead(ctx)).env;
     J.calls2 = kube.calls().slice(J.callsBefore2);
     J.timeline = kube.ready();
