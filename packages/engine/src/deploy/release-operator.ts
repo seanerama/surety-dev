@@ -153,6 +153,19 @@ export class ReleaseOperator {
     // with its action, and the start goes on (the owner's ruling of
     // 2026-10-29: never stop the whole engine, never silently).
     await this.rt.engine('deploy.credentials_at_start', { states: credentialStates(this.rt.home) }).catch((err) => log('deploy credentials', err));
+    // What the kubernetes adapter can serve a relay with, in the store
+    // worker's memory before the API serves (row M655): the adapter present,
+    // the deploy credentials' states, and every pinned kubectl the store's
+    // kubernetes configurations name, checked on this host now. From here
+    // the adapter reports each change itself (adapters/kubernetes.ts).
+    const kubernetes = this.kubernetes;
+    kubernetes.reporter = (facts) => this.rt.store.call('deploy.kubernetes_host', facts);
+    const pins = await this.rt.read<{ path: string; sha256: string }[]>('deploy.kubernetes_pins').catch((err) => {
+      log('kubernetes host', err);
+      return [] as { path: string; sha256: string }[];
+    });
+    for (const p of pins) kubernetes.pinned(p);
+    kubernetes.reportHost();
     // The launch socket, once recovery has closed every earlier launch (D4
     // §9.2: before the engine accepts any launch request), and the real
     // adapter that creates the units its launchers connect from.

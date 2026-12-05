@@ -50,7 +50,8 @@ import { nowMs } from '../../clock.js';
 import { runKubectl, startKubectl, type KubectlResult } from '../../invoke/kubectl.js';
 import { heldSecret, redactText } from '../../records/redact.js';
 import { log } from '../../runtime.js';
-import { credentialState, markCredentialAccepted, markCredentialRejected } from '../../setup/deploy-secrets.js';
+import { credentialState, credentialStates, markCredentialAccepted, markCredentialRejected } from '../../setup/deploy-secrets.js';
+import { kubectlKey } from '../../store/transitions/settings.js';
 import { type CredentialState, kubeconfigText } from '../credential-state.js';
 import type { DeployDetail } from '../../store/transitions/deploy.js';
 import type {
@@ -309,9 +310,51 @@ export class KubernetesAdapter implements DeploymentAdapter {
 
   // ---- kubectl --------------------------------------------------------------------------------
 
+  // ---- what this adapter can serve a relay with, reported to the store (row M655) --------------
+
+  // Set by the release operator at start: how the facts below reach the
+  // store worker's memory (store/transitions/settings.ts KubernetesHost),
+  // the one source the preview verdict and the relay route read. null: an
+  // adapter made for one call (deploy/commands.ts kubernetesOf) reports
+  // nothing.
+  reporter: ((facts: { present?: boolean; credentials?: Record<string, CredentialState>; kubectl?: Record<string, string | null> }) => Promise<unknown>) | null = null;
+  // Every pinned kubectl checked since this start, by kubectlKey: why it
+  // cannot be used, or null.
+  private readonly pins = new Map<string, string | null>();
+  // The deploy credentials this adapter has found the API server rejecting.
+  private readonly rejectedRefs = new Set<string>();
+
+  private report(facts: Parameters<NonNullable<KubernetesAdapter['reporter']>>[0]): void {
+    if (this.reporter === null) return;
+    void this.reporter(facts).catch((err) => log('kubernetes host', err));
+  }
+
+  // Everything at once: the adapter present, the deploy credentials as the
+  // main thread reads them now, the kubectl checked so far.
+  reportHost(): void {
+    this.report({ present: true, credentials: credentialStates(this.rt.home), kubectl: Object.fromEntries(this.pins) });
+  }
+
+  // The deploy credentials as the main thread reads them now (after a
+  // registration, a rejection or an acceptance after one).
+  reportCredentials(): void {
+    this.report({ credentials: credentialStates(this.rt.home) });
+  }
+
   private readonly hashed = new Map<string, string>();
-  // The pinned kubectl: null when it is the configured file, otherwise why not.
+  // The pinned kubectl: null when it is the configured file, otherwise why
+  // not. A change from what was last found is reported.
   pinned(k: { path: string; sha256: string }): string | null {
+    const why = this.pinCheck(k);
+    const key = kubectlKey(k);
+    if (!this.pins.has(key) || this.pins.get(key) !== why) {
+      this.pins.set(key, why);
+      this.report({ kubectl: Object.fromEntries(this.pins) });
+    }
+    return why;
+  }
+
+  private pinCheck(k: { path: string; sha256: string }): string | null {
     let st;
     try {
       st = statSync(k.path);
@@ -396,13 +439,18 @@ export class KubernetesAdapter implements DeploymentAdapter {
       // registered (setup/deploy-secrets.ts), and every call says so.
       if (code === 'credential_rejected') {
         markCredentialRejected(l.loc.kubeconfig, firstLine(r.stderr));
+        this.rejectedRefs.add(l.loc.kubeconfig);
+        this.reportCredentials();
         const c = credentialState(this.rt.home, l.loc.kubeconfig);
         return { ok: false, failure: 'unavailable', code, detail: `${detail}; the API server does not accept the credential ${l.loc.kubeconfig}: ${c.action ?? 'register a new kubeconfig'}` };
       }
       return { ok: false, failure: 'unavailable', code, detail };
     }
     // The server answered this credential (a `config` call reaches none).
-    if (args[0] !== 'config') markCredentialAccepted(l.loc.kubeconfig);
+    if (args[0] !== 'config') {
+      markCredentialAccepted(l.loc.kubeconfig);
+      if (this.rejectedRefs.delete(l.loc.kubeconfig)) this.reportCredentials();
+    }
     return { ok: true, stdout: r.stdout, stderr: r.stderr };
   }
 

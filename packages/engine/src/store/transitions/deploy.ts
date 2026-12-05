@@ -32,7 +32,7 @@ import { type AlphaGapState, gapAuthoringUnderWay, gapReason, queueAlphaGapAutho
 import { cancelExecution, readDue, refuseUnsupervised, registerExecutions } from './checks.js';
 import { getWorkItem, observeTrigger, transitionWork } from './work.js';
 import { quarantineDomain, recordPeak } from './runs.js';
-import { effectivePreviewMax, effectiveProfileMax, engineSettings, projectOptions, projectPolicy, serviceHostRunning } from './settings.js';
+import { effectivePreviewMax, effectiveProfileMax, engineSettings, kubectlKey, kubernetesHostFacts, projectOptions, projectPolicy, serviceHostRunning } from './settings.js';
 import { hostEligibility, observedHostFacts, type HostQualificationRow } from './trust.js';
 import { seamHostChecks } from '../../testing/seam.js';
 import { serviceAdmissionHold } from './envelope.js';
@@ -64,7 +64,7 @@ import type { TreeAnswer } from '../../deploy/output-kind.js';
 import { bindTarget, confirmRequired, consumeConfirmation, outsideTarget, targetAnswer, targetBindingOf } from './deploy-target.js';
 import { recordDelegatedAction } from './delegation.js';
 import { recordRestoreEvaluation, restoreFacts, restoreOfAuthorization } from './restore.js';
-import { CREDENTIAL_STATES, type CredentialState, missingCredential } from '../../deploy/credential-state.js';
+import { CREDENTIAL_STATES, type CredentialState, REGISTER, missingCredential } from '../../deploy/credential-state.js';
 
 type Db = Tx['db'];
 
@@ -4234,6 +4234,20 @@ function relayChecks(db: Db, env: EnvRow): { refusal: Refusal } | { target: Rela
   // An environment with no deployment prefix (no adapter) runs nothing.
   const svc = env.prefix === null ? null : runningService(db, env.id);
   if (svc === null) return { refusal: new Refusal(409, 'no_running_service', `No service of ${env.name} runs: there is nothing to relay to.`, 'Deploy the environment, then open its relay.', { environment: env.id }) };
+  // A kubernetes generation is supervised by its cluster: `attached` once the
+  // adapter read its rollout complete and recorded its workload started
+  // (deploy.workload_started); before that its rollout is not complete as
+  // last reconciled, and there is nothing to relay to (row M655). The
+  // engine never screens a port-forward, so redaction_unavailable has no
+  // kubernetes meaning.
+  if (env.adapter === 'kubernetes' && svc.supervision !== 'attached') {
+    return {
+      refusal: new Refusal(409, 'no_running_service', `No generation of ${env.name} is rolled out on its cluster as last reconciled: its rollout was not read complete, so there is nothing to relay to.`, 'Deploy the environment (or wait for its rollout), then open its relay.', {
+        environment: env.id,
+        attempt: svc.attempt,
+      }),
+    };
+  }
   if (svc.supervision !== 'attached') {
     return { refusal: new Refusal(409, 'redaction_unavailable', `The service of ${env.name} survived an engine restart or lost its control channel: the engine cannot screen it, so no relay opens.`, 'Redeploy or tear down the environment; then open the relay to the new service.', { environment: env.id, attempt: svc.attempt }) };
   }
@@ -4245,10 +4259,72 @@ function relayChecks(db: Db, env: EnvRow): { refusal: Refusal } | { target: Rela
   const content = config ? configContent(config) : null;
   const port = content ? (content.adapter === 'kubernetes' ? (content.access as { local_port?: number } | undefined)?.local_port : content.port) : undefined;
   if (!Number.isInteger(port)) return { refusal: new Refusal(409, 'no_running_service', `The configuration ${env.name}'s service was launched with could not be read.`, 'Redeploy the environment.', { environment: env.id }) };
+  // A kubernetes environment's relay is the adapter's kubectl port-forward:
+  // what it needs of the location, the kubectl, the credential and the
+  // cluster as last read (row M655).
+  if (env.adapter === 'kubernetes') {
+    const refusal = kubernetesRelayRefusal(db, env, content);
+    if (refusal !== null) return { refusal };
+    return { target: { environment: env.id, name: env.name, adapter: env.adapter, config: config?.id ?? null, attempt: svc.attempt, generation: svc.generation, port: port as number, relay: relayOf(db, env.id) } };
+  }
   // The host's side of the relay (deploy/service-host.ts), reported by the
   // main thread when it started (settings.ts serviceHostRunning).
   if (!serviceHostRunning()) return { refusal: new Refusal(409, 'relay_unavailable', 'This engine runs no service host (no real deployment adapter), so it has no relay to open.', 'Open the relay on an engine that deploys with local_service.', { environment: env.id }) };
   return { target: { environment: env.id, name: env.name, adapter: env.adapter, config: config?.id ?? null, attempt: svc.attempt, generation: svc.generation, port: port as number, relay: relayOf(db, env.id) } };
+}
+
+// The cluster failures a stored read can carry that mean the location cannot
+// serve a relay now (the kubectl cannot reach or trust its cluster through
+// the location). A rollout's failure (image_pull_failed, rollout_timeout) is
+// a generation's, not the relay's: the serving generation's relay is judged
+// without it. port_forward_failed is the host's at open time, as
+// relay_port_in_use is, and no verdict. A credential's state is judged from
+// the main thread's report (settings.ts kubernetesHostFacts), never from a
+// stored failure that a registration since has made stale.
+export const RELAY_BLOCKING_FAILURES = ['cluster_unreachable', 'location_mismatch', 'forbidden', 'context_not_found', 'kubectl_version_skew'] as const;
+
+// Why a kubernetes environment's relay cannot be opened now (row M655), in
+// this order: no kubernetes adapter in this engine; the running
+// generation's location not bound to a cluster; its pinned kubectl not
+// checked usable on this host since this start; its deploy credential not
+// ok (or its token past its expiry now); a stored connection failure. Each
+// `relay_unavailable` with the engine's sentence naming which. null: none.
+function kubernetesRelayRefusal(db: Db, env: EnvRow, content: ConfigContent | null): Refusal | null {
+  const refuse = (why: string, action: string, extra: Record<string, unknown> = {}) =>
+    new Refusal(409, 'relay_unavailable', `The relay to ${env.name} cannot be opened now: ${why}.`, action, { environment: env.id, ...extra });
+  const host = kubernetesHostFacts();
+  if (!host.present) return refuse('this engine runs no kubernetes adapter, so it has no port-forward to open', 'Open the relay on an engine that started its kubernetes adapter.');
+  const loc = (content?.location ?? null) as { kubeconfig?: unknown; cluster?: unknown } | null;
+  if (!loc || typeof loc.cluster !== 'object' || loc.cluster === null) {
+    return refuse('the configuration its running generation was deployed with names no location bound to a cluster', 'Write the configuration again (PUT …/config binds the location), deploy, then open the relay.');
+  }
+  const kubectl = content?.kubectl as { path?: unknown; sha256?: unknown } | undefined;
+  if (typeof kubectl?.path !== 'string' || typeof kubectl.sha256 !== 'string') {
+    return refuse('the configuration names no pinned kubectl', 'Write the configuration again with its kubectl {path, sha256}, deploy, then open the relay.');
+  }
+  const key = kubectlKey({ path: kubectl.path, sha256: kubectl.sha256 });
+  if (!(key in host.kubectl)) {
+    return refuse(`the pinned kubectl ${kubectl.path} has not been checked on this host since the engine started`, 'Run the connection check (POST …/connection-check {}), then open the relay.', { kubectl: kubectl.path });
+  }
+  const unusable = host.kubectl[key];
+  if (unusable !== null && unusable !== undefined) {
+    return refuse(`the pinned kubectl cannot be used (${unusable})`, `Restore ${kubectl.path} with SHA-256 ${kubectl.sha256}, or write the configuration with another kubectl, then open the relay.`, { kubectl: kubectl.path });
+  }
+  if (typeof loc.kubeconfig === 'string') {
+    const c = host.credentials[loc.kubeconfig] ?? missingCredential(loc.kubeconfig);
+    const expired = c.state === 'ok' && c.expires_at !== null && Date.parse(c.expires_at) <= Date.now();
+    if (c.state !== 'ok' || expired) {
+      const state = expired ? 'expired' : c.state;
+      const reason = expired ? `its token expired at ${c.expires_at}` : (c.reason ?? 'not usable').replace(/\.\s*$/, '');
+      return refuse(`its deployment credential ${c.ref} is ${state} (${reason})`, c.action ?? `Register the kubeconfig again: ${REGISTER(c.ref, c.path)}.`, { credential: { ref: c.ref, state } });
+    }
+  }
+  const row = db.prepare('SELECT "cluster_read" FROM "environments" WHERE "id" = ?').get(env.id) as { cluster_read: string | null } | undefined;
+  const failure = parseJson<ClusterRead>(row?.cluster_read ?? null)?.failure ?? null;
+  if (failure && (RELAY_BLOCKING_FAILURES as readonly string[]).includes(failure.code)) {
+    return refuse(`the cluster's last read failed ${failure.code} (${failure.reason.replace(/\.\s*$/, '')}, at ${failure.at})`, 'Run the connection check (POST …/connection-check {}) and correct what it names, then open the relay.', { class: failure.code });
+  }
+  return null;
 }
 
 // The verdict for one environment, from the store as it stands.
@@ -4599,6 +4675,19 @@ export function workloadStarted(tx: Tx, args: { attempt: string; app: Instance &
   const app = { pid: args.app.pid, start_time: args.app.start_time, exe: String(args.app.exe ?? ''), exe_sha256: args.app.exe_sha256 ?? null, argv: Array.isArray(args.app.argv) ? args.app.argv.map(String) : [] };
   tx.db.prepare('UPDATE "operation_attempts" SET "app_instance" = ? WHERE "id" = ?').run(JSON.stringify(app), a.id);
   return { recorded: true };
+}
+
+// Every pinned kubectl a kubernetes configuration of this store names
+// ({path, sha256}, distinct): what the adapter checks on this host at start
+// (deploy/release-operator.ts; row M655).
+export function kubernetesPins(db: Db): { path: string; sha256: string }[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT json_extract("content", '$.kubectl.path') AS "path", json_extract("content", '$.kubectl.sha256') AS "sha256" FROM "environment_configs"
+       WHERE json_extract("content", '$.adapter') = 'kubernetes'`,
+    )
+    .all() as { path: unknown; sha256: unknown }[];
+  return rows.filter((r): r is { path: string; sha256: string } => typeof r.path === 'string' && typeof r.sha256 === 'string');
 }
 
 // What the kubernetes adapter needs to reach an environment's objects: the

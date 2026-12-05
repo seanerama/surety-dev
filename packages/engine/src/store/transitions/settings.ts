@@ -6,6 +6,7 @@
 import type { Database } from 'better-sqlite3';
 
 import type { AuthoritySetting } from '../../checks/classify.js';
+import type { CredentialState } from '../../deploy/credential-state.js';
 
 import { type Policy, effectiveOf, projectPolicyDefaults } from '../../config/project-policy.js';
 
@@ -57,6 +58,49 @@ export function setServiceHost(present: boolean): void {
 
 export function serviceHostRunning(): boolean {
   return serviceHost;
+}
+
+// What this engine's kubernetes adapter can serve a relay with, as the main
+// thread reported it (deploy/adapters/kubernetes.ts reportHost; row M655):
+// whether the adapter runs in this process (`present`, reported once it is
+// built at start); every deploy credential's state as the main thread last
+// read it (setup/deploy-secrets.ts credentialStates: at start, at a
+// registration, when the API server rejects or accepts one again, and with
+// every read the API hands credentials to); and every pinned kubectl the
+// adapter has checked since this start, by `kubectlKey`, with why it cannot
+// be used (null: usable). Not reported is not known: a credential the map
+// does not hold is `missing`, a kubectl it does not hold is unchecked, and
+// neither serves a relay. Held in the worker's memory, never stored.
+export interface KubernetesHost {
+  present: boolean;
+  credentials: Record<string, CredentialState>;
+  kubectl: Record<string, string | null>;
+}
+let kubernetesHost: KubernetesHost = { present: false, credentials: {}, kubectl: {} };
+
+export const kubectlKey = (k: { path: string; sha256: string }): string => `${k.path}#${k.sha256}`;
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+export function setKubernetesHost(patch: unknown): void {
+  if (!isRecord(patch)) return;
+  const next = { ...kubernetesHost };
+  if (typeof patch.present === 'boolean') next.present = patch.present;
+  if (isRecord(patch.credentials)) {
+    const credentials: Record<string, CredentialState> = {};
+    for (const [ref, c] of Object.entries(patch.credentials)) if (isRecord(c) && typeof c.state === 'string') credentials[ref] = c as unknown as CredentialState;
+    next.credentials = credentials;
+  }
+  if (isRecord(patch.kubectl)) {
+    const kubectl: Record<string, string | null> = {};
+    for (const [key, why] of Object.entries(patch.kubectl)) kubectl[key] = typeof why === 'string' ? why : null;
+    next.kubectl = kubectl;
+  }
+  kubernetesHost = next;
+}
+
+export function kubernetesHostFacts(): KubernetesHost {
+  return kubernetesHost;
 }
 
 export function engineSettings(): EngineSettings {

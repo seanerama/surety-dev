@@ -25,7 +25,7 @@ import { KUBECTL_SKEW_MAX, KubernetesAdapter, hostKubectl, skewReason, versionSk
 import { type KubernetesContent, checkKubectl, checkLocation, isKubernetes } from './kubernetes-config.js';
 import { tarGzOfManifest } from './tarball.js';
 import type { ManifestEntry } from './artifact.js';
-import { type CredentialCall, requireCredential } from '../setup/deploy-secrets.js';
+import { type CredentialCall, credentialStates, requireCredential } from '../setup/deploy-secrets.js';
 
 // A kubernetes location's credential checked before a call that uses it
 // (the owner's ruling of 2026-10-29: a missing or expired credential blocks
@@ -205,7 +205,7 @@ export async function prepareResolveSecrets(rt: Runtime, project: string, name: 
 // a port another listener holds is refused, that listener untouched.
 export async function prepareRelayOpen(rt: Runtime, project: string, name: string, body: unknown): Promise<Record<string, unknown>> {
   noBody(body);
-  const t = await rt.read<{ environment: string; adapter: string; config: string | null; attempt: string; generation: number | null; port: number }>('environment.relay_target', { project, environment: name });
+  const t = await rt.read<{ environment: string; adapter: string; config: string | null; attempt: string; generation: number | null; port: number }>('environment.relay_target', { project, environment: name, credentials: credentialStates(rt.home) });
   // A kubernetes environment's relay (SHAPES.md (kubernetes) §3): the
   // engine's `kubectl port-forward` to its Service on 127.0.0.1:<local_port>.
   if (t.adapter === 'kubernetes') {

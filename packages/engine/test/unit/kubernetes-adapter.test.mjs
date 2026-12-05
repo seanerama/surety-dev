@@ -32,6 +32,7 @@ const { holdSecret } = await import(join(dist, 'records', 'redact.js'));
 const { staticServer } = await import(join(dist, 'deploy', 'static-site.js'));
 const { digestOfManifest } = await import(join(dist, 'deploy', 'artifact.js'));
 const { readCall } = await import(join(dist, 'deploy', 'adapter.js'));
+const { kubectlKey } = await import(join(dist, 'store', 'transitions', 'settings.js'));
 const server = join(dist, 'design', 'preview', 'server.mjs');
 const { staticArgs, treeIdentity } = await import(server);
 
@@ -910,4 +911,42 @@ test('a kubeconfig the engine does not hold: the connection check names credenti
   assert.equal(chk.credential.state, 'missing');
   assert.match(chk.credential.action, /^Register the kubeconfig: POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_never", "path": "<absolute path of the kubeconfig file, mode 600>", "format": "kubeconfig"\}\.$/);
   assert.equal(f.calls().length, before);
+});
+
+// Row M655: what the adapter can serve a relay with reaches the store worker's memory through its
+// reporter (the release operator's store call), each change once.
+test('the adapter reports what a relay needs: every pinned kubectl checked, each change once; the host at once; a rejected credential and its acceptance after', async (t) => {
+  const f = fixture(t);
+  const reports = [];
+  f.k.reporter = async (facts) => reports.push(structuredClone(facts));
+  const key = kubectlKey(f.content.kubectl);
+  assert.equal(f.k.pinned(f.content.kubectl), null);
+  assert.equal(f.k.pinned(f.content.kubectl), null);
+  assert.deepEqual(reports, [{ kubectl: { [key]: null } }], 'one report for the first check, none for the same answer');
+  const other = { path: join(f.base, 'no-kubectl'), sha256: 'e'.repeat(64) };
+  assert.match(f.k.pinned(other), /is not a file on this host/);
+  assert.deepEqual(reports.at(-1), { kubectl: { [key]: null, [kubectlKey(other)]: `kubectl ${other.path} is not a file on this host` } });
+  f.k.reportHost();
+  const host = reports.at(-1);
+  assert.equal(host.present, true);
+  assert.equal(host.credentials['deploy/kube_alpha'].state, 'ok');
+  assert.deepEqual(Object.keys(host.kubectl).sort(), [key, kubectlKey(other)].sort());
+  // The server rejects the token: the credentials reported rejected; a new
+  // file registered and a call answered: reported once more, ok.
+  const n = reports.length;
+  f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'surety-deployer', unauthorized: true } } });
+  await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
+  const rejected = reports.slice(n).filter((r) => r.credentials);
+  assert.equal(rejected.length, 1, JSON.stringify(reports.slice(n)));
+  assert.equal(rejected[0].credentials['deploy/kube_alpha'].state, 'rejected');
+  f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'surety-deployer' } } });
+  const file = join(f.base, 'rotated.kubeconfig');
+  writeFileSync(file, kubeconfigWith('fresh-token-not-a-credential'), { mode: 0o600 });
+  registerDeploySecret(f.home, { ref: 'deploy/kube_alpha', path: file, format: 'kubeconfig' });
+  const m = reports.length;
+  assert.equal((await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl })).failure, null);
+  const accepted = reports.slice(m).filter((r) => r.credentials);
+  assert.equal(accepted.length, 1, 'the acceptance after a rejection reported once');
+  assert.equal(accepted[0].credentials['deploy/kube_alpha'].state, 'ok');
+  assert.ok(!JSON.stringify(reports).includes('fresh-token-not-a-credential') && !JSON.stringify(reports).includes('fake-token-not-a-credential'), 'never a token in a report');
 });

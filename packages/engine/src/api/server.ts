@@ -326,6 +326,8 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
               .call('engine', { name: 'deploy.credential_registered', args: { ...credentialEvent(credentialState(state.home, ref.ref)), format: ref.format, contexts: ref.contexts } })
               .catch((err: unknown) => log('deploy credential', err, { ref: ref.ref }));
             await state.runtime?.deploy?.markChangedSecrets().catch((err: unknown) => log('deploy credential', err, { ref: ref.ref }));
+            // The preview verdict judges a kubernetes relay by it (row M655).
+            state.runtime?.deploy?.kubernetes?.reportCredentials();
           }
           return { status: 200, body };
         },
@@ -996,12 +998,12 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
       // Rapid prototype, slice E1 (R7, R9): the iterations, one iteration's
       // usage, limits and Alpha, and its receipt as a download. Reads.
       if (rest.length === 1 && rest[0] === 'iterations' && get) {
-        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iterations.list', args: { project } }) }) };
+        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iterations.list', args: { project, credentials: credentialStates(state.home) } }) }) };
       }
       if (rest.length === 2 && rest[0] === 'iterations' && get) {
         const iteration = decodeSegment(rest[1]!);
         if (iteration === null) return null;
-        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iteration.read', args: { project, iteration } }) }) };
+        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iteration.read', args: { project, iteration, credentials: credentialStates(state.home) } }) }) };
       }
       // Slice E2 (R4, R8): Stop and Discard of an iteration, each two steps
       // through its confirmation; the running engine's facts about each of

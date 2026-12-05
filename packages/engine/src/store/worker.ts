@@ -87,7 +87,7 @@ import {
   storedRecords,
 } from './transitions/records.js';
 import { type CredentialFacts, admitTurn as admitAssistantTurn, admittedTurns, assistantStateBody, authorizeTurnLaunch, claimOf, endTurn, recordTurnUsage, requestTurnCancel, turnDispatched, turnLaunched, turnLimitCheck, turnOf, unendedTurns } from './transitions/assistant.js';
-import { type EngineSettings, engineSettings, setEngineSettings, setServiceHost } from './transitions/settings.js';
+import { type EngineSettings, engineSettings, setEngineSettings, setKubernetesHost, setServiceHost } from './transitions/settings.js';
 import { setCheckLimits } from '../checks/limits.js';
 import { ENGINE_ACTOR, type Actor, type Tx, transact } from './transitions/tx.js';
 import { chainBoundary, resumeWork } from './transitions/work.js';
@@ -168,6 +168,7 @@ import {
   qualificationAttemptRunning,
   runArtifacts,
   qualificationHostFacts,
+  kubernetesPins,
   kubernetesTarget,
   recordClusterRead,
   recordCredentialBlocked,
@@ -449,6 +450,7 @@ const READS: Record<string, (db: Database.Database, args: any) => unknown> = {
   'environment.relay_target': (d, a) => relayTarget(d, a),
   'deploy.relay_check': (d, a) => relayCheck(d, a),
   'deploy.kubernetes_target': (d, a) => kubernetesTarget(d, a),
+  'deploy.kubernetes_pins': (d) => kubernetesPins(d),
   'deploy.link_adapter': (d, a: { environment: string }) => d.prepare('SELECT "adapter" FROM "environments" WHERE "id" = ?').get(a.environment) ?? null,
   'deploy.observations_due': (d, a) => observationsDue(d, a),
   'deploy.observation_plan': (d, a) => observationPlan(d, a),
@@ -1001,6 +1003,11 @@ const OPS: Record<string, (args: any) => unknown> = {
   read: (a: { name: string; args: unknown }) => {
     const read = READS[a.name];
     if (!read) throw new Error(`unknown read ${a.name}`);
+    // A read the API hands the deploy credentials' states to (as the main
+    // thread read them for it) refreshes what the preview verdict judges a
+    // kubernetes relay by (row M655), before it is served: one source.
+    const credentials = (a.args as { credentials?: unknown } | null | undefined)?.credentials;
+    if (credentials !== undefined) setKubernetesHost({ credentials });
     return read(store(), a.args);
   },
   engine: (a: { name: string; args: unknown }) => {
@@ -1020,6 +1027,9 @@ const OPS: Record<string, (args: any) => unknown> = {
   // Whether a service host runs in this engine now (no store write; row
   // M654): the relay route and the preview verdict read it.
   'deploy.service_host': (a: { present: boolean }) => setServiceHost(a?.present === true),
+  // What the kubernetes adapter can serve a relay with (no store write; row
+  // M655): the preview verdict and the relay route read it.
+  'deploy.kubernetes_host': (a: unknown) => setKubernetesHost(a),
   // The runner self-test's boxes running now, for the resource envelope (no
   // store write; review m6).
   'envelope.self_test_boxes': (a: { boxes: SelfTestBox[] }) => setSelfTestBoxes(Array.isArray(a.boxes) ? a.boxes : []),
