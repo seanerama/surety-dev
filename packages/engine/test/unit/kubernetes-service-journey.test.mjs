@@ -211,12 +211,10 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   for (const path of [`/v1/projects/${project}`, `/v1/projects/${project}/environments/alpha`, `/v1/projects/${project}/environments`, '/v1/projects', `/v1/projects/${project}/environments/alpha/images`]) assert.equal((await engine.get(path)).status, 200, path);
   assert.deepEqual([requests(), operations()], [r0, o0]);
 
-  // M660 (b), (c): the owner's redeploy of the verified candidate is its recovery (here the
-  // newest record of the candidate is the bad image, so the owner first records the good one again).
-  t.diagnostic('the newest image record of a candidate is what deploys: recovery records the verified image again');
+  // M660 (b), (c): the owner's redeploy of the verified candidate is its recovery, and (driver ruling
+  // R-K3) it deploys the image record verified for it, never the candidate's newer, failed record.
   setScenario({ rollout_by_generation: {} });
-  const regood = registry.put('ticket', { 'io.surety.artifact_digest': artifact, 'io.surety.version': 'v1' }, 4);
-  assert.equal((await record(`${REGISTRY_HOST}/ticket@${regood}`)).status, 201);
+  const opsBefore = operationsOf(fx.home, project, 'deploy').map((o) => o.id);
   const recover = await requestDeployment(engine, project, ctx.candidate.id, 'alpha');
   assert.ok([200, 201].includes(recover.status), recover.text);
   const recovery = await tickUntil(engine, project, () => {
@@ -226,9 +224,16 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   }, { max: 12, what: 'the recovery recorded with its generation' });
   t.diagnostic(`recovery: ${JSON.stringify(recovery)}`);
   assert.deepEqual([recovery.initiated_by, recovery.from_generation, recovery.serving_generation, recovery.to_generation], ['owner', 2, 1, 3]);
-  const exec3 = await tickUntil(engine, project, () => postDeployExecutions(fx.home, ctx.candidate.id).find((x) => x.id !== execution.id), { max: 16, what: 'the recovery round' });
-  await engine.post(`/v1/harness/checks/${exec3.id}/exit`, { exit: 0 }).catch(() => null);
-  await completeRound(ctx, exec3).catch(() => null);
+  const op3 = await tickUntil(engine, project, () => operationsOf(fx.home, project, 'deploy').find((o) => !opsBefore.includes(o.id)), { max: 12, what: 'the recovery operation' });
+  const frozen3 = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "finalizer_inputs" FROM "operations" WHERE "id" = ?').get(op3.id).finalizer_inputs));
+  assert.equal(frozen3.image.image_digest, good, 'R-K3: the verified image, not the newest (failed) record');
+  const exec3 = await tickUntil(engine, project, () => {
+    const v = withStore(fx.home, (db) => db.prepare('SELECT "outcome" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op3.id));
+    if (v) return { verified: v.outcome };
+    return postDeployExecutions(fx.home, ctx.candidate.id).find((x) => x.id !== execution.id && x.status !== 'recorded');
+  }, { max: 16, what: 'the recovery round' });
+  if (exec3.id) await completeRound(ctx, exec3).catch(() => null);
+  await tickUntil(engine, project, () => withStore(fx.home, (db) => db.prepare('SELECT "orchestration_stage" FROM "operations" WHERE "id" = ?').get(op3.id).orchestration_stage) === 'ended' || undefined, { max: 16, what: 'the recovery ended' });
   er = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
   t.diagnostic(`after recovery: ${JSON.stringify({ serving: er.serving, last_failure: er.last_failure, recovery: er.recovery })}`);
   assert.equal(er.serving.generation, 3);

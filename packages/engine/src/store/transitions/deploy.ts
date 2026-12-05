@@ -2185,7 +2185,13 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
   const serving = servingSpec(content);
   // A service-mode location's workload: the candidate's newest recorded
   // image (refused at the request without one; not intended without one).
-  const record = kube && content?.mode === 'service' ? imageRecordFor(tx.db, env.id, auth.candidate) : null;
+  // Driver ruling R-K3: a redeploy of the environment's verified candidate
+  // deploys the image record that was verified for it (last_verified names
+  // it), never a newer record of that candidate; any other request deploys
+  // the candidate's newest record.
+  const verifiedRec = parseJson<{ candidate?: string; image_record?: string }>((tx.db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined)?.last_verified ?? null);
+  const pinnedRecord = kube && content?.mode === 'service' && verifiedRec?.candidate === auth.candidate && typeof verifiedRec.image_record === 'string' ? imageRecordById(tx.db, verifiedRec.image_record) : null;
+  const record = kube && content?.mode === 'service' ? (pinnedRecord ?? imageRecordFor(tx.db, env.id, auth.candidate)) : null;
   if (kube && content?.mode === 'service' && record === null) return { skipped: 'image_not_recorded' };
   const mapping = (JSON.parse(auth.source_delivery_mapping) as { mapping?: string }).mapping ?? null;
   const artifact = getArtifact(tx.db, item.project, auth.artifact_digest);
@@ -4220,7 +4226,7 @@ export function finalizeRound(
       tx.db
         .prepare('UPDATE "environment_records" SET "last_verified" = ? WHERE "id" = ?')
         .run(
-          JSON.stringify({ candidate: r.candidate, artifact_digest: frozen.artifact_digest, config_identity: r.config_identity, generation: r.deployment_generation, round: r.id, operation: op.id, at: tx.at, verification: id, ...(serving !== null ? { serving } : {}) }),
+          JSON.stringify({ candidate: r.candidate, artifact_digest: frozen.artifact_digest, config_identity: r.config_identity, generation: r.deployment_generation, round: r.id, operation: op.id, at: tx.at, verification: id, ...(serving !== null ? { serving } : {}), ...(frozen.image ? { image_record: frozen.image.record } : {}) }),
           rec.id,
         );
     } else writeAttempted(tx, op, a, outcome === 'failed' ? 'verification_failed' : 'verification_unknown');
