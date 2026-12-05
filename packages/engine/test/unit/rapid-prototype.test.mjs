@@ -38,7 +38,7 @@ const { chargeInvocation } = await import(join(dist, 'store', 'transitions', 'le
 const { dispatchCandidates } = await import(join(dist, 'store', 'reads.js'));
 const { answerDecision } = await import(join(dist, 'store', 'transitions', 'control.js'));
 
-setEngineSettings({ lease_ttl: 600, git_deadline: 30, decision_targets: {} });
+setEngineSettings({ lease_ttl: 600, git_deadline: 30, decision_targets: {}, incarnation: 'inc_1' });
 const HUMAN = { actor_kind: 'human', actor_id: null, request_id: 'req-1' };
 const AT = '2026-10-28T00:00:00.000Z';
 const PROTO_LIMITS = { prototype_budget_tokens: 1_500_000, prototype_budget_usd_estimated: 15, prototype_runtime_seconds: 2700, prototype_repairs_per_stage: 2, prototype_repairs_per_iteration: 4 };
@@ -106,6 +106,47 @@ function runWith(db, project, trigger, raw, outcome, reason) {
   return r;
 }
 const iterationOf = (db, project) => db.prepare('SELECT * FROM prototype_iterations WHERE project = ? ORDER BY seq').all(project);
+// Row M654 (DECISIONS item 73): the environment's running service, as a
+// deployment leaves it: the environment's prefix and configuration (its
+// port), the deploy operation's attempt launched under this incarnation with
+// its init instance recorded (supervision attached), and the running record
+// naming both. Without it no service runs, and the Alpha reads `down`.
+function runningService(db, { project, environment, operation, generation }) {
+  const fk = db.pragma('foreign_keys', { simple: true });
+  db.pragma('foreign_keys = OFF');
+  const cfg = `cfg_${environment}`;
+  db.prepare(
+    `INSERT INTO environment_configs (id, created_at, project, environment, version, content, config_identity, secret_digests, status, written_by, written_at) VALUES (?, ?, ?, ?, 1, ?, ?, '[]', 'current', 'human', ?)`,
+  ).run(cfg, AT, project, environment, JSON.stringify({ adapter: 'local_service', adapter_version: '1', targets: ['web'], start: ['./run'], port: 8123 }), `ci_${cfg}`, AT);
+  db.prepare(`UPDATE environments SET prefix = ?, current_config = ? WHERE id = ?`).run(`p${environment}`, cfg, environment);
+  db.prepare(
+    `INSERT INTO operation_attempts (id, created_at, project, operation, attempt_number, status, started_at, deployment_generation, reconciliation_reads, incarnation, launch_state, init_instance)
+     VALUES (?, ?, ?, ?, 1, 'succeeded', ?, ?, '[]', 'inc_1', 'authorized', ?)`,
+  ).run(`att_${operation}`, AT, project, operation, AT, generation, JSON.stringify({ pid: 4242, start_time: 99 }));
+  db.prepare(`INSERT INTO environment_records (id, created_at, project, environment, observed, running, attempted) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+    `er_${environment}`,
+    AT,
+    project,
+    environment,
+    // As the engine's first record of the environment holds it: never observed.
+    JSON.stringify({ condition: 'unknown', detail: null, observed_at: null, source: null }),
+    JSON.stringify({ config: cfg, generation, secret_digests: [] }),
+    JSON.stringify({ attempt: `att_${operation}`, outcome: 'succeeded' }),
+  );
+  db.pragma(`foreign_keys = ${fk ? 'ON' : 'OFF'}`);
+}
+// An observation as the observation job records it (row M654 (c): the
+// iteration read reads the environment read's installed observation): a
+// history row and the environment's installed copy.
+function installObservation(db, { id, project, environment, at, condition = 'healthy', detail = null, generation }) {
+  db.prepare(
+    `INSERT INTO observation_history (id, created_at, project, environment, observed_at, source, condition, detail, read_interval, expected_revision, deployment_generation, facts, installed) VALUES (?, ?, ?, ?, ?, 'test', ?, ?, '{}', 1, ?, '{}', 1)`,
+  ).run(id, at, project, environment, at, condition, detail === null ? null : JSON.stringify(detail), generation);
+  const observed = JSON.stringify({ id, environment, condition, detail, observed_at: at, source: 'test', read_interval: {}, expected_revision: 1, deployment_generation: generation, facts: {} });
+  const row = db.prepare('SELECT id FROM environment_records WHERE environment = ?').get(environment);
+  if (row) db.prepare('UPDATE environment_records SET observed = ? WHERE id = ?').run(observed, row.id);
+  else db.prepare('INSERT INTO environment_records (id, created_at, project, environment, observed) VALUES (?, ?, ?, ?, ?)').run(`er_${environment}`, at, project, environment, observed);
+}
 // The iteration's recorded limits changed, as a test of what E1 reads needs
 // room for several runs: from slice E2 each dispatch reserves its run limit
 // (1,500,000 by default) against prototype_budget_tokens (1,500,000 by
@@ -155,7 +196,7 @@ test('rapid_prototype: T1, the preset bootstrap policy as revision 1 (no widenin
   const list = listIterations(db, { project: p.id });
   assert.equal(typeof list.served_at, 'string');
   assert.deepEqual(list.iterations, [
-    { id: p.iteration, seq: 1, mode: 'rapid_prototype', status: 'preparing', predecessor: null, change: null, brief: { spec_revision: null, decision: null, record: null, version: null }, next_step: 'approve preparation or discard', created_at: its[0].created_at, approved_at: null, alpha_at: null, ended_at: null },
+    { id: p.iteration, seq: 1, mode: 'rapid_prototype', status: 'preparing', predecessor: null, change: null, brief: { spec_revision: null, decision: null, record: null, version: null }, next_step: 'approve preparation or discard', created_at: its[0].created_at, approved_at: null, alpha_at: null, ended_at: null, alpha: { preview: null, current_state: 'none', current_reason: 'this iteration reached no Alpha' } },
   ]);
   assert.deepEqual(readIteration(db, { project: p.id, iteration: p.iteration }).iteration.limits, ITERATION_LIMITS);
 });
@@ -370,14 +411,13 @@ test('Alpha: recorded on the iteration as history; current only on a fresh obser
   assert.deepEqual([it.status, it.candidate, it.deployment_request, it.outcome_reason, it.next_step, it.alpha_at !== null], ['alpha_ready', 'cand_1', 'dreq_1', 'alpha_complete', 'open_alpha', true]);
   let read = readIteration(db, { project: p.id, iteration: p.iteration });
   assert.deepEqual([read.alpha.candidate, read.alpha.environment, read.alpha.deployed_at, read.alpha.current], ['cand_1', { id: 'env_1', name: 'alpha' }, it.alpha_at, null], 'no observation: not current');
-  const observe = (at, generation = 1) =>
-    db.prepare(`INSERT INTO observation_history (id, created_at, project, environment, observed_at, source, condition, read_interval, expected_revision, deployment_generation, facts, installed) VALUES (?, ?, ?, 'env_1', ?, 'test', 'healthy', '{}', 1, ?, '{}', 1)`).run(`obs_${at}_${generation}`, at, p.id, at, generation);
+  const observe = (at, generation = 1) => installObservation(db, { id: `obs_${at}_${generation}`, project: p.id, environment: 'env_1', at, generation });
   observe('2026-01-01T00:00:00.000Z');
   assert.equal(readIteration(db, { project: p.id, iteration: p.iteration }).alpha.current, null, 'an observation past the freshness bound says nothing of now');
   const fresh = new Date().toISOString();
   observe(fresh);
   read = readIteration(db, { project: p.id, iteration: p.iteration });
-  assert.deepEqual(read.alpha.current, { observed_at: fresh, healthy: true, condition: 'healthy' });
+  assert.deepEqual(read.alpha.current, { observed_at: fresh, healthy: true, condition: 'healthy', freshness: 'fresh' });
   const alphaReadyAt = db.prepare(`SELECT at FROM events WHERE type = 'prototype.iteration_alpha_ready' ORDER BY seq DESC LIMIT 1`).get().at;
   const recorded = { status: 'alpha_ready', reason: 'alpha_complete', next_step: 'open_alpha', recorded_at: alphaReadyAt };
   assert.deepEqual(read.outcome, { status: 'alpha_ready', reason: 'alpha_complete', next_step: 'open_alpha', recorded, note: OUTCOME_NOTE });
@@ -427,8 +467,9 @@ test('replacement (the owner\'s ruling of 2026-10-29): a newer deployment applie
   db.pragma('foreign_keys = ON');
   db.prepare(`UPDATE prototype_iterations SET brief_spec_revision = 'sr_1', approved_at = ?, status = 'building' WHERE id = ?`).run(AT, p.iteration);
   transact(db, ENGINE_ACTOR, (tx) => recordIterationAlpha(tx, { project: p.id, candidate: 'cand_1', request: 'dreq_1', operation: 'op_1' }));
+  runningService(db, { project: p.id, environment: 'env_1', operation: 'op_1', generation: 1 });
   const fresh = new Date().toISOString();
-  db.prepare(`INSERT INTO observation_history (id, created_at, project, environment, observed_at, source, condition, read_interval, expected_revision, deployment_generation, facts, installed) VALUES ('obs_1', ?, ?, 'env_1', ?, 'test', 'healthy', '{}', 1, 1, '{}', 1)`).run(fresh, p.id, fresh);
+  installObservation(db, { id: 'obs_1', project: p.id, environment: 'env_1', at: fresh, generation: 1 });
   const ready = readIteration(db, { project: p.id, iteration: p.iteration });
   assert.deepEqual([ready.alpha.current?.healthy, ready.alpha.current_state, ready.alpha.current_reason, ready.outcome.next_step], [true, 'available', null, 'open_alpha']);
   assert.match(ready.alpha.history_note, /are history/);
@@ -496,12 +537,11 @@ test('M653 (c): alpha.current_state is available only on a fresh healthy observa
   db.pragma('foreign_keys = ON');
   db.prepare(`UPDATE prototype_iterations SET brief_spec_revision = 'sr_1', approved_at = ?, status = 'building' WHERE id = ?`).run(AT, p.iteration);
   transact(db, ENGINE_ACTOR, (tx) => recordIterationAlpha(tx, { project: p.id, candidate: 'cand_1', request: 'dreq_1', operation: 'op_1' }));
+  runningService(db, { project: p.id, environment: 'env_1', operation: 'op_1', generation: 3 });
   let n = 0;
   const observe = (condition, detail, { generation = 3, at = new Date().toISOString() } = {}) => {
     n += 1;
-    db.prepare(
-      `INSERT INTO observation_history (id, created_at, project, environment, observed_at, source, condition, detail, read_interval, expected_revision, deployment_generation, facts, installed) VALUES (?, ?, ?, 'env_1', ?, 'test', ?, ?, '{}', 1, ?, '{}', 1)`,
-    ).run(`obs_${n}`, at, p.id, at, condition, detail === null ? null : JSON.stringify(detail), generation);
+    installObservation(db, { id: `obs_${n}`, project: p.id, environment: 'env_1', at, condition, detail, generation });
     return at;
   };
   const alpha = () => readIteration(db, { project: p.id, iteration: p.iteration }).alpha;
@@ -515,7 +555,7 @@ test('M653 (c): alpha.current_state is available only on a fresh healthy observa
   // Daily Five after the engine restart: degraded {supervision_unknown}, fresh, of the current generation.
   const at = observe('degraded', { code: 'supervision_unknown' });
   a = alpha();
-  assert.deepEqual(a.current, { observed_at: at, healthy: false, condition: 'degraded' }, 'current keeps its shape, healthy false');
+  assert.deepEqual(a.current, { observed_at: at, healthy: false, condition: 'degraded', freshness: 'fresh' }, 'current keeps its shape, healthy false, the environment read\'s freshness beside');
   assert.equal(a.current_state, 'degraded', a.current_reason);
   assert.match(a.current_reason, /^supervision_unknown: the engine restarted, or lost the service's control channel, and no longer supervises the unit/);
   assert.match(a.current_reason, /environment local, .*current generation 3 \(observed .*\) reports degraded: not available now/);
@@ -542,5 +582,5 @@ test('M653 (c): alpha.current_state is available only on a fresh healthy observa
   transact(db, ENGINE_ACTOR, (tx) => withdrawAlpha(tx, { project: p.id, environment: 'env_1', operation: 'op_td' }));
   observe('degraded', { code: 'supervision_unknown' });
   assert.equal(alpha().current_state, 'torn_down', alpha().current_reason);
-  assert.match(alpha().history_note, /current_state is available only while that observation is healthy; degraded, down or unknown/);
+  assert.match(alpha().history_note, /current_state is unknown when the preview cannot be opened because the engine no longer supervises the service \(redaction_unavailable: an earlier healthy observation cannot establish availability\), down when no service runs \(no_running_service\); otherwise available while that observation is healthy; degraded, down or unknown when it reports that condition/);
 });

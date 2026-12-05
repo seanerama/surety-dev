@@ -16,7 +16,7 @@
 
 import type { Database } from 'better-sqlite3';
 
-import { nowIso, nowMs } from '../clock.js';
+import { nowIso } from '../clock.js';
 import { PROTOTYPE_LIMIT_KEYS } from '../config/schema.js';
 import { between } from '../plan/pace.js';
 import { notFound, parseJson } from '../store/transitions/common.js';
@@ -25,6 +25,8 @@ import { projectNotFound } from '../store/transitions/project.js';
 import { chargedAt, clockOf } from '../store/transitions/prototype-clock.js';
 import { ENFORCEMENT, OPEN_ITERATION_STATUSES, currentDeploymentRequest, runningDeployment, currentIteration, effectiveAllowanceOf, heldSeconds, iterationAccount, iterationControls, iterationVerdict, providerHoldOf, receiptAllowance, unknownAccountingText } from '../store/transitions/prototype.js';
 import { projectPolicy } from '../store/transitions/settings.js';
+import { type PreviewVerdict, previewVerdict } from '../store/transitions/deploy.js';
+import { observedRead } from '../store/transitions/observe.js';
 import { redactValue } from '../records/redact.js';
 import { answerPerformed, delegatedActionsOf, performedOf } from '../store/transitions/delegation.js';
 import { nextIteratePreparation, preparationAuthorityOf, servedBrief } from './brief.js';
@@ -237,7 +239,7 @@ function preparationSeconds(db: Db, it: IterationRow): number | null {
   return total;
 }
 
-function summaryOf(r: IterationRow, db?: Db) {
+function summaryOf(r: IterationRow, db?: Db, state?: AlphaCurrentState) {
   return {
     id: r.id,
     seq: r.seq,
@@ -248,7 +250,7 @@ function summaryOf(r: IterationRow, db?: Db) {
     // first iteration or none given).
     change: r.change_text,
     brief: { spec_revision: r.brief_spec_revision, decision: r.brief_decision, record: r.brief_record, version: briefVersion(r) },
-    next_step: db && r.next_step === 'open_alpha' ? servedNextStep(r.next_step, alphaStateOf(db, r).state) : r.next_step,
+    next_step: state !== undefined ? servedNextStep(r.next_step, state) : db && r.next_step === 'open_alpha' ? servedNextStep(r.next_step, alphaStateOf(db, r).state) : r.next_step,
     created_at: r.created_at,
     approved_at: r.approved_at,
     alpha_at: r.alpha_at,
@@ -262,7 +264,15 @@ export function listIterations(db: Db, args: { project: string }) {
   const head = envelope(db);
   const rows = db.prepare('SELECT * FROM "prototype_iterations" WHERE "project" = ? ORDER BY "seq"').all(args.project) as IterationRow[];
   // D8: what Iterate would do of the next preparation, disclosed before it.
-  return { ...head, iterations: rows.map((r) => summaryOf(r, db)), next_iterate: { preparation: nextIteratePreparation(db, args.project) } };
+  // Row M654: each iteration's Alpha now, from one reading at one time: the
+  // environment's preview verdict (the environment read's object), the
+  // state the single read serves, and next_step from that same state.
+  const now = nowIso();
+  const iterations = rows.map((r) => {
+    const a = alphaStateOf(db, r, now);
+    return { ...summaryOf(r, db, a.state), alpha: { preview: a.preview, current_state: a.state, current_reason: a.reason } };
+  });
+  return { ...head, iterations, next_iterate: { preparation: nextIteratePreparation(db, args.project) } };
 }
 
 const addKnown = (a: number | null, b: number | null): number | null => (b === null ? a : a === null ? b : a + b);
@@ -485,10 +495,11 @@ function providerRefusalsOf(db: Db, it: IterationRow, runs: { id: string; role: 
 // Whether an Alpha deployment is available now (R7): the iteration's
 // candidate still `alpha_deployed`, the deployment running in the
 // environment now its candidate's (slice E5: a later iteration's deployment
-// that replaced it, or a teardown, leaves no claim), and the newest
-// installed observation of its environment taken of the environment's
-// current generation within the project's freshness bound. Otherwise null:
-// never inferred from the historical outcome.
+// that replaced it, or a teardown, leaves no claim), the environment's
+// preview verdict not refusing for lost supervision or no running service
+// (row M654), and the environment read's observation of its current
+// generation fresh or stale. Otherwise null: never inferred from the
+// historical outcome.
 // What the iteration's Alpha is now, apart from its history (the owner's
 // ruling of 2026-10-29: "Keep historical deployment evidence separate from
 // current availability. Teardown or replacement must remove any claim that
@@ -497,10 +508,11 @@ function providerRefusalsOf(db: Db, it: IterationRow, runs: { id: string; role: 
 // observation of its current generation), `torn_down`, `replaced` (a newer
 // deployment runs in the environment), or `none` (no Alpha reached). Each
 // with the reason in words; a projection, writing nothing.
-// `available` only while the fresh observation of the current generation is
-// healthy; a fresh observation of another condition is served as that
-// condition, never as available (row M653 (c); DECISIONS item 72: after an
-// engine restart the unit runs on, observed degraded {supervision_unknown}).
+// `available` only while the observation of the current generation (fresh
+// or stale) is healthy and the preview verdict does not refuse for lost
+// supervision (`unknown`) or no running service (`down`) (row M654 (c);
+// DECISIONS item 73); an observation of another condition is served as that
+// condition, never as available (row M653 (c)).
 export type AlphaCurrentState = 'available' | 'degraded' | 'down' | 'unknown' | 'not_observed' | 'torn_down' | 'replaced' | 'none';
 
 // What a detail code the observation recorded (deploy/environment.ts
@@ -516,8 +528,34 @@ const OBSERVATION_DETAIL: Record<string, string> = {
   identity_unread: 'the running application\'s identity could not be read',
 };
 
-function alphaState(db: Db, it: IterationRow, environment: { id: string; name: string } | null, observation: AlphaObservation | null): { state: AlphaCurrentState; reason: string | null } {
+function alphaState(
+  db: Db,
+  it: IterationRow,
+  environment: { id: string; name: string } | null,
+  observation: AlphaObservation | null,
+  preview: PreviewVerdict | null,
+): { state: AlphaCurrentState; reason: string | null } {
   if (it.candidate === null || environment === null) return { state: 'none', reason: 'this iteration reached no Alpha' };
+  // Row M654 (c) (DECISIONS item 73): while its deployment is the one
+  // running there (`preview` is given only then), the preview verdict rules
+  // before any observation. Lost supervision is `unknown`: an earlier
+  // healthy observation cannot establish availability. No running service
+  // is `down`.
+  if (preview !== null && preview.state === 'not_openable' && (preview.reason === 'redaction_unavailable' || preview.reason === 'no_running_service')) {
+    const seen =
+      observation === null
+        ? 'no observation of its current generation is fresh or stale'
+        : `the last observation of its current generation ${observation.deployment_generation} (observed ${observation.observed_at}, ${observation.freshness}) reports ${observation.condition}${observation.detail_code === null ? '' : ` (${observation.detail_code})`}`;
+    return preview.reason === 'redaction_unavailable'
+      ? {
+          state: 'unknown',
+          reason: `redaction_unavailable: ${preview.reason_text} Its deployment is the one running in environment ${environment.name}, and ${seen}; an observation cannot establish that a preview the engine cannot open is available: availability not known now, so not claimed`,
+        }
+      : {
+          state: 'down',
+          reason: `no_running_service: ${preview.reason_text} Its deployment is the one recorded in environment ${environment.name}, and ${seen}: not available now, so not claimed`,
+        };
+  }
   if (observation !== null) {
     if (observation.condition === 'healthy') return { state: 'available', reason: null };
     const state: AlphaCurrentState = observation.condition === 'degraded' || observation.condition === 'down' ? observation.condition : 'unknown';
@@ -525,7 +563,7 @@ function alphaState(db: Db, it: IterationRow, environment: { id: string; name: s
     const why = code === null ? 'no detail code recorded' : `${code}${OBSERVATION_DETAIL[code] ? `: ${OBSERVATION_DETAIL[code]}` : ''}`;
     return {
       state,
-      reason: `${why}. Its deployment is the one running in environment ${environment.name}, and the newest installed observation of its current generation ${observation.deployment_generation} (observed ${observation.observed_at}) reports ${observation.condition}: not available now, so not claimed`,
+      reason: `${why}. Its deployment is the one running in environment ${environment.name}, and the environment's observation of its current generation ${observation.deployment_generation} (observed ${observation.observed_at}, ${observation.freshness}) reports ${observation.condition}: not available now, so not claimed`,
     };
   }
   const ended = db
@@ -547,7 +585,7 @@ function alphaState(db: Db, it: IterationRow, environment: { id: string; name: s
   if (running === null) return { state: 'torn_down', reason: `not currently available: nothing is deployed to environment ${environment.name} now; its Alpha is history` };
   if (runningCandidate !== it.candidate) return { state: 'replaced', reason: `not currently available: the deployment running in environment ${environment.name} is request ${running}${runningCandidate ? ` of candidate ${runningCandidate}` : ''}, not this iteration's; its Alpha is history` };
   if (c?.progress !== 'alpha_deployed') return { state: 'replaced', reason: `not currently available: candidate ${it.candidate} is ${c?.progress ?? 'not recorded'}, no longer alpha_deployed; its Alpha is history` };
-  return { state: 'not_observed', reason: `its deployment is the one running in environment ${environment.name}, but no installed observation of the environment's current generation within the freshness bound says it is up: availability not known now, so not claimed` };
+  return { state: 'not_observed', reason: `its deployment is the one running in environment ${environment.name}, but the environment's observation of its current generation is not fresh or stale (none, expired, or ended by a later deployment or teardown), so nothing says it is up: availability not known now, so not claimed` };
 }
 
 // Served in place of a stored `open_alpha` once the iteration's Alpha is no
@@ -598,34 +636,55 @@ export const OUTCOME_NOTE =
 // The note served with `alpha`: which of its fields are history and which
 // is current availability.
 export const ALPHA_HISTORY_NOTE =
-  'candidate, deployment_request, environment and deployed_at are history: the Alpha this iteration reached, kept as recorded whatever happens later. current (with current_state and current_reason) is availability now: non-null only while the iteration\'s candidate is still alpha_deployed, its deployment is the one running in the environment and a fresh installed observation of the environment\'s current generation exists; a teardown or a replacing deployment makes it null. current_state is available only while that observation is healthy; degraded, down or unknown when it reports that condition (current.healthy false, current_reason naming the detail code the engine recorded); not_observed when no such observation is fresh; torn_down, replaced or none when the Alpha is gone or was never reached.';
+  'candidate, deployment_request, environment and deployed_at are history: the Alpha this iteration reached, kept as recorded whatever happens later. preview is the environment\'s answer to "can this preview be opened now?", the same object the environment read serves (open, openable or not_openable with the relay route\'s reason); null when the iteration reached no environment. current (with current_state and current_reason) is availability now: current is the environment read\'s own observation (its freshness the environment read\'s), non-null only while the iteration\'s candidate is still alpha_deployed, its deployment is the one running in the environment and that observation is of the environment\'s current generation and fresh or stale; a teardown or a replacing deployment makes it null. current_state is unknown when the preview cannot be opened because the engine no longer supervises the service (redaction_unavailable: an earlier healthy observation cannot establish availability), down when no service runs (no_running_service); otherwise available while that observation is healthy; degraded, down or unknown when it reports that condition (current.healthy false, current_reason naming the detail code the engine recorded), not_observed when it is not fresh or stale; torn_down, replaced or none when the Alpha is gone or was never reached.';
 
-// The newest installed observation of the environment's current generation
-// within the freshness bound, while the iteration's candidate is the one
-// deployed there and still alpha_deployed; null otherwise.
-type AlphaObservation = { observed_at: string; condition: string; detail_code: string | null; deployment_generation: number };
-function alphaObservation(db: Db, project: string, it: IterationRow, environment: string | null): AlphaObservation | null {
-  if (it.candidate === null || environment === null) return null;
+// The environment's observation as the environment read serves it
+// (environment_records.observed through observedRead: one source, one
+// freshness rule; row M654 (c)) while the iteration's candidate is the one
+// deployed there and still alpha_deployed, of the environment's current
+// generation, fresh or stale and not ended; null otherwise.
+type AlphaObservation = { observed_at: string; condition: string; detail_code: string | null; deployment_generation: number; freshness: 'fresh' | 'stale' };
+
+// Whether the iteration's Alpha is the deployment running in the
+// environment now: its candidate still alpha_deployed and the one the
+// environment's current deployment request names.
+function alphaRunsThere(db: Db, it: IterationRow, environment: string | null): boolean {
+  if (it.candidate === null || environment === null) return false;
   const c = db.prepare('SELECT "progress" FROM "candidates" WHERE "id" = ?').get(it.candidate) as { progress: string } | undefined;
-  if (c?.progress !== 'alpha_deployed') return null;
+  if (c?.progress !== 'alpha_deployed') return false;
   const running = currentDeploymentRequest(db, environment);
   const runningCandidate = running === null ? null : ((db.prepare('SELECT "candidate" FROM "deployment_requests" WHERE "id" = ?').get(running) as { candidate: string } | undefined)?.candidate ?? null);
-  if (runningCandidate !== it.candidate) return null;
-  const env = db.prepare('SELECT "current_generation" FROM "environments" WHERE "id" = ?').get(environment) as { current_generation: number | null } | undefined;
-  const obs = db
-    .prepare('SELECT "observed_at", "condition", "detail", "deployment_generation" FROM "observation_history" WHERE "environment" = ? AND "installed" = 1 ORDER BY "observed_at" DESC, rowid DESC LIMIT 1')
-    .get(environment) as { observed_at: string; condition: string; detail: string | null; deployment_generation: number | null } | undefined;
-  if (!obs || !env || obs.deployment_generation === null || obs.deployment_generation !== env.current_generation) return null;
-  const age = nowMs() - Date.parse(obs.observed_at);
-  const bound = projectPolicy(db, project).observation_freshness_bound! * 1000;
-  if (!Number.isFinite(age) || age < 0 || age > bound) return null;
-  const code = parseJson<{ code?: unknown }>(obs.detail)?.code;
-  return { observed_at: obs.observed_at, condition: obs.condition, detail_code: typeof code === 'string' ? code : null, deployment_generation: obs.deployment_generation };
+  return runningCandidate === it.candidate;
 }
 
-// `alpha.current`: the observation's time, condition and whether it is
-// healthy (the served shape is unchanged).
-const servedCurrent = (o: AlphaObservation | null) => (o === null ? null : { observed_at: o.observed_at, healthy: o.condition === 'healthy', condition: o.condition });
+function alphaObservation(db: Db, project: string, it: IterationRow, environment: { id: string; name: string } | null, now: string): AlphaObservation | null {
+  if (environment === null || !alphaRunsThere(db, it, environment.id)) return null;
+  const env = db.prepare('SELECT "current_generation" FROM "environments" WHERE "id" = ?').get(environment.id) as { current_generation: number | null } | undefined;
+  const rec = db.prepare('SELECT "observed" FROM "environment_records" WHERE "environment" = ?').get(environment.id) as { observed: string | null } | undefined;
+  if (!env || !rec?.observed) return null;
+  const read = observedRead(db, { project, observed: rec.observed, now, environment: environment.id, name: environment.name });
+  if ((read.freshness !== 'fresh' && read.freshness !== 'stale') || read.ended_by !== undefined) return null;
+  const generation = read.deployment_generation;
+  if (typeof generation !== 'number' || generation !== env.current_generation || typeof read.observed_at !== 'string' || typeof read.condition !== 'string') return null;
+  const code = (read.detail as { code?: unknown } | null | undefined)?.code;
+  return { observed_at: read.observed_at, condition: read.condition, detail_code: typeof code === 'string' ? code : null, deployment_generation: generation, freshness: read.freshness };
+}
+
+// `alpha.current`: the observation's time, condition, whether it is healthy
+// and its freshness, the environment read's (row M654 (c)).
+const servedCurrent = (o: AlphaObservation | null) => (o === null ? null : { observed_at: o.observed_at, healthy: o.condition === 'healthy', condition: o.condition, freshness: o.freshness });
+
+// The iteration's Alpha now, from one reading of the store at `now`: its
+// environment, the environment's preview verdict (the same object the
+// environment read serves; null with no environment), the observation, and
+// the state with its reason.
+function alphaNow(db: Db, it: IterationRow, environment: { id: string; name: string } | null, now: string) {
+  const preview = environment === null ? null : previewVerdict(db, environment.id);
+  const observation = alphaObservation(db, it.project, it, environment, now);
+  const runs = environment !== null && alphaRunsThere(db, it, environment.id);
+  const { state, reason } = alphaState(db, it, environment, observation, runs ? preview : null);
+  return { preview, observation, state, reason };
+}
 
 // The statement served with `app_totals` (slice E4; R7, R9): what is summed
 // and how, so that nothing is read as more than it is.
@@ -727,11 +786,14 @@ function appTotals(db: Db, project: string) {
 }
 
 // The iteration's Alpha now, with its environment (for the list read).
-function alphaStateOf(db: Db, it: IterationRow): { state: AlphaCurrentState; reason: string | null } {
-  const request = it.deployment_request === null
+function alphaEnvironmentOf(db: Db, it: IterationRow): { id: string; name: string } | null {
+  return it.deployment_request === null
     ? null
-    : (db.prepare('SELECT d."environment" AS "id", e."name" FROM "deployment_requests" d JOIN "environments" e ON e."id" = d."environment" WHERE d."id" = ?').get(it.deployment_request) as { id: string; name: string } | undefined) ?? null;
-  return alphaState(db, it, request, alphaObservation(db, it.project, it, request?.id ?? null));
+    : ((db.prepare('SELECT d."environment" AS "id", e."name" FROM "deployment_requests" d JOIN "environments" e ON e."id" = d."environment" WHERE d."id" = ?').get(it.deployment_request) as { id: string; name: string } | undefined) ?? null);
+}
+
+function alphaStateOf(db: Db, it: IterationRow, now: string = nowIso()) {
+  return alphaNow(db, it, alphaEnvironmentOf(db, it), now);
 }
 
 // GET /v1/projects/:p/iterations/:i
@@ -868,9 +930,8 @@ export function readIteration(db: Db, args: { project: string; iteration: string
         | { id: string; environment: string; name: string }
         | undefined);
   const alphaEnv = request ? { id: request.environment, name: request.name } : null;
-  const alphaObserved = alphaObservation(db, args.project, it, request?.environment ?? null);
-  const alphaCurrent = servedCurrent(alphaObserved);
-  const alphaNowState = alphaState(db, it, alphaEnv, alphaObserved);
+  const alphaNowState = alphaNow(db, it, alphaEnv, now);
+  const alphaCurrent = servedCurrent(alphaNowState.observation);
   const interval = (a: string | null, b: string | null, what: [string, string]) => {
     const s = between(a, b, what);
     return typeof s === 'number' ? s : null;
@@ -878,7 +939,7 @@ export function readIteration(db: Db, args: { project: string; iteration: string
 
   return {
     ...head,
-    iteration: { ...summaryOf(it, db), limits: { ...Object.fromEntries(PROTOTYPE_LIMIT_KEYS.map((k) => [k, limit(k)])), budget_run_billable_tokens: typeof limits.budget_run_billable_tokens === 'number' ? limits.budget_run_billable_tokens : null } },
+    iteration: { ...summaryOf(it, db, alphaNowState.state), limits: { ...Object.fromEntries(PROTOTYPE_LIMIT_KEYS.map((k) => [k, limit(k)])), budget_run_billable_tokens: typeof limits.budget_run_billable_tokens === 'number' ? limits.budget_run_billable_tokens : null } },
     usage: {
       runs,
       totals: {
@@ -978,6 +1039,9 @@ export function readIteration(db: Db, args: { project: string; iteration: string
       deployment_request: it.deployment_request,
       environment: alphaEnv,
       deployed_at: it.alpha_at,
+      // Row M654 (DECISIONS item 73): can this preview be opened now, the
+      // environment read's own verdict; null with no environment.
+      preview: alphaNowState.preview,
       current: alphaCurrent,
       // The owner's ruling of 2026-10-29: availability now apart from the
       // history above, with why it is not available when it is not.

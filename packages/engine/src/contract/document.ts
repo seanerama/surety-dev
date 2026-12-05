@@ -29,6 +29,7 @@ import { projectOptionSpecs } from '../config/project-policy.js';
 import { DEFAULT_MIGRATIONS_DIR } from '../paths.js';
 import { migrate } from '../store/migrate.js';
 import { FRESHNESS, NOW_STATES, PROVENANCE } from '../store/projections.js';
+import { PREVIEW_REASONS, PREVIEW_STATES } from '../store/transitions/deploy.js';
 import { OBSERVED_CONDITIONS } from '../store/transitions/environments.js';
 import { EVENT_OWNERS, EVENT_TYPES } from '../store/transitions/event-types.js';
 import { LIFECYCLES } from '../store/transitions/lifecycle.js';
@@ -300,6 +301,9 @@ const CODE_ENUMS: Record<string, readonly string[]> = {
   Freshness: FRESHNESS,
   Provenance: PROVENANCE,
   CanaryFailureClass: CANARY_FAILURE_CLASSES,
+  // Row M654 (DECISIONS item 73): the preview verdict's state and reason.
+  PreviewState: PREVIEW_STATES,
+  PreviewReason: PREVIEW_REASONS,
 };
 
 // ---- the document ---------------------------------------------------------------------------

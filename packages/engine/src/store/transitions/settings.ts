@@ -42,6 +42,23 @@ export function setEngineSettings(value: EngineSettings): void {
   settings = value;
 }
 
+// Whether this engine runs a service host now (deploy/service-host.ts; the
+// real `local_service` adapter's host side), as the main thread reported it
+// once the host started (deploy/release-operator.ts atStart). Not reported
+// means none started in this process: a harness engine on the scripted
+// adapter, or a real one before its start reaches the host. The relay route
+// refuses `relay_unavailable` on it, and the preview verdict says the same
+// (row M654; DECISIONS item 73). Held in the worker's memory, never stored.
+let serviceHost = false;
+
+export function setServiceHost(present: boolean): void {
+  serviceHost = present === true;
+}
+
+export function serviceHostRunning(): boolean {
+  return serviceHost;
+}
+
 export function engineSettings(): EngineSettings {
   if (!settings) throw new Error('engine settings were not handed to the store');
   return settings;

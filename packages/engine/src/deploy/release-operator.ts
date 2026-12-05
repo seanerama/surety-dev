@@ -136,6 +136,9 @@ export class ReleaseOperator {
       this.services = new ServiceHost(this.rt);
       await this.services.start();
       setProductionAdapter(new LocalService(this.rt, this.services));
+      // The store's reads and the relay route judge the preview on this
+      // fact (row M654; store/transitions/settings.ts serviceHostRunning).
+      await this.rt.store.call('deploy.service_host', { present: true });
       // Recovery accounts for every surviving service domain before anything
       // is dispatched (D4 §§4.7, 9.2; E126): a domain whose closure the host
       // now shows is terminated, freeing its reservation; every other keeps
