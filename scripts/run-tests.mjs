@@ -108,6 +108,25 @@ const ROWS = [
   'M652',
   'M653',
   'M654',
+  // docs/acceptance/sdlc-M7-acceptance-plan.md §3c (M617 to M624: the static-site Kubernetes
+  // preview, re-adopted 2026-12-05 for the Kubernetes stateful-app milestone) and §3n (M655 to M663).
+  'M617',
+  'M618',
+  'M619',
+  'M620',
+  'M621',
+  'M622',
+  'M623',
+  'M624',
+  'M655',
+  'M656',
+  'M657',
+  'M658',
+  'M659',
+  'M660',
+  'M661',
+  'M662',
+  'M663',
 ];
 const TEST_TIMEOUT_MS = Number(process.env.SURETY_TEST_TIMEOUT_MS ?? 600_000);
 
