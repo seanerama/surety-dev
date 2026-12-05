@@ -198,6 +198,9 @@ async function secondRelease(context, mutate) {
   // A few ticks more: the request settles.
   for (let i = 0; i < 6 && requestOf(fx.home, J.op2.id)?.outcome === 'pending'; i++) await tick(fx.engine, project);
   J.verifications = verificationsOfOp(fx.home, J.op2.id);
+  // The image the second operation deployed, as frozen at its start (R-K3: a redeploy of the
+  // environment's verified candidate deploys the record verified for it, not the newest record).
+  J.deployed2 = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "finalizer_inputs" FROM "operations" WHERE "id" = ?').get(J.op2.id).finalizer_inputs ?? 'null'))?.image ?? null;
   J.detail = outcomeDetail(fx.home, J.op2.id);
   J.requestRow = requestOf(fx.home, J.op2.id);
   J.opRow = withStore(fx.home, (db) => db.prepare('SELECT "orchestration_stage", "outcome_detail" FROM "operations" WHERE "id" = ?').get(J.op2.id));
@@ -234,7 +237,8 @@ describe('M657 (c) a running digest that differs: not_verified image_digest_mism
     assert.notEqual(J.verifications.at(-1)?.outcome, 'verified', show(J.verifications.at(-1)));
     const m = differing(J).find((r) => r.detail?.code === 'image_digest_mismatch');
     assert.ok(m, show(differing(J)));
-    assert.deepEqual([m.detail.expected, m.detail.read], [J.img2.digest, `sha256:${'9'.repeat(64)}`]);
+    assert.ok(J.deployed2 && [J.img1.digest, J.img2.digest].includes(J.deployed2.image_digest), `the operation deployed a recorded image of the candidate (${show(J.deployed2)})`);
+    assert.deepEqual([m.detail.expected, m.detail.read], [J.deployed2.image_digest, `sha256:${'9'.repeat(64)}`], 'both digests: the deployed record\'s and the running one');
   });
 
   test('(c) the previous verified generation keeps serving: its Deployment kept, the read names generation 1 and its digest', (t) => {
