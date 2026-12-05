@@ -831,8 +831,10 @@ export function policyPreparationFailed(tx: Tx, args: { project: string; candida
 // failed one), serving_generation, to_generation (set when its attempt
 // starts), at}. The engine starts no rollback of its own: only the owner's
 // request is ever a recovery.
-function markRecovery(tx: Tx, id: string, args: { requested_by: string; candidate: string; environment: string; authorization: string | null }): void {
-  if (args.requested_by !== 'human' || args.authorization === null) return;
+function markRecovery(tx: Tx, id: string, args: { requested_by: string; candidate: string; environment: string; authorization: string | null; outcome: string }): void {
+  // Only a request the gate authorized is a recovery under way; a refused
+  // one (e.g. CANDIDATE_SUPERSEDED) is recorded as refused, never as one.
+  if (args.requested_by !== 'human' || args.authorization === null || args.outcome !== 'pending') return;
   const env = getEnv(tx.db, args.environment);
   if (!env || env.adapter !== 'kubernetes') return;
   const last = tx.db
@@ -3301,7 +3303,15 @@ export function recordReconcile(tx: Tx, args: { attempt: string; outcome: string
       if (failed !== null) {
         setAttempt(tx, a, 'reconciled_partial', read);
         writeAttemptedOnce(tx, op, a, 'rollout_failed', { failure: failed });
-        failOperation(tx, op, { code: failed.code, reason: failed.reason, attempt: a.id, generation: a.deployment_generation, serving_generation: servingGeneration(tx.db, frozenOf(op).environment) });
+        const serving = servingGeneration(tx.db, frozenOf(op).environment);
+        failOperation(tx, op, { code: failed.code, reason: failed.reason, attempt: a.id, generation: a.deployment_generation, serving_generation: serving });
+        // The environment's current generation is again the one that serves
+        // (the failed attempt is final): what the observation expects and the
+        // reads judge against; the counter keeps the failed one.
+        if (serving !== null) {
+          tx.db.prepare('UPDATE "environments" SET "current_generation" = ? WHERE "id" = ? AND "current_generation" = ?').run(serving, frozenOf(op).environment, a.deployment_generation);
+          bumpRevision(tx, frozenOf(op).environment);
+        }
         return { way: 'failed' };
       }
       // A deploy's `partial` asks the human (D4 §§2.4, 4.4): `rollout_partial`,
@@ -4699,8 +4709,12 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
   const failedAfter = detail && (KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '') && (servingGen === null || (detail.generation ?? 0) > servingGen);
   const lastFailure = failedAfter ? { operation: last!.id, candidate: last!.candidate, generation: detail!.generation ?? null, code: detail!.code, reason: detail!.reason ?? null } : null;
   const verified = typeof lastVerified?.candidate === 'string' ? lastVerified.candidate : null;
+  // The verified candidate superseded by a newer one: its redeploy is refused
+  // at the gate (CANDIDATE_SUPERSEDED), so it is not offered as the route;
+  // the read says what serves and what would replace the failed release.
+  const supersededBy = verified ? ((db.prepare('SELECT "superseded_by" FROM "candidates" WHERE "id" = ?').get(verified) as { superseded_by: string | null } | undefined)?.superseded_by ?? null) : null;
   const next =
-    lastFailure && verified
+    lastFailure && verified && supersededBy === null
       ? {
           action: 'redeploy_verified_candidate',
           candidate: verified,
@@ -4709,7 +4723,18 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
           body: { candidate: verified, environment: env.name },
           text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} still serves. To recover, redeploy the verified candidate ${verified}: the engine starts no rollback of its own.`,
         }
-      : null;
+      : lastFailure && verified
+        ? {
+            action: 'deploy_a_fixed_candidate',
+            candidate: null,
+            superseded_verified_candidate: verified,
+            superseded_by: supersededBy,
+            method: null,
+            path: null,
+            body: null,
+            text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} (candidate ${verified}) still serves and stays. Its redeploy is refused (CANDIDATE_SUPERSEDED: ${supersededBy} is newer), so the route is a fixed candidate deployed in turn; the engine starts no rollback of its own.`,
+          }
+        : null;
   const recovery = db.prepare(`SELECT "id", "recovery" FROM "deployment_requests" WHERE "environment" = ? AND "recovery" IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(env.id) as { id: string; recovery: string } | undefined;
   return {
     image: { current: imageOfGeneration(db, env.id, env.current_generation), verified: imageOfGeneration(db, env.id, lastVerified?.generation) },
