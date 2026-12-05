@@ -165,6 +165,7 @@ test('M654 (a)(b): the verdict from the relay route\'s checks in order, the same
   setServiceHost(true);
   let r = sameVerdict(fx, OPENABLE, 'attached, closed, unobserved');
   assert.equal(r.env.relay, null);
+  assert.equal(r.env.teardown, null, 'a local_service environment has no kubernetes teardown statement (R-K2)');
   // Opened: open with its url; closed again: openable.
   transact(db, ENGINE_ACTOR, (tx) => relayOpened(tx, { environment: 'env_1', attempt: 'att_1', generation: 3, port: 8123 }));
   r = sameVerdict(fx, { state: 'open', reason: null, reason_text: null, url: 'http://127.0.0.1:8123/' }, 'opened');

@@ -1222,6 +1222,17 @@
       "unreadable",
       "expired",
       "rejected"
+    ],
+    "TeardownRemovedKind": [
+      "Deployment",
+      "Service",
+      "ConfigMap"
+    ],
+    "TeardownSurvivorKind": [
+      "Secret",
+      "StatefulSet",
+      "PersistentVolumeClaim",
+      "Namespace"
     ]
   },
   "tables": {

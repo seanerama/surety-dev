@@ -4620,8 +4620,59 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       teardown_requested_at: env.teardown_requested_at,
       conditions: [...conditions, ...kubeConditions],
       ...(kube ? { status: kube.status, location: kube.location, ...kubernetesServiceRead(db, env, rec ?? null, kube.status) } : {}),
+      // What a teardown would remove and what survives it (driver ruling
+      // R-K2; M662 (a)): from the store's recorded objects and the
+      // configuration only; null for an environment that is not kubernetes.
+      teardown: kube ? kubernetesTeardownPlan(db, env, config ?? null, rec ?? null) : null,
     },
   };
+}
+
+// ---- what a kubernetes teardown removes and what survives it (driver ruling R-K2; M662) -------
+
+export const TEARDOWN_REMOVED_KINDS = ['Deployment', 'Service', 'ConfigMap'] as const;
+export const TEARDOWN_SURVIVOR_KINDS = ['Secret', 'StatefulSet', 'PersistentVolumeClaim', 'Namespace'] as const;
+const KIND_OF_UNIT: Record<string, (typeof TEARDOWN_REMOVED_KINDS)[number]> = { deployment: 'Deployment', service: 'Service', configmap: 'ConfigMap' };
+
+// The engine's statement, before the owner confirms a teardown, of what it
+// removes: the app's labelled objects the scoped teardown deletes by name,
+// label and UID (the running generation's and those a failed release left
+// after it, by the names their frozen intents recorded), and what survives:
+// every Secret the configuration references by secretKeyRef and the
+// namespace, which the engine never creates, changes or deletes (no verb on
+// them is held), and anything else in the namespace not labelled as the
+// engine's. Never a cluster read: what the store recorded and the
+// configuration say.
+function kubernetesTeardownPlan(db: Db, env: EnvRow, config: ConfigRow | null, rec: { running: string | null } | null): { removes: { kind: string; name: string }[]; survives: { kind: string; name: string; reason: string }[]; text: string } {
+  const units: string[] = [];
+  const running = parseJson<{ generation?: unknown }>(rec?.running ?? null);
+  if (typeof running?.generation === 'number') {
+    const row = db
+      .prepare(
+        `SELECT i."create_units" FROM "attempt_intents" i JOIN "operation_attempts" a ON a."id" = i."attempt" JOIN "operations" o ON o."id" = a."operation"
+         WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND a."deployment_generation" = ? ORDER BY a.rowid DESC LIMIT 1`,
+      )
+      .get(env.id, running.generation) as { create_units: string } | undefined;
+    if (row) units.push(...(JSON.parse(row.create_units) as string[]));
+  }
+  for (const x of failedKubernetesGenerations(db, env.id)) if (!units.includes(x.resource)) units.push(x.resource);
+  const removes = units
+    .map((u) => parseObject(u))
+    .filter((o): o is NonNullable<ReturnType<typeof parseObject>> => o !== null)
+    .map((o) => ({ kind: KIND_OF_UNIT[o.kind]!, name: o.name }));
+  const content = config ? configContent(config) : null;
+  const survives: { kind: string; name: string; reason: string }[] = [];
+  for (const r of (content?.secret_refs as { secret?: unknown }[] | undefined) ?? []) {
+    if (typeof r.secret === 'string' && !survives.some((x) => x.kind === 'Secret' && x.name === r.secret)) {
+      survives.push({ kind: 'Secret', name: r.secret, reason: 'not managed by Surety: referenced by secretKeyRef only; the scoped ServiceAccount holds no verb on Secrets' });
+    }
+  }
+  const ns = (content?.location as { namespace?: unknown } | undefined)?.namespace;
+  if (typeof ns === 'string') survives.push({ kind: 'Namespace', name: ns, reason: 'never created, changed or deleted by the engine' });
+  const what = removes.length === 0 ? 'nothing of the app is recorded running' : removes.map((x) => `${x.kind} ${x.name}`).join(', ');
+  const kept = survives.map((x) => `${x.kind} ${x.name}`).join(', ');
+  const text = `A teardown of ${env.name} deletes ${removes.length === 0 ? 'nothing: ' : ''}${what}${removes.length === 0 ? '' : ' (by name, label and UID)'}; ${kept === '' ? 'it' : `${kept} and`} every object in the namespace not labelled app.kubernetes.io/managed-by=surety survive${kept === '' ? 's' : ''}: the application's data is never removed.`;
+  return { removes, survives, text };
 }
 
 // ---- the kubernetes service mode in the environment read (the M7 plan §3n M656–M661) ---------

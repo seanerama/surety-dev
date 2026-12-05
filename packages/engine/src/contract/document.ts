@@ -30,7 +30,7 @@ import { projectOptionSpecs } from '../config/project-policy.js';
 import { DEFAULT_MIGRATIONS_DIR } from '../paths.js';
 import { migrate } from '../store/migrate.js';
 import { FRESHNESS, NOW_STATES, PROVENANCE } from '../store/projections.js';
-import { PREVIEW_REASONS, PREVIEW_STATES } from '../store/transitions/deploy.js';
+import { PREVIEW_REASONS, PREVIEW_STATES, TEARDOWN_REMOVED_KINDS, TEARDOWN_SURVIVOR_KINDS } from '../store/transitions/deploy.js';
 import { OBSERVED_CONDITIONS } from '../store/transitions/environments.js';
 import { EVENT_OWNERS, EVENT_TYPES } from '../store/transitions/event-types.js';
 import { FAILURE_CODES } from '../deploy/adapters/kubernetes.js';
@@ -316,6 +316,10 @@ const CODE_ENUMS: Record<string, readonly string[]> = {
   // state (the environment read's credential.state).
   ClusterFailure: FAILURE_CODES,
   CredentialState: CREDENTIAL_STATES,
+  // Driver ruling R-K2: the kinds a kubernetes environment read's
+  // `teardown` names (what it removes, what survives it).
+  TeardownRemovedKind: TEARDOWN_REMOVED_KINDS,
+  TeardownSurvivorKind: TEARDOWN_SURVIVOR_KINDS,
 };
 
 // ---- the document ---------------------------------------------------------------------------

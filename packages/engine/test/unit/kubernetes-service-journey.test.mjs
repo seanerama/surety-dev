@@ -194,6 +194,18 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   const live = JSON.parse(readFileSync(join(bin, 'state.json'), 'utf8')).objects.filter((o) => o.kind === 'Deployment').map((o) => o.name);
   assert.equal(live.length, 2, 'g1 kept beside the failed g2');
 
+  // Driver ruling R-K2: before a teardown, what it removes and what survives it, from the store and
+  // the configuration only (no kubectl call made by the read).
+  const callsBefore = readFileSync(join(bin, 'calls.jsonl'), 'utf8').split('\n').length;
+  const plan = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment.teardown;
+  t.diagnostic(`teardown: ${JSON.stringify(plan)}`);
+  assert.equal(readFileSync(join(bin, 'calls.jsonl'), 'utf8').split('\n').length, callsBefore, 'the read calls no kubectl');
+  const base = (g) => `surety-${ctx.env.id.toLowerCase().replace('_', '-')}-g${g}`;
+  assert.deepEqual(plan.removes, [{ kind: 'Deployment', name: base(1) }, { kind: 'Service', name: base(1) }, { kind: 'Deployment', name: base(2) }, { kind: 'Service', name: base(2) }]);
+  assert.deepEqual(plan.survives.map((x) => [x.kind, x.name]), [['Secret', 'ticket-db'], ['Namespace', 'surety-alpha']]);
+  assert.match(plan.survives[0].reason, /^not managed by Surety/);
+  assert.match(plan.text, /^A teardown of alpha deletes Deployment .* \(by name, label and UID\); Secret ticket-db, Namespace surety-alpha and every object in the namespace not labelled app\.kubernetes\.io\/managed-by=surety survive/);
+
   // M661 (b): every read the console issues makes no request and no operation.
   const [r0, o0] = [requests(), operations()];
   for (const path of [`/v1/projects/${project}`, `/v1/projects/${project}/environments/alpha`, `/v1/projects/${project}/environments`, '/v1/projects', `/v1/projects/${project}/environments/alpha/images`]) assert.equal((await engine.get(path)).status, 200, path);
