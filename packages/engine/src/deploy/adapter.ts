@@ -145,6 +145,9 @@ export interface RolloutStatus {
   available_replicas: number | null;
   conditions: { type: string; status: string; reason: string | null; message: string | null }[];
   pod: { phase: string | null; images: { name: string; digest: string | null }[] } | null;
+  // The engine's generation this read is of (the kubernetes adapter's
+  // status read names it; absent on reads that do not).
+  generation?: number | null;
 }
 
 export interface LogTail {

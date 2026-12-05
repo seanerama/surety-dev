@@ -194,6 +194,18 @@ export interface FrozenIntent {
   // frozen with the deployment: what its serving check compares against,
   // whatever a later configuration version says. Absent when none.
   serving?: StaticSpec | null;
+  // A kubernetes service-mode deployment (the M7 plan §3n M656, M657): the
+  // candidate's recorded image, by digest, the workload runs.
+  image?: FrozenImage | null;
+}
+
+export interface FrozenImage {
+  record: string;
+  image_ref: string;
+  image_digest: string;
+  artifact_digest: string;
+  version: string | null;
+  identity_source: ImageIdentitySource;
 }
 
 export const getEnv = (db: Db, id: string): EnvRow | undefined => db.prepare('SELECT * FROM "environments" WHERE "id" = ?').get(id) as EnvRow | undefined;
@@ -813,6 +825,27 @@ export function policyPreparationFailed(tx: Tx, args: { project: string; candida
   return { attempts, outcome };
 }
 
+// The owner's request for the environment's verified candidate while its
+// latest kubernetes deployment failed its rollout (M660 (b), (c)): recorded
+// as the recovery it is, {initiated_by 'owner', from_generation (the
+// failed one), serving_generation, to_generation (set when its attempt
+// starts), at}. The engine starts no rollback of its own: only the owner's
+// request is ever a recovery.
+function markRecovery(tx: Tx, id: string, args: { requested_by: string; candidate: string; environment: string; authorization: string | null }): void {
+  if (args.requested_by !== 'human' || args.authorization === null) return;
+  const env = getEnv(tx.db, args.environment);
+  if (!env || env.adapter !== 'kubernetes') return;
+  const last = tx.db
+    .prepare(`SELECT o."id", o."outcome_detail" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' ORDER BY o."seq" DESC LIMIT 1`)
+    .get(env.id) as { id: string; outcome_detail: string | null } | undefined;
+  const detail = parseJson<{ code?: string; generation?: number }>(last?.outcome_detail ?? null);
+  if (!detail || !(KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '')) return;
+  const rec = tx.db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined;
+  if (parseJson<{ candidate?: string }>(rec?.last_verified ?? null)?.candidate !== args.candidate) return;
+  const recovery = { initiated_by: 'owner', from_generation: detail.generation ?? null, serving_generation: servingGeneration(tx.db, env.id), to_generation: null, at: tx.at, failed_operation: last!.id };
+  tx.db.prepare('UPDATE "deployment_requests" SET "recovery" = ? WHERE "id" = ?').run(canonical(recovery), id);
+}
+
 // The request's row: one per key. The owner's request again under a key
 // already requested takes the row on (its authorization, work and outcome
 // are the newest request's); a policy request never makes a second one.
@@ -826,6 +859,7 @@ function recordRequest(
   const mine = tx.db.prepare('SELECT * FROM "deployment_requests" WHERE "project" = ? AND "request_key" = ? AND "requested_by" = ?').get(args.project, args.key, args.requested_by) as RequestRow | undefined;
   if (mine) {
     tx.db.prepare('UPDATE "deployment_requests" SET "authorization" = ?, "work_item" = ?, "outcome" = ?, "reason" = ? WHERE "id" = ?').run(args.authorization, args.work_item, args.outcome, args.refusal?.code ?? null, mine.id);
+    markRecovery(tx, mine.id, args);
     return tx.db.prepare('SELECT * FROM "deployment_requests" WHERE "id" = ?').get(mine.id) as RequestRow;
   }
   const id = tx.newId('dreq_');
@@ -834,6 +868,7 @@ function recordRequest(
       'INSERT INTO "deployment_requests" ("id", "created_at", "project", "request_key", "requested_by", "candidate", "environment", "authorization", "work_item", "outcome", "reason") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     )
     .run(id, tx.at, args.project, args.key, args.requested_by, args.candidate, args.environment, args.authorization, args.work_item, args.outcome, args.refusal?.code ?? null);
+  markRecovery(tx, id, args);
   if (args.requested_by === 'policy') {
     tx.emit('deploy.requested_by_policy', { project: args.project, candidate: args.candidate, environment: args.environment }, { request: id, request_key: JSON.parse(args.key) as unknown, authorization: args.authorization, outcome: args.outcome, ...(args.refusal ? { refusal: args.refusal } : {}) });
   }
@@ -2149,6 +2184,10 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
   if (spec !== null && (!args.staticServer || (!kube && !content?.runtime))) return { skipped: 'the static server is not known' };
   const frozenStatic: FrozenStatic | null = spec !== null ? { ...spec, server: args.staticServer!.path, server_digest: args.staticServer!.digest } : null;
   const serving = servingSpec(content);
+  // A service-mode location's workload: the candidate's newest recorded
+  // image (refused at the request without one; not intended without one).
+  const record = kube && content?.mode === 'service' ? imageRecordFor(tx.db, env.id, auth.candidate) : null;
+  if (kube && content?.mode === 'service' && record === null) return { skipped: 'image_not_recorded' };
   const mapping = (JSON.parse(auth.source_delivery_mapping) as { mapping?: string }).mapping ?? null;
   const artifact = getArtifact(tx.db, item.project, auth.artifact_digest);
   const deadline = addSeconds(tx.at, projectPolicy(tx.db, item.project).deploy_orchestration_deadline!);
@@ -2177,6 +2216,9 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
     lease: { id: lease.id, generation: lease.generation },
     ...(frozenStatic !== null ? { static: frozenStatic } : {}),
     ...(serving !== null ? { serving } : {}),
+    ...(record !== null
+      ? { image: { record: record.id, image_ref: record.image_ref, image_digest: record.image_digest, artifact_digest: record.artifact_digest, version: record.version, identity_source: record.identity_source } }
+      : {}),
   };
   const op = insertOperation(tx, {
     project: item.project,
@@ -2702,11 +2744,23 @@ export function startDeployAttempt(
   const attempt = tx.newId('att_');
   const prefix = frozen.prefix;
   const prior = op.kind === 'deploy' ? priorOf(tx.db, env.id) : [];
-  const create = op.kind === 'deploy' ? (kube ? objectsOf(env.id, g) : [unitName(prefix, g)]) : [];
+  const create = op.kind === 'deploy' ? (kube ? objectsOf(env.id, g, frozen.image ? 'service' : 'static') : [unitName(prefix, g)]) : [];
   // After `partial`, only the cleanup the human's retry authorized (D4 §4.4;
   // E112): the earlier attempts' units its preview named, each with its
   // attempt (D4 A.3).
   const cleanup = op.kind === 'deploy' ? (retryApproved(tx.db, op.id, latest)?.cleanup ?? []) : [];
+  // A kubernetes deploy also removes what failed rollouts of the
+  // environment left after the generation that serves (make before break
+  // kept them beside it, M660): owned, by UID, once this one is applied.
+  if (op.kind === 'deploy' && kube) {
+    for (const x of failedKubernetesGenerations(tx.db, env.id)) if (!cleanup.some((c) => c.resource === x.resource)) cleanup.push(x);
+  }
+  // The owner's recovery request (M660 (c)): the generation it deploys.
+  if (op.kind === 'deploy' && op.authorization) {
+    tx.db
+      .prepare(`UPDATE "deployment_requests" SET "recovery" = json_set("recovery", '$.to_generation', ?) WHERE "authorization" = ? AND "recovery" IS NOT NULL AND json_extract("recovery", '$.to_generation') IS NULL`)
+      .run(g, op.authorization);
+  }
   const resources = op.kind === 'teardown' ? ownedUnits(tx.db, env.id, args.facts.inventory ?? null) : [];
   const capability: Capability =
     op.kind === 'deploy'
@@ -3237,6 +3291,19 @@ export function recordReconcile(tx: Tx, args: { attempt: string; outcome: string
       return { way: 'failed' };
     }
     case 'partial': {
+      // A kubernetes deploy whose generation's rollout failed by a definite
+      // class (rollout_timeout, image_pull_failed) beside the prior
+      // generation standing as frozen (make before break kept it serving):
+      // the deployment failed, the previous release serves, no question is
+      // raised and the engine starts no rollback (M660 (a), (c)); the
+      // owner's documented route is a redeploy of the verified candidate.
+      const failed = kubernetesRolloutFailure(op, args.read);
+      if (failed !== null) {
+        setAttempt(tx, a, 'reconciled_partial', read);
+        writeAttemptedOnce(tx, op, a, 'rollout_failed', { failure: failed });
+        failOperation(tx, op, { code: failed.code, reason: failed.reason, attempt: a.id, generation: a.deployment_generation, serving_generation: servingGeneration(tx.db, frozenOf(op).environment) });
+        return { way: 'failed' };
+      }
       // A deploy's `partial` asks the human (D4 §§2.4, 4.4): `rollout_partial`,
       // its retry, teardown or abandonment; it is read again at every tick
       // while the question is open, and a changed outcome takes its own way
@@ -3261,6 +3328,40 @@ export function recordReconcile(tx: Tx, args: { attempt: string; outcome: string
       return { way: 'blocked' };
     }
   }
+}
+
+// The objects of the environment's kubernetes generations whose rollout
+// failed after the generation that serves now (null: none serves), each with
+// its attempt.
+function failedKubernetesGenerations(db: Db, environment: string): { resource: string; attempt: string }[] {
+  const serving = servingGeneration(db, environment) ?? 0;
+  const rows = db
+    .prepare(
+      `SELECT a."id" AS "attempt", a."deployment_generation" AS "g", i."create_units" FROM "operation_attempts" a JOIN "operations" o ON o."id" = a."operation" JOIN "attempt_intents" i ON i."attempt" = a."id"
+       WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND json_extract(o."finalizer_inputs", '$.adapter') = 'kubernetes'
+         AND json_extract(o."outcome_detail", '$.code') IN ('rollout_timeout', 'image_pull_failed') AND a."deployment_generation" > ? ORDER BY a.rowid`,
+    )
+    .all(environment, serving) as { attempt: string; g: number; create_units: string }[];
+  return rows.flatMap((r) => (JSON.parse(r.create_units) as string[]).map((resource) => ({ resource, attempt: r.attempt })));
+}
+
+// The rollout failures a kubernetes deploy fails on outright, the prior
+// generation still serving (M660).
+export const KUBERNETES_ROLLOUT_FAILURES = ['rollout_timeout', 'image_pull_failed'] as const;
+
+function kubernetesRolloutFailure(op: OpRow, read: unknown): { code: string; reason: string } | null {
+  if (op.kind !== 'deploy' || frozenOf(op).adapter !== 'kubernetes') return null;
+  const r = read as { failure?: { code?: unknown; reason?: unknown } | null; prior_intact?: unknown } | null;
+  const code = r?.failure?.code;
+  if (typeof code !== 'string' || !(KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(code) || r?.prior_intact !== true) return null;
+  return { code, reason: typeof r.failure?.reason === 'string' ? r.failure.reason : code };
+}
+
+// The generation the environment's `running` record names (null: none).
+function servingGeneration(db: Db, environment: string): number | null {
+  const rec = db.prepare('SELECT "running" FROM "environment_records" WHERE "environment" = ?').get(environment) as { running: string | null } | undefined;
+  const g = parseJson<{ generation?: unknown }>(rec?.running ?? null)?.generation;
+  return typeof g === 'number' ? g : null;
 }
 
 // Whether a recorded read found nothing of the environment running (the
@@ -4166,10 +4267,34 @@ export function afterCompletion(tx: Tx, args: { operation: string; candidate: st
 export function runningService(db: Db, environment: string): { attempt: string; generation: number | null; supervision: 'attached' | 'unknown' } | null {
   const rec = db.prepare('SELECT "attempted", "running" FROM "environment_records" WHERE "environment" = ?').get(environment) as { attempted: string | null; running: string | null } | undefined;
   if (!rec?.running) return null;
-  const attempted = parseJson<{ attempt?: string }>(rec.attempted ?? null);
-  const a = attempted?.attempt ? getAttempt(db, attempted.attempt) : undefined;
+  const a = launchedAttempt(db, environment, rec);
   if (!a) return null;
   return { attempt: a.id, generation: a.deployment_generation ?? null, supervision: attemptSupervision(db, a) };
+}
+
+// The attempt that launched what the environment's `running` record names.
+// For local_service, the `attempted` fact's (as since slice 26). For a
+// kubernetes environment, the attempt of the running generation itself: a
+// later attempt whose rollout failed beside it (make before break kept the
+// running generation serving, M660) is `attempted`, never what runs (the
+// unknown the slice 1+2 report named, resolved for M655's verdict and the
+// environment read's supervision).
+function launchedAttempt(db: Db, environment: string, rec: { attempted: string | null; running: string | null }): AttemptRow | undefined {
+  const env = getEnv(db, environment);
+  if (env?.adapter === 'kubernetes') {
+    const g = parseJson<{ generation?: unknown }>(rec.running)?.generation;
+    if (typeof g !== 'number') return undefined;
+    const row = db
+      .prepare(
+        `SELECT a."id" FROM "operation_attempts" a JOIN "operations" o ON o."id" = a."operation"
+         WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND a."deployment_generation" = ? AND a."status" IN ('succeeded', 'reconciled_succeeded')
+         ORDER BY a.rowid DESC LIMIT 1`,
+      )
+      .get(environment, g) as { id: string } | undefined;
+    return row ? getAttempt(db, row.id) : undefined;
+  }
+  const attempted = parseJson<{ attempt?: string }>(rec.attempted ?? null);
+  return attempted?.attempt ? getAttempt(db, attempted.attempt) : undefined;
 }
 
 // ---- the operator relay (D4 §5.2; Q7; SEAM.md §317) ---------------------------------------------
@@ -4432,8 +4557,7 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
   if (running && config && (running.config !== config.id || canonical(running.secret_digests) !== canonical(JSON.parse(config.secret_digests)) || config.status === 'secrets_changed')) conditions.push('rotation_pending_replacement');
   // The running service's supervision (§§6.1, 9.2; E110; CD2): the attempt
   // that launched it, from the environment's `attempted` fact.
-  const attempted = parseJson<{ attempt?: string; outcome?: string }>(rec?.attempted ?? null);
-  const launched = running && attempted?.attempt ? getAttempt(db, attempted.attempt) : undefined;
+  const launched = running && rec ? launchedAttempt(db, env.id, rec) : undefined;
   const supervision = launched ? attemptSupervision(db, launched) : null;
   // Its output, link, relay and checks withheld (D4 §§6.1, 7.3, A.1; E116).
   if (supervision === 'unknown') conditions.push('supervision_unknown', 'redaction_unavailable');
@@ -4485,8 +4609,114 @@ export function readEnvironment(db: Db, args: { project: string; environment: st
       supervision,
       teardown_requested_at: env.teardown_requested_at,
       conditions: [...conditions, ...kubeConditions],
-      ...(kube ? { status: kube.status, location: kube.location } : {}),
+      ...(kube ? { status: kube.status, location: kube.location, ...kubernetesServiceRead(db, env, rec ?? null, kube.status) } : {}),
     },
+  };
+}
+
+// ---- the kubernetes service mode in the environment read (the M7 plan §3n M656–M661) ---------
+
+interface ImageServed {
+  record_id: string;
+  generation: number;
+  image_ref: string;
+  expected_digest: string;
+  artifact_digest: string;
+  version: string | null;
+  built_by: string | null;
+  published_by: string | null;
+  identity_source: string;
+}
+
+// The recorded image a generation of the environment was deployed with
+// (null: a static-mode generation, or none).
+function imageOfGeneration(db: Db, environment: string, generation: unknown): ImageServed | null {
+  if (typeof generation !== 'number') return null;
+  const row = db
+    .prepare(
+      `SELECT json_extract(o."finalizer_inputs", '$.image') AS "i" FROM "operation_attempts" a JOIN "operations" o ON o."id" = a."operation"
+       WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND a."deployment_generation" = ? ORDER BY a.rowid DESC LIMIT 1`,
+    )
+    .get(environment, generation) as { i: string | null } | undefined;
+  const fi = parseJson<FrozenImage>(row?.i ?? null);
+  if (!fi) return null;
+  const rec = imageRecordById(db, fi.record);
+  return {
+    record_id: fi.record,
+    generation,
+    image_ref: fi.image_ref,
+    expected_digest: fi.image_digest,
+    artifact_digest: fi.artifact_digest,
+    version: fi.version,
+    built_by: rec?.built_by ?? null,
+    published_by: rec?.published_by ?? null,
+    identity_source: fi.identity_source,
+  };
+}
+
+// What the environment read says of a kubernetes environment's release
+// (M656 (b), M660 (a), M661 (a)):
+// - `image`: the recorded image of the current generation and of the
+//   verified one, each with who built and published it (the operator's
+//   work, never Surety's);
+// - `serving`: the generation `running` names, with the image digest its
+//   pods run and the version and schema its app says: from the cluster's
+//   own read when the latest status read was of that generation
+//   (`source: cluster_read`), else from the read made once its rollout was
+//   available (`source: workload_read`); null fields where nothing was read;
+// - `last_failure`: the latest deployment whose rollout failed after the
+//   serving generation, with its class and the engine's reason;
+// - `next_action`: with such a failure and a verified candidate, the
+//   owner's redeploy of it (M653 (b)), the request to send, in the engine's
+//   words; null otherwise;
+// - `recovery`: the newest owner's recovery request recorded.
+function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string | null; running: string | null } | null, status: Record<string, unknown> | null): Record<string, unknown> {
+  const running = parseJson<{ generation?: unknown }>(rec?.running ?? null);
+  const lastVerified = parseJson<{ candidate?: string; generation?: unknown }>(rec?.last_verified ?? null);
+  const servingGen = typeof running?.generation === 'number' ? running.generation : null;
+  let serving: Record<string, unknown> | null = null;
+  if (servingGen !== null) {
+    const a = launchedAttempt(db, env.id, { attempted: null, running: rec?.running ?? null });
+    const facts = parseJson<{ image_digest?: string | null; version?: string | null; artifact_digest?: string | null; schema?: unknown; read_at?: string }>((a as { workload_facts?: string | null } | undefined)?.workload_facts ?? null);
+    const clusterRead = status && status.generation === servingGen ? status : null;
+    const podImage = ((clusterRead?.pod as { images?: { name: string; digest: string | null }[] } | null)?.images ?? []).find((i) => i.name === 'app')?.digest ?? null;
+    const image = imageOfGeneration(db, env.id, servingGen);
+    serving = {
+      generation: servingGen,
+      image_digest: clusterRead && podImage ? podImage : (facts?.image_digest ?? null),
+      expected_digest: image?.expected_digest ?? null,
+      version: facts?.version ?? null,
+      artifact_digest: facts?.artifact_digest ?? null,
+      schema: facts?.schema ?? null,
+      source: clusterRead && podImage ? 'cluster_read' : facts ? 'workload_read' : null,
+      read_at: facts?.read_at ?? null,
+    };
+  }
+  const last = db
+    .prepare(`SELECT o."id", o."outcome_detail", o."finalized_at", o."created_at", json_extract(o."finalizer_inputs", '$.candidate') AS "candidate" FROM "operations" o WHERE o."kind" = 'deploy' AND json_extract(o."target", '$.environment') = ? AND o."orchestration_stage" = 'ended' ORDER BY o."seq" DESC LIMIT 1`)
+    .get(env.id) as { id: string; outcome_detail: string | null; finalized_at: string | null; created_at: string; candidate: string | null } | undefined;
+  const detail = parseJson<{ code?: string; reason?: string; generation?: number }>(last?.outcome_detail ?? null);
+  const failedAfter = detail && (KUBERNETES_ROLLOUT_FAILURES as readonly string[]).includes(detail.code ?? '') && (servingGen === null || (detail.generation ?? 0) > servingGen);
+  const lastFailure = failedAfter ? { operation: last!.id, candidate: last!.candidate, generation: detail!.generation ?? null, code: detail!.code, reason: detail!.reason ?? null } : null;
+  const verified = typeof lastVerified?.candidate === 'string' ? lastVerified.candidate : null;
+  const next =
+    lastFailure && verified
+      ? {
+          action: 'redeploy_verified_candidate',
+          candidate: verified,
+          method: 'POST',
+          path: `/v1/projects/${env.project}/deployments`,
+          body: { candidate: verified, environment: env.name },
+          text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} still serves. To recover, redeploy the verified candidate ${verified}: the engine starts no rollback of its own.`,
+        }
+      : null;
+  const recovery = db.prepare(`SELECT "id", "recovery" FROM "deployment_requests" WHERE "environment" = ? AND "recovery" IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(env.id) as { id: string; recovery: string } | undefined;
+  return {
+    image: { current: imageOfGeneration(db, env.id, env.current_generation), verified: imageOfGeneration(db, env.id, lastVerified?.generation) },
+    serving,
+    last_failure: lastFailure,
+    next_action: next,
+    recovery: recovery ? { request: recovery.id, ...(parseJson<Record<string, unknown>>(recovery.recovery) ?? {}) } : null,
   };
 }
 
@@ -4677,6 +4907,123 @@ export function workloadStarted(tx: Tx, args: { attempt: string; app: Instance &
   return { recorded: true };
 }
 
+// ---- the kubernetes service mode's image records (the M7 plan §3n M656) ----------------------
+
+export const IMAGE_IDENTITY_SOURCES = ['image_label', 'runtime_identity'] as const;
+export type ImageIdentitySource = (typeof IMAGE_IDENTITY_SOURCES)[number];
+export interface ImageRecord {
+  id: string;
+  candidate: string;
+  artifact_digest: string;
+  image_ref: string;
+  image_digest: string;
+  version: string | null;
+  built_by: string;
+  published_by: string;
+  identity_source: ImageIdentitySource;
+  recorded_at: string;
+}
+interface ImageRow extends ImageRecord {
+  project: string;
+  environment: string;
+}
+const imageOf = (r: ImageRow): ImageRecord => ({
+  id: r.id,
+  candidate: r.candidate,
+  artifact_digest: r.artifact_digest,
+  image_ref: r.image_ref,
+  image_digest: r.image_digest,
+  version: r.version,
+  built_by: r.built_by,
+  published_by: r.published_by,
+  identity_source: r.identity_source,
+  recorded_at: r.recorded_at,
+});
+
+// The newest image recorded for a candidate in an environment, or null.
+export function imageRecordFor(db: Db, environment: string, candidate: string): ImageRecord | null {
+  const r = db.prepare('SELECT * FROM "kubernetes_image_records" WHERE "environment" = ? AND "candidate" = ? ORDER BY rowid DESC LIMIT 1').get(environment, candidate) as ImageRow | undefined;
+  return r ? imageOf(r) : null;
+}
+
+export function imageRecordById(db: Db, id: string): ImageRecord | null {
+  const r = db.prepare('SELECT * FROM "kubernetes_image_records" WHERE "id" = ?').get(id) as ImageRow | undefined;
+  return r ? imageOf(r) : null;
+}
+
+// Whether an environment's current configuration is a kubernetes location in
+// service mode (the workload is the candidate's recorded image).
+export function serviceModeEnvironment(db: Db, env: EnvRow): boolean {
+  if (env.adapter !== 'kubernetes') return false;
+  const c = currentConfig(db, env);
+  return c ? configContent(c).mode === 'service' : false;
+}
+
+// GET /v1/projects/:p/environments/:e/images: every record, newest first.
+export function listImageRecords(db: Db, args: { project: string; environment: string }): { environment: string; records: ImageRecord[]; candidate: string | null } {
+  const env = environmentByName(db, args.project, args.environment);
+  if (!env || env.prefix === null) throw notFound('environment', args.environment);
+  const rows = db.prepare('SELECT * FROM "kubernetes_image_records" WHERE "environment" = ? ORDER BY rowid DESC').all(env.id) as ImageRow[];
+  const current = db.prepare('SELECT "id" FROM "candidates" WHERE "project" = ? AND "superseded_by" IS NULL ORDER BY "seq" DESC LIMIT 1').get(args.project) as { id: string } | undefined;
+  return { environment: env.id, records: rows.map(imageOf), candidate: current?.id ?? null };
+}
+
+// POST /v1/projects/:p/environments/:e/images: the operator's image of a
+// candidate recorded, as the main thread read it from the registry
+// (deploy/commands.ts prepareImageRecord). The same image of the same
+// candidate recorded again is answered with its record (200).
+export function recordImage(
+  tx: Tx,
+  args: { project: string; environment: string; candidate: string; artifact_digest: string; image_ref: string; image_digest: string; version: string | null; built_by: string; published_by: string; identity_source: ImageIdentitySource },
+): CommandResult {
+  const env = environmentByName(tx.db, args.project, args.environment);
+  if (!env || env.prefix === null) throw notFound('environment', args.environment);
+  if (!serviceModeEnvironment(tx.db, env)) {
+    throw new Refusal(409, 'not_service_mode', `${env.name} is not a kubernetes location in service mode: an image is recorded only for one.`, 'Write the environment\'s configuration with mode "service", then record the image.', { environment: env.id });
+  }
+  const candidate = getCandidate(tx.db, args.candidate);
+  if (!candidate || candidate.project !== args.project) throw notFound('candidate', args.candidate);
+  if (!(IMAGE_IDENTITY_SOURCES as readonly string[]).includes(args.identity_source)) throw new Error(`identity_source ${args.identity_source}`);
+  const same = tx.db.prepare('SELECT * FROM "kubernetes_image_records" WHERE "environment" = ? AND "candidate" = ? AND "image_digest" = ?').get(env.id, candidate.id, args.image_digest) as ImageRow | undefined;
+  if (same) return { status: 200, body: { image: imageOf(same) } };
+  const id = tx.newId('img_');
+  tx.db
+    .prepare(
+      `INSERT INTO "kubernetes_image_records" ("id", "created_at", "project", "environment", "candidate", "artifact_digest", "image_ref", "image_digest", "version", "built_by", "published_by", "identity_source", "recorded_at")
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(id, tx.at, args.project, env.id, candidate.id, args.artifact_digest, args.image_ref, args.image_digest, args.version, args.built_by, args.published_by, args.identity_source, tx.at);
+  tx.emit('deploy.image_recorded', { project: args.project, environment: env.id, candidate: candidate.id }, { image: id, image_digest: args.image_digest, artifact_digest: args.artifact_digest, identity_source: args.identity_source, built_by: args.built_by, published_by: args.published_by });
+  bumpRevision(tx, env.id);
+  return { status: 201, body: { image: imageOf(tx.db.prepare('SELECT * FROM "kubernetes_image_records" WHERE "id" = ?').get(id) as ImageRow) } };
+}
+
+// What the adapter read of a service-mode generation once its rollout was
+// available (M657, M659), stored on its attempt; read again (a restart's
+// reconcile) it is replaced only by a read of the same generation.
+export function recordWorkloadFacts(tx: Tx, args: { attempt: string; facts: Record<string, unknown> }): { recorded: boolean } {
+  const a = getAttempt(tx.db, args.attempt);
+  if (!a) return { recorded: false };
+  const op = getOp(tx.db, a.operation)!;
+  if (op.kind !== 'deploy' || frozenOf(op).adapter !== 'kubernetes' || !frozenOf(op).image) return { recorded: false };
+  const f = args.facts ?? {};
+  if (f.generation !== a.deployment_generation) return { recorded: false };
+  const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  const facts = {
+    generation: a.deployment_generation,
+    image_digest: str(f.image_digest),
+    image_ids: Array.isArray(f.image_ids) ? f.image_ids.filter((x): x is string => typeof x === 'string').slice(0, 16) : [],
+    artifact_digest: str(f.artifact_digest),
+    version: str(f.version),
+    schema: typeof f.schema === 'object' && f.schema !== null && !Array.isArray(f.schema) ? f.schema : null,
+    read_at: str(f.read_at) ?? tx.at,
+    unread: Array.isArray(f.unread) ? f.unread.filter((x): x is string => typeof x === 'string').slice(0, 8) : [],
+  };
+  tx.db.prepare('UPDATE "operation_attempts" SET "workload_facts" = ? WHERE "id" = ?').run(canonical(facts), a.id);
+  bumpRevision(tx, frozenOf(op).environment);
+  return { recorded: true };
+}
+
 // Every pinned kubectl a kubernetes configuration of this store names
 // ({path, sha256}, distinct): what the adapter checks on this host at start
 // (deploy/release-operator.ts; row M655).
@@ -4720,10 +5067,17 @@ export function kubernetesTarget(db: Db, args: { environment: string }) {
        WHERE json_extract(o."target", '$.environment') = ? AND o."kind" = 'deploy' ORDER BY i.rowid`,
     )
     .all(env.id) as { create_units: string; finalizer_inputs: string }[];
+  // A service-mode generation's recorded image (M657): what its pods must run.
+  const images: Record<string, { image_digest: string; version: string | null; record: string }> = {};
   for (const r of rows) {
-    const cfg = take((JSON.parse(r.finalizer_inputs) as FrozenIntent).config_version);
+    const fi = JSON.parse(r.finalizer_inputs) as FrozenIntent;
+    const cfg = take(fi.config_version);
     if (cfg === null) continue;
-    for (const u of JSON.parse(r.create_units) as string[]) units[u] = cfg;
+    for (const u of JSON.parse(r.create_units) as string[]) {
+      units[u] = cfg;
+      const o = parseObject(u);
+      if (fi.image && o) images[String(o.generation)] = { image_digest: fi.image.image_digest, version: fi.image.version, record: fi.image.record };
+    }
   }
   return {
     environment: env.id,
@@ -4734,6 +5088,7 @@ export function kubernetesTarget(db: Db, args: { environment: string }) {
     current_generation: env.current_generation,
     units,
     configs,
+    images,
   };
 }
 

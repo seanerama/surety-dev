@@ -53,7 +53,7 @@ function reviewerSigns(db, review) {
 }
 
 test('the served names: signoff_pending among the blockers; three review states', () => {
-  assert.deepEqual([...BLOCKERS], ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending', 'credential_unusable', 'config_secrets_changed']);
+  assert.deepEqual([...BLOCKERS], ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending', 'credential_unusable', 'config_secrets_changed', 'image_not_recorded']);
   assert.deepEqual([...REVIEW_WAIT_STATES], ['queued', 'running', 'awaiting_owner']);
 });
 

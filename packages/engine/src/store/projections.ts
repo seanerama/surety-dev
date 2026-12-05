@@ -19,7 +19,7 @@ import { projectNotFound } from './transitions/project.js';
 import { effectiveVersion } from './transitions/protected.js';
 import { dispatchBlocker, heldByPlan, requalificationHold } from './transitions/runs.js';
 import { type EnvelopeHold, envelopeHold } from './transitions/envelope.js';
-import { type Automatic, DESIGN_PREVIEW_ENV, configStatusOf, deployParts, journalEvents, kubeconfigRefOf, operationInFlight, policyAutomatic, previewVerdict, readEnvironment } from './transitions/deploy.js';
+import { type Automatic, DESIGN_PREVIEW_ENV, configStatusOf, imageRecordFor, serviceModeEnvironment, deployParts, journalEvents, kubeconfigRefOf, operationInFlight, policyAutomatic, previewVerdict, readEnvironment } from './transitions/deploy.js';
 import { type CredentialState, missingCredential } from '../deploy/credential-state.js';
 import { observedRead, readLogs } from './transitions/observe.js';
 import { projectOptions, projectPolicy } from './transitions/settings.js';
@@ -818,6 +818,8 @@ function automaticOf(db: Db, project: string, env: EnvironmentCompatibility | nu
 // proposed reads the required check missing (kind:post_deploy_serving),
 // never `ready` (M616 (e) amended, superseding the `ready` with
 // `serving_check_proposal` of the owner's ruling of 2026-10-29).
+const getEnvRow = (db: Db, id: string) => db.prepare('SELECT * FROM "environments" WHERE "id" = ?').get(id) as Parameters<typeof serviceModeEnvironment>[1] | undefined;
+
 function admissionBlock(db: Db, project: string, compatibility: Compatibility, serving: ServingCheck | null, credentials?: Credentials): AdmissionBlock | null {
   const env = deploymentEnvironment(compatibility);
   // The location's deploy credential not usable (the owner's ruling of
@@ -843,6 +845,18 @@ function admissionBlock(db: Db, project: string, compatibility: Compatibility, s
         clause: `the configuration of ${env.name} records a secret value other than the one the engine holds now (secrets_changed): write it again, POST /v1/projects/${project}/environments/${env.name}/config/resolve-secrets`,
         decision: null,
         blocker: { what: 'config_secrets_changed', subject: null },
+      };
+    }
+    // A service-mode location runs the candidate's recorded image (M656
+    // (c)): with none recorded for the current candidate, a deployment would
+    // be refused image_not_recorded; the operator's step is named.
+    const envRow = getEnvRow(db, env.environment);
+    const candidate = db.prepare('SELECT "id" FROM "candidates" WHERE "project" = ? AND "superseded_by" IS NULL ORDER BY "seq" DESC LIMIT 1').get(project) as { id: string } | undefined;
+    if (envRow && candidate && serviceModeEnvironment(db, envRow) && imageRecordFor(db, env.environment, candidate.id) === null) {
+      return {
+        clause: `no image of candidate ${candidate.id} is recorded for ${env.name} (image_not_recorded): the operator builds it with the candidate's artifact digest as its io.surety.artifact_digest label (GET /v1/projects/${project}/environments/${env.name}/images), publishes it to the location's registry and records it with POST /v1/projects/${project}/environments/${env.name}/images`,
+        decision: null,
+        blocker: { what: 'image_not_recorded', subject: candidate.id },
       };
     }
   }

@@ -12,6 +12,12 @@
 //     rollout: "available" | "progressing" | "image_pull" | "deadline"
 //     rollout_by_generation: { "<g>": <rollout> }  (that generation's
 //                  Deployment and pods instead of `rollout`)
+//     image_id: null | "<sha256:…>" (a service-mode pod's app imageID digest
+//               instead of its image reference's own)
+//     app_version: the `version` a service-mode app's identity answers
+//                  (default "v1"); version_by_generation: { "<g>": "…" }
+//     schema: what a service-mode app answers at any other path (default
+//             {version: 1, applied: ["0001_tickets"]})
 //     apply_fails: null | "after_configmap" (the ConfigMap made, then the
 //                  connection lost) | "unreachable"
 //     port_forward_fails: false | true
@@ -264,9 +270,23 @@ const now = () => new Date().toISOString();
 const rolloutFor = (o) => (scenario.rollout_by_generation ?? {})[o.labels?.['surety.dev/generation']] ?? scenario.rollout ?? 'available';
 function makePods(dep) {
   const tmpl = dep.spec.template;
-  const images = [...(tmpl.spec.initContainers ?? []), ...tmpl.spec.containers].map((c) => ({ name: c.name, image: c.image, digest: /sha256:[0-9a-f]{64}/.exec(c.image)?.[0] }));
   const r = rolloutFor(dep);
   const podName = `${dep.name}-${createHash('sha256').update(dep.uid).digest('hex').slice(0, 10)}-abcde`;
+  // A service-mode Deployment: one container, the recorded image.
+  if (!tmpl.spec.initContainers) {
+    const app = tmpl.spec.containers.find((c) => c.name === 'app');
+    const digest = /sha256:[0-9a-f]{64}/.exec(app.image)?.[0];
+    const repo = app.image.slice(0, app.image.indexOf('@'));
+    const status =
+      r === 'image_pull'
+        ? { phase: 'Pending', containerStatuses: [{ name: 'app', image: app.image, imageID: '', ready: false, state: { waiting: { reason: 'ImagePullBackOff', message: `Back-off pulling image "${app.image}"` } } }] }
+        : r === 'available'
+          ? { phase: 'Running', containerStatuses: [{ name: 'app', image: app.image, imageID: `${repo}@${scenario.image_id ?? digest}`, ready: true, state: { running: { startedAt: scenario.started_at ?? '2026-10-29T06:00:00Z' } } }] }
+          : { phase: 'Running', containerStatuses: [{ name: 'app', image: app.image, imageID: `${repo}@${digest}`, ready: false, state: { running: { startedAt: scenario.started_at ?? '2026-10-29T06:00:00Z' } } }] };
+    state.pods.push({ kind: 'Pod', namespace: dep.namespace, name: podName, uid: uid(), labels: tmpl.metadata.labels, creationTimestamp: now(), status, owner: dep.uid });
+    return;
+  }
+  const images = [...(tmpl.spec.initContainers ?? []), ...tmpl.spec.containers].map((c) => ({ name: c.name, image: c.image, digest: /sha256:[0-9a-f]{64}/.exec(c.image)?.[0] }));
   const status =
     r === 'image_pull'
       ? {
@@ -414,6 +434,18 @@ if (rest[0] === 'port-forward') {
     dep = state.objects.find((x) => x.uid === pod.owner);
   }
   if (!dep) fail(`error: no pod for ${target}`);
+  // A service-mode app: its identity {artifact_digest, version} and its schema facts.
+  if (dep.annotations?.['surety.dev/image-digest']) {
+    const gen = dep.labels?.['surety.dev/generation'];
+    const app = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/__surety/identity') res.end(`${JSON.stringify({ artifact_digest: scenario.identity ?? dep.annotations['surety.dev/artifact-digest'], version: scenario.version_by_generation?.[gen] ?? scenario.app_version ?? 'v1' })}\n`);
+      else res.end(`${JSON.stringify(scenario.schema ?? { version: 1, applied: ['0001_tickets'] })}\n`);
+    });
+    app.on('error', () => fail(`Unable to listen on port ${local}: Listeners failed to create with the following errors: [unable to create listener: Error listen tcp4 127.0.0.1:${local}: bind: address already in use]`));
+    app.listen(Number(local), '127.0.0.1', () => out(`Forwarding from 127.0.0.1:${app.address().port} -> ${remote}\n`));
+    process.on('SIGTERM', () => process.exit(0));
+  } else {
   const cm = state.objects.find((x) => inNs(x) && x.kind === 'ConfigMap' && x.name === `${dep.name}-artifact`);
   const files = cm?.binaryData?.['artifact.tar.gz'] ? untar(Buffer.from(cm.binaryData['artifact.tar.gz'], 'base64')) : new Map();
   const cmd = dep.spec.template.spec.containers[0].command;
@@ -440,6 +472,7 @@ if (rest[0] === 'port-forward') {
     out(`Forwarding from 127.0.0.1:${srv.address().port} -> ${remote}\n`);
   });
   process.on('SIGTERM', () => process.exit(0));
+  }
 } else {
   fail(`fake kubectl: unknown command ${rest.join(' ')}`, 2);
 }

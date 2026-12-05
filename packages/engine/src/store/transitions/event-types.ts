@@ -146,6 +146,8 @@ export const EVENT_OWNERS = {
   // registered by its file, and a call (or the start) blocked on it.
   'deploy.credential_registered': 'store/transitions/deploy.ts',
   'deploy.credential_blocked': 'store/transitions/deploy.ts',
+  // The M7 plan §3n M656: an operator's image of a candidate recorded.
+  'deploy.image_recorded': 'store/transitions/deploy.ts',
   'deploy.launch_authorized': 'store/transitions/deploy.ts',
   'deploy.round_registered': 'store/transitions/deploy.ts',
   'deploy.round_superseded': 'store/transitions/deploy.ts',

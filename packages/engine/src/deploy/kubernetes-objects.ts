@@ -56,10 +56,12 @@ export const IDENTITY_PATH = '/__surety/identity';
 
 export const objectBase = (env: string, generation: number): string => `surety-${env.toLowerCase().replace(/_/g, '-')}-g${generation}`;
 
-// The generation's three objects, as the frozen intent names them.
-export function objectsOf(env: string, generation: number): string[] {
+// The generation's objects, as the frozen intent names them: three in
+// static mode, the Deployment and the Service in service mode (the
+// workload is the candidate's image; no ConfigMap carries an artifact).
+export function objectsOf(env: string, generation: number, mode: 'static' | 'service' = 'static'): string[] {
   const b = objectBase(env, generation);
-  return [`deployment/${b}`, `service/${b}`, `configmap/${b}-artifact`];
+  return mode === 'service' ? [`deployment/${b}`, `service/${b}`] : [`deployment/${b}`, `service/${b}`, `configmap/${b}-artifact`];
 }
 
 export interface ObjectName {
@@ -234,6 +236,98 @@ export function manifestsOf(x: ManifestInputs): Record<string, unknown>[] {
     spec: { type: 'ClusterIP', selector: selectorOf(x.environment, x.generation), ports: [{ name: 'http', port: 80, targetPort: 'http', protocol: 'TCP' }] },
   };
   return [configMap, deployment, service];
+}
+
+// ---- service mode (the M7 plan §3n M657, M658) ---------------------------------------------
+
+export const A_IMAGE_DIGEST = 'surety.dev/image-digest';
+export const A_IMAGE_RECORD = 'surety.dev/image-record';
+
+export interface ServiceManifestInputs {
+  environment: string;
+  operation: string;
+  attempt: string;
+  generation: number;
+  namespace: string;
+  artifactDigest: string;
+  // The recorded image, by digest (<registry host>/<repository>@sha256:…).
+  imageRef: string;
+  imageDigest: string;
+  imageRecord: string;
+  nodeSelector: Record<string, string>;
+  resources: { cpu: string; memory: string };
+  port: number;
+  env: Record<string, string>;
+  // A Secret the operator made, by name and key: the pod reads it through
+  // `secretKeyRef`; no value is ever part of a manifest.
+  secretRefs: { env: string; secret: string; key: string }[];
+  readinessPath: string;
+  progressDeadlineSeconds: number;
+}
+
+// A service-mode generation's manifests, in the order they are applied: the
+// Deployment (the candidate's image by digest, its configured variables and
+// secret references, non-root, a read-only root filesystem with an
+// emptyDir /tmp, no service account token, the readiness probe on the
+// configured path, never fewer ready pods than wanted while one is
+// replaced) and the Service. No ConfigMap, no volume of data: the
+// application's data lives in what the operator made beside it.
+export function serviceManifestsOf(x: ServiceManifestInputs): Record<string, unknown>[] {
+  const base = objectBase(x.environment, x.generation);
+  const labels = labelsOf(x);
+  const annotations = { [A_ARTIFACT]: x.artifactDigest, [A_IMAGE_DIGEST]: x.imageDigest, [A_IMAGE_RECORD]: x.imageRecord };
+  const container = { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true, capabilities: { drop: ['ALL'] } };
+  const resources = { requests: { cpu: x.resources.cpu, memory: x.resources.memory }, limits: { cpu: x.resources.cpu, memory: x.resources.memory } };
+  const env: Record<string, unknown>[] = [
+    { name: 'PORT', value: String(x.port) },
+    ...Object.keys(x.env)
+      .sort()
+      .filter((k) => k !== 'PORT' && !x.secretRefs.some((r) => r.env === k))
+      .map((k) => ({ name: k, value: x.env[k]! })),
+    ...[...x.secretRefs].sort((a, b) => (a.env < b.env ? -1 : 1)).map((r) => ({ name: r.env, valueFrom: { secretKeyRef: { name: r.secret, key: r.key } } })),
+  ];
+  const deployment = {
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name: base, namespace: x.namespace, labels, annotations },
+    spec: {
+      replicas: 1,
+      revisionHistoryLimit: 1,
+      progressDeadlineSeconds: x.progressDeadlineSeconds,
+      strategy: { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } },
+      selector: { matchLabels: selectorOf(x.environment, x.generation) },
+      template: {
+        metadata: { labels, annotations },
+        spec: {
+          automountServiceAccountToken: false,
+          enableServiceLinks: false,
+          nodeSelector: x.nodeSelector,
+          securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534, seccompProfile: { type: 'RuntimeDefault' } },
+          containers: [
+            {
+              name: 'app',
+              image: x.imageRef,
+              imagePullPolicy: 'IfNotPresent',
+              env,
+              ports: [{ name: 'http', containerPort: x.port, protocol: 'TCP' }],
+              readinessProbe: { httpGet: { path: x.readinessPath, port: 'http' }, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 3 },
+              securityContext: container,
+              resources,
+              volumeMounts: [{ name: 'tmp', mountPath: '/tmp' }],
+            },
+          ],
+          volumes: [{ name: 'tmp', emptyDir: { sizeLimit: '64Mi' } }],
+        },
+      },
+    },
+  };
+  const service = {
+    apiVersion: 'v1',
+    kind: 'Service',
+    metadata: { name: base, namespace: x.namespace, labels, annotations },
+    spec: { type: 'ClusterIP', selector: selectorOf(x.environment, x.generation), ports: [{ name: 'http', port: 80, targetPort: 'http', protocol: 'TCP' }] },
+  };
+  return [deployment, service];
 }
 
 // The command the runtime container runs (frozen on the intent as `start`).

@@ -91,8 +91,8 @@ test('a static site to a kubernetes location through the engine: bound at the wr
   const read = await engine.get('/v1/adapters/kubernetes');
   assert.equal(read.status, 200, read.text);
   for (const k of ['adapter', 'adapter_version', 'qualification', 'kubectl', 'modes', 'static', 'outputs', 'image_path', 'access_methods', 'artifact_max_bytes', 'images', 'node_selector_default', 'resources_default']) assert.ok(k in read.body, k);
-  assert.deepEqual(read.body.modes, ['static']);
-  assert.deepEqual(read.body.outputs, [{ kind: 'static_site', hosted: true, downloadable: true }]);
+  assert.deepEqual(read.body.modes, ['static', 'service']);
+  assert.deepEqual(read.body.outputs, [{ kind: 'node_service', hosted: true }, { kind: 'static_site', hosted: true, downloadable: true }]);
   assert.equal(read.body.image_path, 'configmap_artifact');
   assert.deepEqual(read.body.access_methods, ['port_forward']);
   assert.equal(read.body.artifact_max_bytes, 921600);

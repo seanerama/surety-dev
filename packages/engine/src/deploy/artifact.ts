@@ -340,6 +340,17 @@ export type Sealed = SealedArtifact & { spec: string; created: boolean };
 // Project and seal the candidate's revision under the configuration's
 // excludes (D4 §3.1). `created` is true when this call made the sealed
 // directory: if the request then records no row, the caller removes it.
+// The artifact digest a candidate's tree seals to, with the exclusions
+// given, computed from the tree and nothing written (the kubernetes service
+// mode's image record, M656: the operator builds the image with this
+// digest as its io.surety.artifact_digest label before any deployment).
+export async function artifactDigestOf(args: { repo: string; revision: string; exclude: string[]; bounds: PrepareBounds }): Promise<{ digest: string; entries: number; bytes: number }> {
+  const blobs = await list(args.repo, args.revision, args.exclude, args.bounds);
+  const bytes = await readBlobs(args.repo, blobs, args.bounds);
+  const manifest = manifestOf(blobs, bytes);
+  return { digest: digestOfManifest(manifest), entries: manifest.length, bytes: manifest.reduce((n, e) => n + e[3], 0) };
+}
+
 export async function sealArtifact(args: { home: string; project: string; repo: string; revision: string; exclude: string[]; bounds: PrepareBounds }): Promise<Sealed> {
   const b = args.bounds;
   const blobs = await list(args.repo, args.revision, args.exclude, b);

@@ -32,7 +32,7 @@ import { resolveInstallation } from '../trust/fixture.js';
 import { join } from 'node:path';
 import { treesForRead } from '../deploy/compatibility-eval.js';
 import type { TreeAnswer } from '../deploy/output-kind.js';
-import { connectionCheck, prepareConfig, prepareDeployment, prepareRelayClose, prepareRelayOpen, prepareResolveSecrets, settleDeployment, settleRelayOpen } from '../deploy/commands.js';
+import { connectionCheck, prepareConfig, prepareImageRecord, readImageRecords, prepareDeployment, prepareRelayClose, prepareRelayOpen, prepareResolveSecrets, settleDeployment, settleRelayOpen } from '../deploy/commands.js';
 import { homePaths } from '../paths.js';
 import { adapterRead } from '../deploy/adapter-read.js';
 import { withDeclaredLanguage } from '../deploy/host-runtimes.js';
@@ -513,6 +513,17 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         const environment = decodeSegment(rest[1]!);
         if (environment === null) return null;
         return { kind: 'prepared', name: 'environment.configure', prepare: async (b) => prepareResolveSecrets(runtime(), project, environment, b) };
+      }
+      // The M7 plan §3n M656: the operator's images of the candidates, by digest.
+      if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'images' && post) {
+        const environment = decodeSegment(rest[1]!);
+        if (environment === null) return null;
+        return { kind: 'prepared', name: 'environment.image_record', prepare: async (b) => prepareImageRecord(runtime(), project, environment, b) };
+      }
+      if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'images' && get) {
+        const environment = decodeSegment(rest[1]!);
+        if (environment === null) return null;
+        return { kind: 'direct', handler: async () => ({ status: 200, body: await readImageRecords(runtime(), project, environment) }) };
       }
       // SHAPES.md (kubernetes) §4: the connection and permission check, a read.
       if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'connection-check' && post) {

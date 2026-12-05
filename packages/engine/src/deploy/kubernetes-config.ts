@@ -16,8 +16,19 @@
 // static server is what runs). `location.cluster` is the engine's: filled
 // at the write from what it reads (deploy/commands.ts), verified when the
 // content carries one. A tag without a digest is refused
-// `mutable_image_reference`. Node services, persistent state and egress are
-// refused: this release hosts static sites only.
+// `mutable_image_reference`. Persistent state and egress are refused.
+//
+// Service mode (`mode: 'service'`, the M7 plan §3n M656–M658): the workload
+// is the candidate's own image, built and published by the operator and
+// recorded by digest (POST …/images; deploy/registry.ts), never built by
+// Surety. Its fields: `registry: { host, url }` (the registry the image
+// references name, `<host>/<repository>@sha256:…`, and the URL the engine
+// reads its manifests at), `secret_refs: [{ env, secret, key }]` (a
+// Secret the operator made, by name and key only: the pod reads it through
+// `secretKeyRef`, the engine never reads, creates or changes it),
+// `readiness_path` (default /__surety/identity), `migration_probe` (an
+// HTTP path the app serves its schema facts at, read after a rollout). No
+// `images` (the init/runtime pair is static mode's) and no `static`.
 
 import { IMAGE_DIGEST_PART, IMAGE_REFERENCE } from '../config/schema.js';
 import { Refusal } from '../refusal.js';
@@ -45,6 +56,10 @@ export const KUBERNETES_FIELDS = [
   'resources',
   'access',
   'artifact_max_bytes',
+  'registry',
+  'secret_refs',
+  'readiness_path',
+  'migration_probe',
 ];
 export const NODE_SELECTOR_DEFAULT: Readonly<Record<string, string>> = Object.freeze({ 'kubernetes.io/arch': 'amd64' });
 export const RESOURCES_DEFAULT: Readonly<{ cpu: string; memory: string }> = Object.freeze({ cpu: '100m', memory: '128Mi' });
@@ -72,11 +87,24 @@ export interface KubernetesLocation {
   qualification_namespace?: string;
 }
 
+export interface SecretRef {
+  env: string;
+  secret: string;
+  key: string;
+}
+
 export interface KubernetesContent extends ConfigContent {
   adapter: 'kubernetes';
+  mode: 'static' | 'service';
   location: KubernetesLocation;
   kubectl: { path: string; sha256: string; version?: string };
+  // Static mode's init and runtime images (absent in service mode).
   images: { init: string; runtime: string };
+  // Service mode's.
+  registry?: { host: string; url: string };
+  secret_refs?: SecretRef[];
+  readiness_path?: string;
+  migration_probe?: string;
   node_selector: Record<string, string>;
   resources: { cpu: string; memory: string };
   port: number;
@@ -98,6 +126,49 @@ const LABEL_KEY = /^(?:[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?\/)?[A-Za-z0-9](?:[
 const LABEL_VALUE = /^(?:[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$/;
 const CPU = /^(?:[1-9][0-9]{0,5}m|[0-9]{1,3}(?:\.[0-9]{1,3})?)$/;
 const MEMORY = /^[1-9][0-9]{0,5}(?:Ki|Mi|Gi)$/;
+// A Secret's name (a DNS-1123 subdomain) and a key of its data.
+const SECRET_NAME = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
+const SECRET_KEY = /^[-._a-zA-Z0-9]{1,253}$/;
+// A registry host as an image reference names it: host[:port].
+const REGISTRY_HOST = /^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?$/;
+// An HTTP path the app serves (readiness, schema facts).
+const HTTP_PATH = /^\/[A-Za-z0-9._~\/-]{0,255}$/;
+export const READINESS_PATH_DEFAULT = '/__surety/identity';
+
+export const isServiceMode = (content: { adapter?: unknown; mode?: unknown } | null | undefined): boolean => content?.adapter === 'kubernetes' && content.mode === 'service';
+
+// The registry an image reference is read from: its host part, which must
+// be the configured `registry.host`; null when the reference names another.
+export function repositoryOf(imageRef: string, registry: { host: string }): string | null {
+  const at = imageRef.indexOf('@');
+  const name = at < 0 ? imageRef : imageRef.slice(0, at);
+  if (!name.startsWith(`${registry.host}/`)) return null;
+  const repo = name.slice(registry.host.length + 1).replace(/:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/, '');
+  return repo === '' ? null : repo;
+}
+
+function checkServiceFields(body: Record<string, unknown>): { registry: { host: string; url: string }; secret_refs: SecretRef[]; readiness_path: string; migration_probe?: string } {
+  const r = body.registry;
+  if (!isObject(r) || Object.keys(r).some((k) => k !== 'host' && k !== 'url') || typeof r.host !== 'string' || !REGISTRY_HOST.test(r.host) || typeof r.url !== 'string' || !/^https?:\/\/[^\s/]{1,250}\/?$/.test(r.url)) {
+    throw invalid('registry', 'must be {"host": <the registry host image references name, host[:port]>, "url": <http(s)://host[:port] the engine reads its manifests at>} in service mode');
+  }
+  const refs: SecretRef[] = [];
+  if (body.secret_refs !== undefined) {
+    if (!Array.isArray(body.secret_refs) || body.secret_refs.length > 32) throw invalid('secret_refs', 'must be an array of {"env", "secret", "key"}');
+    body.secret_refs.forEach((x, i) => {
+      if (!isObject(x) || Object.keys(x).some((k) => !['env', 'secret', 'key'].includes(k)) || typeof x.env !== 'string' || !VARIABLE.test(x.env) || x.env === 'PORT' || typeof x.secret !== 'string' || !SECRET_NAME.test(x.secret) || typeof x.key !== 'string' || !SECRET_KEY.test(x.key)) {
+        throw invalid(`secret_refs.${i}`, 'must be {"env": <a variable name, not PORT>, "secret": <the Secret\'s name>, "key": <a key of its data>}: a reference only, never a value');
+      }
+      if (refs.some((y) => y.env === x.env)) throw invalid(`secret_refs.${i}.env`, 'names a variable another reference names');
+      refs.push({ env: x.env, secret: x.secret, key: x.key });
+    });
+  }
+  const readiness = body.readiness_path === undefined ? READINESS_PATH_DEFAULT : body.readiness_path;
+  if (typeof readiness !== 'string' || !HTTP_PATH.test(readiness)) throw invalid('readiness_path', 'must be an HTTP path the app serves (/…)');
+  if (body.migration_probe !== undefined && (typeof body.migration_probe !== 'string' || !HTTP_PATH.test(body.migration_probe))) throw invalid('migration_probe', 'must be an HTTP path the app serves its schema facts at (/…)');
+  for (const k of ['images', 'static', 'artifact_max_bytes']) if (body[k] !== undefined) throw invalid(k, 'is a static-mode field: in service mode the workload is the candidate\'s recorded image');
+  return { registry: { host: r.host, url: r.url.replace(/\/$/, '') }, secret_refs: refs, readiness_path: readiness, ...(typeof body.migration_probe === 'string' ? { migration_probe: body.migration_probe } : {}) };
+}
 
 // An image reference: pinned by digest, or refused (mutable, or malformed).
 export function checkImage(field: string, v: unknown): string {
@@ -196,7 +267,10 @@ export function validateKubernetes(body: Record<string, unknown>): KubernetesCon
   body.targets.forEach((t, i) => {
     if (typeof t !== 'string' || !TARGET.test(t)) throw invalid(`targets.${i}`, 'must be a target name');
   });
-  if (body.mode !== undefined && body.mode !== 'static') throw invalid('mode', `must be "static": ${NODE_SERVICE_UNSUPPORTED}`);
+  if (body.mode !== undefined && body.mode !== 'static' && body.mode !== 'service') throw invalid('mode', 'must be "static" (the engine\'s static server) or "service" (the candidate\'s recorded image)');
+  const service = body.mode === 'service';
+  if (!service) for (const k of ['registry', 'secret_refs', 'readiness_path', 'migration_probe']) if (body[k] !== undefined) throw invalid(k, 'is a service-mode field');
+  const svc = service ? checkServiceFields(body) : null;
   const st = body.static ?? {};
   if (!isObject(st) || Object.keys(st).some((k) => k !== 'root' && k !== 'entry')) throw invalid('static', 'must be {"root": <repository path or ".">, "entry": <path under the root>}');
   const root = st.root === undefined ? STATIC_ROOT_DEFAULT : st.root;
@@ -217,7 +291,7 @@ export function validateKubernetes(body: Record<string, unknown>): KubernetesCon
       if (typeof v !== 'string' || !DEPLOY_REFERENCE.test(v)) throw invalid(`check_secrets.${i}`, `names ${JSON.stringify(v)}, which is not a reference of the deployment namespace (deploy/<name>)`);
     });
   }
-  if (body.egress !== undefined && (!Array.isArray(body.egress) || body.egress.length > 0)) throw invalid('egress', 'must be empty: the static site reaches no host');
+  if (body.egress !== undefined && (!Array.isArray(body.egress) || body.egress.length > 0)) throw invalid('egress', 'must be empty: the engine declares no egress for a kubernetes workload');
   if (body.artifact !== undefined) {
     const a = body.artifact;
     if (!isObject(a) || Object.keys(a).some((k) => k !== 'exclude') || (a.exclude !== undefined && (!Array.isArray(a.exclude) || a.exclude.some((p) => typeof p !== 'string' || p === '' || p.startsWith('/') || p.split('/').includes('..'))))) {
@@ -227,7 +301,7 @@ export function validateKubernetes(body: Record<string, unknown>): KubernetesCon
   if (body.identity_method !== undefined && body.identity_method !== 'tree_digest') throw invalid('identity_method', 'must be tree_digest');
   const location = checkLocation(body.location);
   const kubectl = checkKubectl(body.kubectl);
-  const images = checkImages(body.images);
+  const images = svc === null ? checkImages(body.images) : undefined;
   const node_selector = checkNodeSelector(body.node_selector);
   let resources = { ...RESOURCES_DEFAULT };
   if (body.resources !== undefined) {
@@ -243,6 +317,20 @@ export function validateKubernetes(body: Record<string, unknown>): KubernetesCon
   }
   const max = body.artifact_max_bytes === undefined ? ARTIFACT_MAX_DEFAULT : body.artifact_max_bytes;
   if (!Number.isInteger(max) || (max as number) < 1024 || (max as number) > ARTIFACT_MAX_LIMIT) throw invalid('artifact_max_bytes', `must be an integer from 1024 to ${ARTIFACT_MAX_LIMIT} (the gzipped artifact a ConfigMap carries)`);
+  if (svc !== null) {
+    const { static: _static, images: _images, artifact_max_bytes: _max, ...rest } = body as ConfigContent & Record<string, unknown>;
+    return {
+      ...(rest as ConfigContent),
+      adapter: 'kubernetes',
+      mode: 'service',
+      location,
+      kubectl,
+      node_selector,
+      resources,
+      access: { method: 'port_forward', local_port: acc.local_port as number },
+      ...svc,
+    } as unknown as KubernetesContent;
+  }
   return {
     ...(body as ConfigContent),
     adapter: 'kubernetes',
@@ -250,7 +338,7 @@ export function validateKubernetes(body: Record<string, unknown>): KubernetesCon
     static: { root, entry },
     location,
     kubectl,
-    images,
+    images: images!,
     node_selector,
     resources,
     access: { method: 'port_forward', local_port: acc.local_port as number },

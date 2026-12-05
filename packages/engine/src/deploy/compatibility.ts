@@ -34,7 +34,6 @@ import { canonical, parseJson } from '../store/transitions/common.js';
 import { effectiveVersion } from '../store/transitions/protected.js';
 import type { Tx } from '../store/transitions/tx.js';
 import { BEHAVIOR_KIND, SERVING_KIND, deploymentRequirementMet, missingDeploymentKind } from '../store/transitions/serving.js';
-import { NODE_SERVICE_UNSUPPORTED } from './kubernetes-config.js';
 import { ADAPTER_CAPABILITIES, HOSTING_REQUIRED, KIND_LABEL, modeOfContent, withArticle } from './capabilities.js';
 import { type KindAnswer, type OutputKind, type RuntimeFact, type ServiceEvidenceFacts, type ServiceEvidenceNeeds, type TreeAnswer, architectureKind, combineKinds } from './output-kind.js';
 import { excluded } from './exclusion.js';
@@ -206,8 +205,10 @@ export interface ReadinessAuthoring extends GapAuthoring {
 // owner (`subject` `SIGNOFF_MISSING`); or (the owner's ruling of
 // 2026-10-29, the kubernetes adapter) a kubernetes location's deploy
 // credential not usable (`subject` its reference) or its configuration
-// `secrets_changed` (`subject` null).
-export const BLOCKERS = ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending', 'credential_unusable', 'config_secrets_changed'] as const;
+// `secrets_changed` (`subject` null); or (the M7 plan §3n M656) a
+// service-mode location with no image recorded for the candidate
+// (`subject` the candidate).
+export const BLOCKERS = ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending', 'credential_unusable', 'config_secrets_changed', 'image_not_recorded'] as const;
 export type BlockerKind = (typeof BLOCKERS)[number];
 export interface Blocker {
   what: BlockerKind;
@@ -468,9 +469,7 @@ function environmentCompatibility(db: Db, env: EnvRow, kind: KindAnswer, facts: 
       : elsewhere.length > 0
         ? `: configure the environment with ${elsewhere.join(' or ')}`
         : ', which no adapter of this engine hosts';
-  // SHAPES.md (kubernetes) §1: a Node service on kubernetes names the
-  // capability it lacks in the adapter's own words.
-  const missing = adapter === 'kubernetes' && kind.kind === 'node_service' ? `${NODE_SERVICE_UNSUPPORTED}${elsewhere.length > 0 ? ` (${elsewhere.join(' or ')} hosts it)` : ''}` : `${adapter} in ${mode} mode ${m.what}; this output is ${withArticle(kind.kind)}${remedy}`;
+  const missing = `${adapter} in ${mode} mode ${m.what}; this output is ${withArticle(kind.kind)}${remedy}`;
   return { ...base, adapter, mode, state: 'unsupported', missing_capability: missing, reason: `${env.name} is configured for ${adapter} in ${mode} mode, which cannot host this output: ${missing}.` };
 }
 

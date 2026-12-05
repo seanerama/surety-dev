@@ -53,7 +53,7 @@ import { log } from '../../runtime.js';
 import { credentialState, credentialStates, markCredentialAccepted, markCredentialRejected } from '../../setup/deploy-secrets.js';
 import { kubectlKey } from '../../store/transitions/settings.js';
 import { type CredentialState, kubeconfigText } from '../credential-state.js';
-import type { DeployDetail } from '../../store/transitions/deploy.js';
+import type { DeployDetail, FrozenImage } from '../../store/transitions/deploy.js';
 import type {
   AttemptIntent,
   DeployCapability,
@@ -74,10 +74,11 @@ import type {
 } from '../adapter.js';
 import { AdapterUnavailable } from '../adapter.js';
 import type { ManifestEntry } from '../artifact.js';
-import { KUBECTL_VERSION, type KubernetesContent, type KubernetesLocation } from '../kubernetes-config.js';
+import { KUBECTL_VERSION, type KubernetesContent, type KubernetesLocation, READINESS_PATH_DEFAULT } from '../kubernetes-config.js';
 import {
   A_ARTIFACT,
   IDENTITY_PATH,
+  serviceManifestsOf,
   L_ENV,
   L_GEN,
   MANAGED_BY,
@@ -95,6 +96,20 @@ import {
 import { adapterVersion } from '../qualification.js';
 import { staticServer } from '../static-site.js';
 import { tarGzOfManifest } from '../tarball.js';
+
+// What the adapter read of a service-mode generation once it was available
+// (M657, M659): stored on its attempt (operation_attempts.workload_facts).
+export interface WorkloadFacts {
+  generation: number;
+  image_digest: string | null;
+  image_ids: string[];
+  artifact_digest: string | null;
+  version: string | null;
+  schema: Record<string, unknown> | null;
+  read_at: string;
+  // What could not be read, in words (empty when everything was).
+  unread: string[];
+}
 
 // What the adapter needs of the engine (the Runtime, or a test's stand-in).
 export interface KubeRuntime {
@@ -192,6 +207,8 @@ interface TargetInfo {
   current_generation: number | null;
   units: Record<string, string>;
   configs: Record<string, KubernetesContent>;
+  // A service-mode generation's recorded image, by generation.
+  images?: Record<string, { image_digest: string; version: string | null; record: string }>;
 }
 
 export interface Located {
@@ -401,6 +418,11 @@ export class KubernetesAdapter implements DeploymentAdapter {
   // One kubectl call for a location. Never throws.
   async kubectl(l: Located, args: string[], o: { ms?: number; signal?: AbortSignal | undefined; input?: string; namespaced?: boolean; outputBytes?: number } = {}): Promise<Call> {
     const ms = o.ms ?? this.readMs;
+    // M658 (b): the adapter never writes the application's data objects.
+    const writes = ['create', 'apply', 'patch', 'delete', 'replace', 'edit', 'scale', 'label', 'annotate'];
+    if (writes.includes(args[0] ?? '') && (args.some((a) => DATA_RESOURCES.some((r) => a === r || a.startsWith(`${r}/`) || a.split(',').includes(r))) || /^kind:\s*(Secret|PersistentVolumeClaim|StatefulSet)\s*$/m.test(o.input ?? '') || /\/(secrets|persistentvolumeclaims|statefulsets)\//.test(args.join(' ')))) {
+      return { ok: false, failure: 'unavailable', code: null, detail: `kubectl ${args[0]} on a Secret, PersistentVolumeClaim or StatefulSet is never issued by the engine` };
+    }
     const pin = this.pinned(l.content.kubectl);
     if (pin !== null) return { ok: false, failure: 'unavailable', code: null, detail: pin };
     let file: { path: string; remove: () => void } | null;
@@ -734,14 +756,29 @@ export class KubernetesAdapter implements DeploymentAdapter {
 
   // ---- identity, through a port-forward to the pod (SHAPES.md §3) --------------------------
 
-  async identityOf(l: Located, pod: string, port: number, signal?: AbortSignal): Promise<{ manifest_digest: string; files: number } | Failure> {
+  // The pod's identity: the engine's static server's {manifest_digest,
+  // files}, or a service-mode app's {artifact_digest, version} (its
+  // artifact digest is the tree digest the identity reads compare).
+  async identityOf(l: Located, pod: string, port: number, signal?: AbortSignal): Promise<{ manifest_digest: string; files: number | null; version: string | null } | Failure> {
+    const got = await this.podJson(l, pod, port, IDENTITY_PATH, signal);
+    if ('code' in got) return got;
+    const v = got.ok;
+    if (typeof v.artifact_digest === 'string' && /^sha256:[0-9a-f]{64}$/.test(v.artifact_digest)) return { manifest_digest: v.artifact_digest, files: null, version: typeof v.version === 'string' ? v.version : null };
+    if (typeof v.manifest_digest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(v.manifest_digest) || !Number.isInteger(v.files)) {
+      return { code: 'port_forward_failed', reason: `GET ${IDENTITY_PATH} of ${pod} did not answer {manifest_digest, files} or {artifact_digest, version}` };
+    }
+    return { manifest_digest: v.manifest_digest, files: v.files as number, version: null };
+  }
+
+  // GET `path` of a pod through a port-forward of its own, as JSON.
+  async podJson(l: Located, pod: string, port: number, path: string, signal?: AbortSignal): Promise<{ ok: Record<string, unknown> } | Failure> {
     const started = nowMs();
     const pf = await this.portForward(l, `pod/${pod}`, 0, port, this.readMs);
     if ('why' in pf) return { code: 'port_forward_failed', reason: pf.why };
     try {
       const left = Math.max(500, this.readMs - (nowMs() - started));
       const body = await new Promise<string | null>((resolve) => {
-        const req = http.request({ host: '127.0.0.1', port: pf.port, path: IDENTITY_PATH, method: 'GET', agent: false, timeout: left }, (res) => {
+        const req = http.request({ host: '127.0.0.1', port: pf.port, path, method: 'GET', agent: false, timeout: left }, (res) => {
           const chunks: Buffer[] = [];
           let n = 0;
           res.on('data', (c: Buffer) => {
@@ -757,12 +794,10 @@ export class KubernetesAdapter implements DeploymentAdapter {
         signal?.addEventListener('abort', () => req.destroy(), { once: true });
         req.end();
       });
-      if (body === null) return { code: 'port_forward_failed', reason: `GET ${IDENTITY_PATH} through the port-forward to ${pod} answered nothing readable` };
+      if (body === null) return { code: 'port_forward_failed', reason: `GET ${path} through the port-forward to ${pod} answered nothing readable` };
       const v = JSON.parse(body) as unknown;
-      if (!isObj(v) || typeof v.manifest_digest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(v.manifest_digest) || !Number.isInteger(v.files)) {
-        return { code: 'port_forward_failed', reason: `GET ${IDENTITY_PATH} of ${pod} did not answer {manifest_digest, files}` };
-      }
-      return { manifest_digest: v.manifest_digest, files: v.files as number };
+      if (!isObj(v)) return { code: 'port_forward_failed', reason: `GET ${path} of ${pod} did not answer a JSON object` };
+      return { ok: v };
     } catch (err) {
       return { code: 'port_forward_failed', reason: (err as Error).message };
     } finally {
@@ -808,10 +843,12 @@ export class KubernetesAdapter implements DeploymentAdapter {
     const step = (s: string, d: string) => steps.push({ at: new Date().toISOString(), step: s, detail: d });
     const deadline = nowMs() + this.effectMs;
     const env = cap.environment;
-    // The guard: every name, before any call.
-    const expected = objectsOf(env, cap.generation);
+    // The guard: every name, before any call (two objects in service mode,
+    // three in static mode; the frozen intent says which, read below).
+    const mode = cap.create_units.length === 2 ? 'service' : 'static';
+    const expected = objectsOf(env, cap.generation, mode);
     if (cap.create_units.length !== expected.length || expected.some((u) => !cap.create_units.includes(u))) {
-      step('guard', `the intent's objects are not generation ${cap.generation}'s three (${expected.join(', ')})`);
+      step('guard', `the intent's objects are not generation ${cap.generation}'s (${expected.join(', ')})`);
       return { result: 'refused', steps };
     }
     const cleanup = cap.cleanup ?? [];
@@ -837,7 +874,14 @@ export class KubernetesAdapter implements DeploymentAdapter {
     }
     const detail = await this.rt.read<DeployDetail | null>('deploy.detail', { operation: cap.operation });
     const frozen = detail?.frozen;
-    if (!frozen || !frozen.static || !Array.isArray(frozen.manifest)) {
+    if (frozen && mode === 'service') {
+      if (!frozen.image || l.content.mode !== 'service') {
+        step('intent', 'the operation froze no recorded image for a service-mode location');
+        return { result: 'refused', steps };
+      }
+      return this.deployService(cap, frozen.image, l, info, expected, deadline, steps, signal);
+    }
+    if (!frozen || !frozen.static || !Array.isArray(frozen.manifest) || frozen.image) {
       step('intent', 'the operation froze no static site');
       return { result: 'refused', steps };
     }
@@ -965,6 +1009,149 @@ export class KubernetesAdapter implements DeploymentAdapter {
       }
       await sleep(this.pollMs);
     }
+  }
+
+  // A service-mode generation (the M7 plan §3n M657): its Deployment (the
+  // candidate's recorded image by digest) and Service applied server-side,
+  // the rollout read until available, failed or the deadline; once
+  // available its workload recorded and what it serves read (the image IDs
+  // its pods run, /__surety/identity, the schema probe), then the prior
+  // generation deleted (make before break, as static mode).
+  private async deployService(cap: DeployCapability, image: FrozenImage, l: Located, info: TargetInfo | null, expected: string[], deadline: number, steps: EffectReceipt['steps'], signal: AbortSignal): Promise<EffectReceipt> {
+    const step = (s: string, d: string) => steps.push({ at: new Date().toISOString(), step: s, detail: d });
+    const env = cap.environment;
+    const content = l.content;
+    if (image.artifact_digest !== cap.artifact_digest) {
+      step('intent', `the recorded image ${image.record} is of artifact ${image.artifact_digest}, not ${cap.artifact_digest}`);
+      return { result: 'refused', steps };
+    }
+    const before = await this.kubectl(l, ['get', 'configmaps,deployments.apps,services', '-o', `jsonpath=${META_TEMPLATE}`], { signal });
+    if (!before.ok) {
+      step('read', before.detail);
+      if (before.code === 'cluster_unreachable' || before.code === 'forbidden') await this.record(env, { failure: { code: before.code, reason: before.detail }, operation: cap.operation });
+      return { result: 'not_issued', steps };
+    }
+    const taken = before.stdout
+      .split('\n')
+      .map((x) => x.split('\t'))
+      .filter((f) => KINDS[f[0] ?? ''] !== undefined)
+      .map((f) => `${KINDS[f[0]!]}/${f[1]}`)
+      .filter((u) => expected.includes(u));
+    if (taken.length > 0) {
+      step('read', `${taken.join(', ')} exists already: a name in use is refused`);
+      return { result: 'refused', steps };
+    }
+    const yaml = toYaml(
+      serviceManifestsOf({
+        environment: env,
+        operation: cap.operation,
+        attempt: cap.attempt,
+        generation: cap.generation,
+        namespace: l.namespace,
+        artifactDigest: cap.artifact_digest,
+        imageRef: image.image_ref,
+        imageDigest: image.image_digest,
+        imageRecord: image.record,
+        nodeSelector: content.node_selector,
+        resources: content.resources,
+        port: content.port as number,
+        env: (content.env as Record<string, string> | undefined) ?? {},
+        secretRefs: content.secret_refs ?? [],
+        readinessPath: content.readiness_path ?? READINESS_PATH_DEFAULT,
+        progressDeadlineSeconds: progressDeadlineOf(this.rt.config.values.adapter_effect_deadline),
+      }),
+    );
+    const applied = await this.kubectl(l, ['apply', '--server-side', '--field-manager=surety', '-f', '-', '-o', 'name'], { signal, input: yaml, ms: Math.max(1000, deadline - nowMs() - 2000) });
+    step('apply', applied.ok ? `applied: ${applied.stdout.trim().split('\n').join(', ')}` : applied.detail);
+    if (!applied.ok) {
+      if (applied.code === 'cluster_unreachable' || applied.code === 'forbidden') await this.record(env, { failure: { code: applied.code, reason: applied.detail }, operation: cap.operation });
+      return { result: 'uncertain', steps };
+    }
+    let uncertain = false;
+    const remove = async (units: readonly string[]): Promise<void> => {
+      for (const u of units) {
+        const ul = info ? (this.locate(info, { unit: u }) ?? l) : l;
+        const d = await this.deleteOwned(ul, env, u, signal);
+        step('replace', `${u}: ${typeof d === 'string' ? d : 'left' in d ? d.left : `failed: ${d.failed}`}`);
+        if (typeof d !== 'string') uncertain = true;
+      }
+    };
+    await remove(cap.cleanup ?? []);
+    const priorUnits = cap.prior.map((p) => p.unit);
+    const kept = (why: string) => {
+      if (priorUnits.length > 0) step('replace', `${priorUnits.join(', ')}: kept serving (${why})`);
+    };
+    for (;;) {
+      if (signal.aborted) {
+        kept('the effect was aborted before this generation was available');
+        return { result: 'uncertain', steps };
+      }
+      const r = await this.rollout(l, env, cap.generation, signal);
+      if (r !== null && !('code' in r)) {
+        await this.record(env, { status: r.status, failure: r.failure, operation: cap.operation });
+        if (r.status.phase === 'available' && r.pod?.instance) {
+          await this.rt.engine('deploy.workload_started', { attempt: cap.attempt, app: { ...r.pod.instance, exe: image.image_ref, exe_sha256: null, argv: [] } });
+          step('rollout', `available: pod ${r.pod.name}, started at ${r.pod.instance.start_time}`);
+          const facts = await this.workloadFacts(l, env, cap.generation, signal);
+          await this.rt.engine('deploy.workload_facts', { attempt: cap.attempt, facts });
+          step('workload', `image ${facts.image_digest ?? 'unread'}, identity ${facts.artifact_digest ?? 'unread'}, version ${facts.version ?? 'unread'}${facts.schema ? `, schema ${JSON.stringify(facts.schema)}` : ''}`);
+          await remove(priorUnits);
+          return { result: uncertain ? 'uncertain' : 'issued', steps };
+        }
+        if (r.status.phase === 'failed' && r.failure) {
+          step('rollout', `${r.failure.code}: ${r.failure.reason}`);
+          kept(`generation ${cap.generation}'s rollout failed`);
+          return { result: uncertain ? 'uncertain' : 'issued', steps };
+        }
+      }
+      if (nowMs() > deadline - this.pollMs - 1000) {
+        step('rollout', 'still progressing at the effect deadline: the reconcile read takes it up');
+        kept(`generation ${cap.generation} is not available yet`);
+        return { result: uncertain ? 'uncertain' : 'issued', steps };
+      }
+      await sleep(this.pollMs);
+    }
+  }
+
+  // What a service-mode generation serves, read once its rollout is
+  // available (M657, M659): the image ID digest of every running pod's app
+  // container (one digest when they agree; null and `image_ids` listing
+  // them otherwise), the app's /__surety/identity {artifact_digest,
+  // version}, and, with `migration_probe` configured, the schema facts the
+  // app serves there. Unread is null, never a value.
+  async workloadFacts(l: Located, env: string, generation: number, signal?: AbortSignal): Promise<WorkloadFacts> {
+    const facts: WorkloadFacts = { generation, image_digest: null, image_ids: [], artifact_digest: null, version: null, schema: null, read_at: new Date().toISOString(), unread: [] };
+    const pods = await this.json(l, ['get', 'pods', '-l', selectorText(env, generation)], { signal });
+    if ('failed' in pods) {
+      facts.unread.push(`pods: ${pods.failed.detail}`);
+      return facts;
+    }
+    const items = (Array.isArray(pods.ok.items) ? pods.ok.items : []).filter(isObj).filter((p) => isObj(p.metadata) && !(p.metadata as Record<string, unknown>).deletionTimestamp);
+    const ids = items.map((p) => {
+      const cs = (Array.isArray((p.status as Record<string, unknown> | undefined)?.containerStatuses) ? ((p.status as Record<string, unknown>).containerStatuses as unknown[]) : []).filter(isObj);
+      const app = cs.find((c) => c.name === 'app');
+      return /sha256:[0-9a-f]{64}/.exec(String(app?.imageID ?? ''))?.[0] ?? null;
+    });
+    facts.image_ids = ids.filter((x): x is string => x !== null);
+    if (ids.length > 0 && ids.every((x) => x !== null && x === ids[0])) facts.image_digest = ids[0]!;
+    else facts.unread.push(ids.length === 0 ? 'no pod of the generation is read' : 'the pods run different images, or one is unread');
+    const r = rolloutOf({ status: {}, metadata: {} }, items);
+    if (!r.pod?.ready) {
+      facts.unread.push('no ready pod to read the identity of');
+      return facts;
+    }
+    const id = await this.podJson(l, r.pod.name, l.content.port as number, IDENTITY_PATH, signal);
+    if ('code' in id) facts.unread.push(`identity: ${id.reason}`);
+    else {
+      if (typeof id.ok.artifact_digest === 'string') facts.artifact_digest = id.ok.artifact_digest;
+      if (typeof id.ok.version === 'string') facts.version = id.ok.version;
+    }
+    if (l.content.migration_probe) {
+      const sc = await this.podJson(l, r.pod.name, l.content.port as number, l.content.migration_probe, signal);
+      if ('code' in sc) facts.unread.push(`schema: ${sc.reason}`);
+      else facts.schema = sc.ok;
+    }
+    return facts;
   }
 
   // One generation's rollout, read: its Deployment and its pods.
@@ -1095,7 +1282,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
     }
     const g = expect[0]?.generation ?? info.running?.generation ?? info.current_generation;
     const r = typeof g === 'number' ? this.rolloutOfGeneration(inv, env, g) : null;
-    await this.record(env, { status: r?.status ?? null, failure: r?.failure ?? null });
+    await this.record(env, { status: r ? { ...r.status, generation: g as number } : null, failure: r?.failure ?? null });
     const targets = expect.map((e): TargetStatus => {
       const o = e.unit ? parseObject(e.unit) : null;
       const rr = o ? this.rolloutOfGeneration(inv, env, o.generation) : null;
@@ -1142,7 +1329,10 @@ export class KubernetesAdapter implements DeploymentAdapter {
       const ofGen = (n: number) => items.filter((p) => ((p.metadata as Record<string, unknown>)?.labels as Record<string, unknown> | undefined)?.[L_GEN] === String(n));
       const r = rolloutOf({ status: {}, metadata: {} }, ofGen(g));
       // Another generation's ready pod answers there: the read differs.
+      // (A pod being deleted, the prior generation's after a make-before-break
+      // replacement, answers nothing: it is not counted.)
       const other = items.find((p) => {
+        if (isObj(p.metadata) && (p.metadata as Record<string, unknown>).deletionTimestamp) return false;
         const gen = Number(((p.metadata as Record<string, unknown>)?.labels as Record<string, unknown> | undefined)?.[L_GEN]);
         return gen !== g && rolloutOf({ status: {}, metadata: {} }, [p]).pod?.ready === true;
       });
@@ -1155,6 +1345,26 @@ export class KubernetesAdapter implements DeploymentAdapter {
         out.push({ ...base, read: 'unread', match: 'unread', instance: r.pod?.instance ?? 'unread', generation: g, duration_ms: nowMs() - started, detail: { field: 'instance', why: `no ready pod of generation ${g} is read` } });
         continue;
       }
+      // A service-mode generation (M657 (b), (c)): every running pod's app
+      // container runs the recorded image's digest, or the read differs
+      // (image_digest_mismatch, both digests named).
+      const recorded = info.images?.[String(g)];
+      if (recorded) {
+        const running = ofGen(g).filter((p) => isObj(p.metadata) && !(p.metadata as Record<string, unknown>).deletionTimestamp);
+        const ids = running.map((p) => {
+          const cs = (Array.isArray((p.status as Record<string, unknown> | undefined)?.containerStatuses) ? ((p.status as Record<string, unknown>).containerStatuses as unknown[]) : []).filter(isObj);
+          return /sha256:[0-9a-f]{64}/.exec(String(cs.find((c) => c.name === 'app')?.imageID ?? ''))?.[0] ?? null;
+        });
+        if (ids.some((d) => d === null)) {
+          out.push({ ...base, read: 'unread', match: 'unread', instance: r.pod.instance, generation: g, duration_ms: nowMs() - started, detail: { field: 'image', why: 'a running pod\'s image ID is not read' } });
+          continue;
+        }
+        const other = ids.find((d) => d !== recorded.image_digest);
+        if (other !== undefined) {
+          out.push({ ...base, read: 'unread', match: 'differs', instance: r.pod.instance, generation: g, duration_ms: nowMs() - started, detail: { field: 'image', code: 'image_digest_mismatch', expected: recorded.image_digest, read: other } });
+          continue;
+        }
+      }
       const id = await this.identityOf(l, r.pod.name, l.content.port as number, signal);
       if ('code' in id) {
         await this.record(env, { failure: id });
@@ -1163,14 +1373,22 @@ export class KubernetesAdapter implements DeploymentAdapter {
       }
       const instanceDiffers = x.instance !== null && (x.instance.pid !== r.pod.instance.pid || x.instance.start_time !== r.pod.instance.start_time);
       const treeDiffers = id.manifest_digest !== x.digest;
+      // The version the app says against the recorded image's label.
+      const versionDiffers = recorded !== undefined && recorded.version !== null && id.version !== recorded.version;
       out.push({
         ...base,
         read: id.manifest_digest,
-        match: treeDiffers || instanceDiffers ? 'differs' : 'match',
+        match: treeDiffers || instanceDiffers || versionDiffers ? 'differs' : 'match',
         instance: r.pod.instance,
         generation: g,
         duration_ms: nowMs() - started,
-        detail: treeDiffers ? { field: 'tree', expected: x.digest, read: id.manifest_digest } : instanceDiffers ? { field: 'instance', expected: x.instance, read: r.pod.instance } : null,
+        detail: treeDiffers
+          ? { field: 'tree', ...(recorded ? { code: 'identity_differs' } : {}), expected: x.digest, read: id.manifest_digest }
+          : versionDiffers
+            ? { field: 'version', code: 'identity_differs', expected: recorded!.version, read: id.version }
+            : instanceDiffers
+              ? { field: 'instance', expected: x.instance, read: r.pod.instance }
+              : null,
       });
     }
     return out;
@@ -1275,6 +1493,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
       qualification_namespace: qns,
       qualification_namespace_exists: null,
       permissions: [],
+      data_verbs: [],
       cluster: null,
       // The owner's ruling of 2026-10-29: namespace listing stays disabled;
       // the namespaces are configured explicitly and each read by name.
@@ -1317,6 +1536,7 @@ export class KubernetesAdapter implements DeploymentAdapter {
     answer.namespace_exists = await exists(content.location.namespace);
     if (qns !== null) answer.qualification_namespace_exists = await exists(qns);
     for (const n of neededOf(content.location)) answer.permissions.push({ ...n, allowed: await this.canI(l, n.verb, n.resource, n.namespace) });
+    for (const [verb, resource] of DATA_VERBS) answer.data_verbs.push({ verb, resource, namespace: content.location.namespace, allowed: await this.canI(l, verb, resource, content.location.namespace) });
     // What the calls above learnt of the credential (rejected, or accepted).
     answer.credential = credentialState(this.rt.home, content.location.kubeconfig);
     if (answer.credential.state !== 'ok' && (answer.failure === null || answer.failure.code === 'cluster_unreachable')) answer.failure = credentialFailure(answer.credential);
@@ -1373,6 +1593,13 @@ export class KubernetesAdapter implements DeploymentAdapter {
   }
 }
 
+// The verbs on the application's data the adapter never issues (M658 (b)):
+// the connection check reads them (`kubectl auth can-i`), never asks for them.
+export const DATA_VERBS: readonly (readonly [string, string])[] = Object.freeze(
+  ['create', 'patch', 'delete'].flatMap((v) => ['secrets', 'persistentvolumeclaims', 'statefulsets.apps'].map((r) => [v, r] as const)),
+);
+const DATA_RESOURCES = ['secret', 'secrets', 'persistentvolumeclaim', 'persistentvolumeclaims', 'pvc', 'statefulset', 'statefulsets', 'statefulsets.apps'];
+
 export interface ConnectionAnswer {
   reachable: boolean;
   server_version: string | null;
@@ -1387,6 +1614,12 @@ export interface ConnectionAnswer {
   qualification_namespace: string | null;
   qualification_namespace_exists: boolean | null;
   permissions: { verb: string; resource: string; namespace: string | null; why: string; allowed: boolean | null }[];
+  // The verbs on the application's data the engine never uses (M658 (b)):
+  // create, patch and delete on Secrets, PersistentVolumeClaims and
+  // StatefulSets in the deployment namespace, each with whether the identity
+  // may (expected false: the scoped ServiceAccount holds none). Read, never
+  // asked for; one allowed is said, never a failure of the check.
+  data_verbs: { verb: string; resource: string; namespace: string; allowed: boolean | null }[];
   cluster: { server: string; ca_sha256: string; id: string } | null;
   // Always null: namespace listing is disabled (the owner's ruling of
   // 2026-10-29); namespaces_refused says so in a sentence.

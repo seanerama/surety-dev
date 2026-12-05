@@ -458,6 +458,10 @@
       "ended",
       "unknown"
     ],
+    "ImageIdentitySource": [
+      "image_label",
+      "runtime_identity"
+    ],
     "LeaseKind": [
       "run",
       "integration",
@@ -1033,6 +1037,7 @@
       "deploy.capability_refused",
       "deploy.credential_registered",
       "deploy.credential_blocked",
+      "deploy.image_recorded",
       "deploy.launch_authorized",
       "deploy.round_registered",
       "deploy.round_superseded",
@@ -2679,6 +2684,9 @@
         },
         "restore": {
           "required": false
+        },
+        "recovery": {
+          "required": false
         }
       }
     },
@@ -4271,6 +4279,53 @@
         }
       }
     },
+    "kubernetes_image_records": {
+      "fields": {
+        "id": {
+          "required": true
+        },
+        "created_at": {
+          "required": true
+        },
+        "project": {
+          "required": true,
+          "references": "projects"
+        },
+        "environment": {
+          "required": true,
+          "references": "environments"
+        },
+        "candidate": {
+          "required": true,
+          "references": "candidates"
+        },
+        "artifact_digest": {
+          "required": true
+        },
+        "image_ref": {
+          "required": true
+        },
+        "image_digest": {
+          "required": true
+        },
+        "version": {
+          "required": false
+        },
+        "built_by": {
+          "required": true
+        },
+        "published_by": {
+          "required": true
+        },
+        "identity_source": {
+          "required": true,
+          "enum": "ImageIdentitySource"
+        },
+        "recorded_at": {
+          "required": true
+        }
+      }
+    },
     "leases": {
       "fields": {
         "id": {
@@ -4652,6 +4707,9 @@
           "required": false
         },
         "app_disagreement": {
+          "required": false
+        },
+        "workload_facts": {
           "required": false
         }
       }
@@ -8281,6 +8339,9 @@
       "owner": "store/transitions/deploy.ts"
     },
     "deploy.credential_blocked": {
+      "owner": "store/transitions/deploy.ts"
+    },
+    "deploy.image_recorded": {
       "owner": "store/transitions/deploy.ts"
     },
     "deploy.launch_authorized": {

@@ -170,6 +170,10 @@ import {
   qualificationHostFacts,
   kubernetesPins,
   kubernetesTarget,
+  recordWorkloadFacts,
+  imageRecordFor,
+  listImageRecords,
+  recordImage,
   recordClusterRead,
   recordCredentialBlocked,
   recordCredentialRegistered,
@@ -342,6 +346,8 @@ const ok = (body: unknown): CommandResult => ({ status: 200, body });
 // API commands: each is one transition. The api.act record commits in the
 // same transaction as the command (D1 §11.1).
 const COMMANDS: Record<string, (tx: Tx, args: any) => CommandResult> = {
+  // The M7 plan §3n M656: the operator's image of a candidate recorded.
+  'environment.image_record': (tx, a) => recordImage(tx, a),
   'project.pause': (tx, a: { project: string }) => ok(setPaused(tx, { project: a.project, paused: true })),
   'project.resume': (tx, a: { project: string }) => ok(setPaused(tx, { project: a.project, paused: false })),
   'project.policy_submit': (tx, a) => submitPolicy(tx, a),
@@ -451,6 +457,8 @@ const READS: Record<string, (db: Database.Database, args: any) => unknown> = {
   'deploy.relay_check': (d, a) => relayCheck(d, a),
   'deploy.kubernetes_target': (d, a) => kubernetesTarget(d, a),
   'deploy.kubernetes_pins': (d) => kubernetesPins(d),
+  'deploy.image_record_for': (d, a: { environment: string; candidate: string }) => imageRecordFor(d, a.environment, a.candidate),
+  'environment.images': (d, a) => listImageRecords(d, a),
   'deploy.link_adapter': (d, a: { environment: string }) => d.prepare('SELECT "adapter" FROM "environments" WHERE "id" = ?').get(a.environment) ?? null,
   'deploy.observations_due': (d, a) => observationsDue(d, a),
   'deploy.observation_plan': (d, a) => observationPlan(d, a),
@@ -851,6 +859,7 @@ const ENGINE_OPS: Record<string, (tx: Tx, args: any) => unknown> = {
   'deploy.launch_authorize': (tx, a) => launchAuthorize(tx, a),
   'deploy.app_started': (tx, a) => applicationStarted(tx, a),
   'deploy.workload_started': (tx, a) => workloadStarted(tx, a),
+  'deploy.workload_facts': (tx, a) => recordWorkloadFacts(tx, a),
   'deploy.cluster_read': (tx, a) => recordClusterRead(tx, a),
   'deploy.credential_blocked': (tx, a) => recordCredentialBlocked(tx, a),
   'deploy.credentials_at_start': (tx, a) => recordCredentialsAtStart(tx, a),

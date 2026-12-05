@@ -200,7 +200,9 @@ test('a kubernetes location validates: static mode, digests only, defaults fille
   assert.deepEqual(refusal(kube({ images: { ...IMAGES, init: 'busybox:latest' } })), { code: 'mutable_image_reference', field: 'images.init' });
   assert.deepEqual(refusal(kube({ runtime: { path: '/usr/bin/node', sha256: 'f'.repeat(64) } })), { code: 'config_invalid', field: 'runtime' });
   assert.deepEqual(refusal(kube({ start: ['node', 'server.js'] })), { code: 'config_invalid', field: 'start' });
-  assert.deepEqual(refusal(kube({ mode: 'service' })), { code: 'config_invalid', field: 'mode' });
+  // Service mode (the M7 plan §3n M656) needs its registry; static-mode fields refused in it.
+  assert.deepEqual(refusal(kube({ mode: 'service' })), { code: 'config_invalid', field: 'registry' });
+  assert.deepEqual(refusal(kube({ mode: 'container' })), { code: 'config_invalid', field: 'mode' });
   assert.deepEqual(refusal(kube({ secrets: { TOKEN: 'deploy/tok' } })), { code: 'config_invalid', field: 'secrets' });
   assert.deepEqual(refusal(kube({ egress: ['example.com'] })), { code: 'config_invalid', field: 'egress' });
   assert.deepEqual(refusal(kube({ persistent_state: true })), { code: 'config_invalid', field: 'persistent_state' });
@@ -346,7 +348,7 @@ test('the connection check: reachable with every permission; unreachable; forbid
   assert.equal(ok.client_version, 'v1.36.6');
   assert.deepEqual(ok.version_skew, { client: 'v1.36.6', server: 'v1.36.5+k3s1', minor_versions: 0, supported: true });
   assert.deepEqual(ok.contexts, ['alpha-ctx', 'somewhere-else'], 'context names only');
-  assert.deepEqual(Object.keys(ok).sort(), ['at', 'client_version', 'cluster', 'contexts', 'credential', 'failure', 'identity', 'namespace_exists', 'namespaces', 'namespaces_refused', 'permissions', 'qualification_namespace', 'qualification_namespace_exists', 'reachable', 'server_version', 'version_skew']);
+  assert.deepEqual(Object.keys(ok).sort(), ['at', 'client_version', 'cluster', 'contexts', 'credential', 'data_verbs', 'failure', 'identity', 'namespace_exists', 'namespaces', 'namespaces_refused', 'permissions', 'qualification_namespace', 'qualification_namespace_exists', 'reachable', 'server_version', 'version_skew']);
   assert.ok(!JSON.stringify(ok).includes('fake-token-not-a-credential'), 'no credential in the answer');
   f.setScenario({ clusters: { [SERVER]: { uid: KS_UID, reachable: true, username: 'limited', denied: ['create deployments.apps', 'create pods/portforward', 'list namespaces'] } } });
   const no = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
@@ -949,4 +951,234 @@ test('the adapter reports what a relay needs: every pinned kubectl checked, each
   assert.equal(accepted.length, 1, 'the acceptance after a rejection reported once');
   assert.equal(accepted[0].credentials['deploy/kube_alpha'].state, 'ok');
   assert.ok(!JSON.stringify(reports).includes('fresh-token-not-a-credential') && !JSON.stringify(reports).includes('fake-token-not-a-credential'), 'never a token in a report');
+});
+
+// ---- service mode (the M7 plan §3n M656 to M662) on the fake kubectl ------------------------------
+
+const { readImage } = await import(join(dist, 'deploy', 'registry.js'));
+const { isServiceMode, repositoryOf } = await import(join(dist, 'deploy', 'kubernetes-config.js'));
+const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
+const IMAGE_REF = `registry.k8sb.test:5000/ticket@${IMAGE_DIGEST}`;
+const SECRET_PASSWORD_VALUE = 'never-a-value-in-any-argv-9f3';
+
+// The fixture switched to a service-mode location: the content, the frozen image, the info's images.
+function serviceFixture(t, over = {}, content = {}) {
+  const f = fixture(t, over);
+  const svc = validateConfig({
+    adapter: 'kubernetes',
+    adapter_version: '1',
+    targets: ['app'],
+    mode: 'service',
+    location: f.content.location,
+    kubectl: f.content.kubectl,
+    registry: { host: 'registry.k8sb.test:5000', url: 'http://127.0.0.1:1' },
+    secret_refs: [{ env: 'DATABASE_PASSWORD', secret: 'ticket-db', key: 'password' }],
+    env: { DATABASE_HOST: 'ticket-db' },
+    migration_probe: '/__surety/schema',
+    port: 8080,
+    access: { method: 'port_forward', local_port: 18080 },
+    ...content,
+  });
+  const image = { record: 'img_1', image_ref: IMAGE_REF, image_digest: IMAGE_DIGEST, artifact_digest: f.digest, version: 'v1', identity_source: 'image_label' };
+  const images = {};
+  const info = () => ({
+    environment: ENV,
+    project: 'proj_x',
+    adapter: 'kubernetes',
+    current: 'envc_1',
+    running: { config: 'envc_1', generation: 1 },
+    current_generation: 1,
+    units: Object.fromEntries([1, 2, 3].flatMap((g) => objectsOf(ENV, g, 'service')).map((u) => [u, 'envc_1'])),
+    configs: { envc_1: svc },
+    images,
+  });
+  f.reads['deploy.kubernetes_target'] = () => info();
+  f.reads['deploy.detail'] = { frozen: { ...f.frozen, static: null, image } };
+  const scap = (g, over2 = {}) => {
+    images[String(g)] = { image_digest: (over2.image ?? image).image_digest, version: (over2.image ?? image).version, record: 'img_1' };
+    const { image: _i, ...rest } = over2;
+    return { ...f.cap(g, rest), create_units: objectsOf(ENV, g, 'service') };
+  };
+  return { ...f, svc, image, scap, images };
+}
+
+test('M656: a kubernetes location in service mode validates: a registry, secret references by name and key only, no static-mode field; the image reference names the registry', () => {
+  const ok = (body) => validateConfig({ adapter: 'kubernetes', adapter_version: '1', targets: ['app'], mode: 'service', location: { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha' }, kubectl: { path: '/usr/local/bin/kubectl', sha256: 'c'.repeat(64) }, registry: { host: 'registry.k8sb.test:5000', url: 'http://127.0.0.1:5000/' }, port: 8080, access: { method: 'port_forward', local_port: 18080 }, ...body });
+  const c = ok({});
+  assert.equal(isServiceMode(c), true);
+  assert.deepEqual(c.registry, { host: 'registry.k8sb.test:5000', url: 'http://127.0.0.1:5000' });
+  assert.equal(c.readiness_path, '/__surety/identity');
+  assert.equal(c.images, undefined);
+  assert.equal(c.static, undefined);
+  for (const [body, field] of [
+    [{ images: IMAGES }, 'images'],
+    [{ static: { root: '.' } }, 'static'],
+    [{ secret_refs: [{ env: 'X', secret: 'ticket-db', key: 'password', value: 'v' }] }, 'secret_refs.0'],
+    [{ secret_refs: [{ env: 'PORT', secret: 'ticket-db', key: 'password' }] }, 'secret_refs.0'],
+    [{ registry: { host: 'x', url: 'ftp://x' } }, 'registry'],
+    [{ readiness_path: 'healthz' }, 'readiness_path'],
+    [{ persistent_state: true }, 'persistent_state'],
+  ]) {
+    assert.throws(() => ok(body), (err) => err.subject?.field === field, JSON.stringify(body));
+  }
+  assert.throws(() => validateConfig({ ...kube(), registry: { host: 'x', url: 'http://x' } }), (err) => err.subject?.field === 'registry', 'a service-mode field in static mode');
+  assert.equal(repositoryOf(IMAGE_REF, c.registry), 'ticket');
+  assert.equal(repositoryOf(`registry.k8sb.test:5000/team/ticket:v1@${IMAGE_DIGEST}`, c.registry), 'team/ticket');
+  assert.equal(repositoryOf(`docker.io/library/node@${IMAGE_DIGEST}`, c.registry), null);
+});
+
+test('M656: the registry read: the manifest by digest checked against its bytes, the config\'s labels read; an index followed to linux/amd64; a missing manifest and bytes that do not hash are refused', async (t) => {
+  const sha = (b) => `sha256:${createHash('sha256').update(b).digest('hex')}`;
+  const config = Buffer.from(JSON.stringify({ config: { Labels: { 'io.surety.artifact_digest': `sha256:${'a'.repeat(64)}`, 'io.surety.version': 'v2' } } }));
+  const manifest = Buffer.from(JSON.stringify({ schemaVersion: 2, mediaType: 'application/vnd.oci.image.manifest.v1+json', config: { digest: sha(config) }, layers: [] }));
+  const index = Buffer.from(JSON.stringify({ schemaVersion: 2, manifests: [{ digest: sha(manifest), platform: { os: 'linux', architecture: 'amd64' } }] }));
+  const blobs = { [sha(manifest)]: manifest, [sha(index)]: index, [sha(config)]: config, [`sha256:${'e'.repeat(64)}`]: Buffer.from('not the bytes') };
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    const m = /^\/v2\/(.+)\/(manifests|blobs)\/(sha256:[0-9a-f]{64})$/.exec(req.url);
+    const b = m && m[1] === 'ticket' ? blobs[m[3]] : undefined;
+    if (!b) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end(b);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const one = await readImage(base, 'ticket', sha(manifest));
+  assert.deepEqual(one.ok, { image_digest: sha(manifest), config_digest: sha(config), labels: { 'io.surety.artifact_digest': `sha256:${'a'.repeat(64)}`, 'io.surety.version': 'v2' } });
+  const viaIndex = await readImage(base, 'ticket', sha(index));
+  assert.equal(viaIndex.ok.image_digest, sha(index), 'the digest recorded is the reference\'s');
+  assert.equal(viaIndex.ok.labels['io.surety.version'], 'v2');
+  assert.equal((await readImage(base, 'ticket', `sha256:${'f'.repeat(64)}`)).failed.code, 'image_not_found');
+  assert.equal((await readImage(base, 'ticket', `sha256:${'e'.repeat(64)}`)).failed.code, 'manifest_invalid');
+  assert.equal((await readImage('http://127.0.0.1:1', 'ticket', sha(manifest), 2000)).failed.code, 'registry_unreachable');
+  assert.ok(seen.every((x) => x.startsWith('GET ')), 'reads only');
+});
+
+test('M657, M658: a service-mode deploy applies exactly the Deployment (the image by digest, secretKeyRef only, non-root, read-only root, no token, readiness probe, maxUnavailable 0) and the Service; no ConfigMap; the workload\'s image, identity and schema read and recorded', async (t) => {
+  const f = serviceFixture(t);
+  const r = await f.k.deploy(f.scap(1), ac());
+  assert.equal(r.result, 'issued', JSON.stringify(r.steps));
+  const objs = f.state().objects;
+  assert.deepEqual(objs.map((o) => `${o.kind}/${o.name}`).sort(), [`Deployment/${objectBase(ENV, 1)}`, `Service/${objectBase(ENV, 1)}`]);
+  const dep = objs.find((o) => o.kind === 'Deployment');
+  const pod = dep.spec.template.spec;
+  const app = pod.containers[0];
+  assert.equal(pod.containers.length, 1);
+  assert.equal(pod.initContainers, undefined);
+  assert.equal(app.image, IMAGE_REF);
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.equal(pod.securityContext.runAsNonRoot, true);
+  assert.equal(app.securityContext.readOnlyRootFilesystem, true);
+  assert.deepEqual(app.readinessProbe.httpGet, { path: '/__surety/identity', port: 'http' });
+  assert.deepEqual(dep.spec.strategy, { type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } });
+  assert.deepEqual(app.env, [{ name: 'PORT', value: '8080' }, { name: 'DATABASE_HOST', value: 'ticket-db' }, { name: 'DATABASE_PASSWORD', valueFrom: { secretKeyRef: { name: 'ticket-db', key: 'password' } } }]);
+  assert.equal(dep.annotations['surety.dev/image-digest'], IMAGE_DIGEST);
+  const facts = f.engineCalls.find((x) => x.name === 'deploy.workload_facts');
+  assert.ok(facts, 'the workload facts recorded');
+  assert.equal(facts.args.facts.image_digest, IMAGE_DIGEST);
+  assert.equal(facts.args.facts.artifact_digest, f.digest);
+  assert.equal(facts.args.facts.version, 'v1');
+  assert.deepEqual(facts.args.facts.schema, { version: 1, applied: ['0001_tickets'] });
+  // M658 (a), (b): no value anywhere, no write of a Secret, PVC or StatefulSet.
+  const calls = f.calls();
+  assert.ok(!JSON.stringify(calls).includes(SECRET_PASSWORD_VALUE));
+  const verbOf = (c) => c.argv.filter((a) => !a.startsWith('--'))[0];
+  assert.ok(!calls.some((c) => ['create', 'apply', 'patch', 'delete'].includes(verbOf(c)) && /secret|persistentvolumeclaim|statefulset/i.test(`${c.argv.join(' ')} ${(c.stdin ?? '').replace(/secretKeyRef/g, '')}`)), 'no write names a data object');
+  everyCallNamed(calls);
+});
+
+test('M657 (b), (c): verification reads every running pod\'s image ID against the recorded digest and /__surety/identity against the candidate\'s and the record\'s: match; image_digest_mismatch; identity_differs', async (t) => {
+  for (const [scenario, expected] of [
+    [{}, { match: 'match', code: undefined }],
+    [{ image_id: `sha256:${'9'.repeat(64)}` }, { match: 'differs', code: 'image_digest_mismatch', field: 'image' }],
+    [{ identity: `sha256:${'8'.repeat(64)}` }, { match: 'differs', code: 'identity_differs', field: 'tree' }],
+    [{ app_version: 'v9' }, { match: 'differs', code: 'identity_differs', field: 'version' }],
+  ]) {
+    const f = serviceFixture(t, scenario);
+    assert.equal((await f.k.deploy(f.scap(1), ac())).result, 'issued');
+    const reads = await f.k.verify({ environment: ENV, project: 'proj_x' }, [{ target: 'app', unit: objectsOf(ENV, 1, 'service')[0], generation: 1, digest: f.digest, instance: null }], ac());
+    assert.equal(reads[0].match, expected.match, `${JSON.stringify(scenario)}: ${JSON.stringify(reads[0])}`);
+    if (expected.code) {
+      assert.equal(reads[0].detail.code, expected.code);
+      assert.equal(reads[0].detail.field, expected.field);
+      assert.ok(reads[0].detail.expected && reads[0].detail.read, 'both named');
+    }
+  }
+});
+
+test('M658 (b): the adapter refuses itself any write of a Secret, PersistentVolumeClaim or StatefulSet; the connection check reads those verbs (data_verbs), never asks for them', async (t) => {
+  const f = serviceFixture(t);
+  const before = f.calls().length;
+  for (const args of [['delete', 'secret', 'ticket-db'], ['create', 'secret', 'generic', 'x'], ['patch', 'statefulsets.apps/ticket-db'], ['delete', 'pvc', 'data-ticket-db-0']]) {
+    const r = await f.k.kubectl(f.loc, args);
+    assert.equal(r.ok, false);
+    assert.match(r.detail, /never issued by the engine/);
+  }
+  const viaInput = await f.k.kubectl(f.loc, ['apply', '--server-side', '--field-manager=surety', '-f', '-'], { input: 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: x\n' });
+  assert.equal(viaInput.ok, false);
+  assert.equal(f.calls().length, before, 'none reached kubectl');
+  const chk = await f.k.connectionCheck({ location: f.content.location, kubectl: f.content.kubectl });
+  assert.deepEqual(chk.data_verbs.map((x) => `${x.verb} ${x.resource}`), ['create secrets', 'create persistentvolumeclaims', 'create statefulsets.apps', 'patch secrets', 'patch persistentvolumeclaims', 'patch statefulsets.apps', 'delete secrets', 'delete persistentvolumeclaims', 'delete statefulsets.apps']);
+  assert.ok(chk.permissions.every((p) => !/secret|persistentvolumeclaim|statefulset/.test(p.resource)), 'none among the everyday verbs');
+});
+
+test('M659 (a), M660 (a): g2 replaces g1 make-before-break; g3 failing its rollout leaves g2\'s objects serving, nothing deleted, and the reconcile read says partial with the class and the prior intact', async (t) => {
+  const f = serviceFixture(t);
+  assert.equal((await f.k.deploy(f.scap(1), ac())).result, 'issued');
+  const prior1 = objectsOf(ENV, 1, 'service').map((unit) => ({ unit, instance: null }));
+  assert.equal((await f.k.deploy(f.scap(2, { prior: prior1 }), ac())).result, 'issued');
+  assert.deepEqual(f.state().objects.map((o) => o.name).sort(), [objectBase(ENV, 2), objectBase(ENV, 2)]);
+  f.setScenario({ rollout_by_generation: { 3: 'deadline' } });
+  const deletesBefore = f.calls().filter((c) => c.argv.includes('delete')).length;
+  const prior2 = objectsOf(ENV, 2, 'service').map((unit) => ({ unit, instance: null }));
+  const r = await f.k.deploy(f.scap(3, { prior: prior2 }), ac());
+  assert.equal(r.result, 'issued', JSON.stringify(r.steps));
+  assert.equal(f.calls().filter((c) => c.argv.includes('delete')).length, deletesBefore, 'nothing deleted');
+  assert.ok(f.state().objects.some((o) => o.kind === 'Deployment' && o.name === objectBase(ENV, 2)), 'g2 still there');
+  assert.equal(f.engineCalls.filter((x) => x.name === 'deploy.workload_facts').length, 2, 'facts for g1 and g2 only');
+  const rec = await f.k.reconcile({ operation: 'op_x', kind: 'deploy', environment: ENV, prefix: '', digest: f.digest, targets: ['app'] }, { attempt: 'a', generation: 3, create_units: objectsOf(ENV, 3, 'service'), prior: prior2, cleanup: [], stop_units: [], recorded_units: objectsOf(ENV, 3, 'service'), expect: [] }, ac());
+  const j = judgeKubernetesReconcile({ ok: rec }, { kind: 'deploy', digest: f.digest, create_units: objectsOf(ENV, 3, 'service'), prior: prior2, stop_units: [], recorded: objectsOf(ENV, 3, 'service') });
+  assert.equal(j.outcome, 'partial');
+  assert.equal(j.read.failure.code, 'rollout_timeout');
+  assert.equal(j.read.prior_intact, true);
+});
+
+test('M659 (c): two reconcile reads after a deploy issue no apply: one effective rollout', async (t) => {
+  const f = serviceFixture(t);
+  assert.equal((await f.k.deploy(f.scap(1), ac())).result, 'issued');
+  const applies = () => f.calls().filter((c) => c.argv.includes('apply')).length;
+  assert.equal(applies(), 1);
+  const x = { attempt: 'a', generation: 1, create_units: objectsOf(ENV, 1, 'service'), prior: [], cleanup: [], stop_units: [], recorded_units: objectsOf(ENV, 1, 'service'), expect: [] };
+  for (let i = 0; i < 2; i++) {
+    const rec = await f.k.reconcile({ operation: 'op_x', kind: 'deploy', environment: ENV, prefix: '', digest: f.digest, targets: ['app'] }, x, ac());
+    assert.equal(judgeKubernetesReconcile({ ok: rec }, { kind: 'deploy', digest: f.digest, create_units: x.create_units, prior: [], stop_units: [], recorded: x.recorded_units }).outcome, 'applied');
+  }
+  assert.equal(applies(), 1, 'one apply in all');
+  // And the same deploy capability again is refused (its names are in use), never applied twice.
+  assert.equal((await f.k.deploy(f.scap(1), ac())).result, 'refused');
+  assert.equal(applies(), 1);
+});
+
+test('M662: a service-mode teardown deletes exactly the Deployment and the Service, by UID; a fixture-owned StatefulSet, PVC, Secret and a foreign ConfigMap are never named', async (t) => {
+  const f = serviceFixture(t);
+  assert.equal((await f.k.deploy(f.scap(1), ac())).result, 'issued');
+  const st = f.state();
+  for (const [kind, name] of [['StatefulSet', 'ticket-db'], ['PersistentVolumeClaim', 'data-ticket-db-0'], ['Secret', 'ticket-db'], ['ConfigMap', 'someone-elses']]) {
+    st.objects.push({ namespace: 'surety-alpha', kind, name, uid: `00000000-0000-0000-0000-${String(st.objects.length).padStart(12, '0')}`, labels: {}, annotations: {}, spec: null });
+  }
+  f.setState(st);
+  const before = f.calls().length;
+  const r = await f.k.teardown({ kind: 'teardown', environment: ENV, operation: 'o', attempt: 'a', generation: 2, incarnation: 'i', lease_generation: 1, stop_units: objectsOf(ENV, 1, 'service') }, ac());
+  assert.equal(r.result, 'issued', JSON.stringify(r.steps));
+  const deletes = f.calls().slice(before).filter((c) => c.argv.includes('delete'));
+  assert.equal(deletes.length, 2);
+  assert.deepEqual(deletes.map((d) => d.argv.find((a) => a.startsWith('/api'))).sort(), [`/api/v1/namespaces/surety-alpha/services/${objectBase(ENV, 1)}`, `/apis/apps/v1/namespaces/surety-alpha/deployments/${objectBase(ENV, 1)}`]);
+  for (const d of deletes) assert.match(JSON.parse(d.stdin).preconditions.uid, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(f.state().objects.map((o) => `${o.kind}/${o.name}`).sort(), ['ConfigMap/someone-elses', 'PersistentVolumeClaim/data-ticket-db-0', 'Secret/ticket-db', 'StatefulSet/ticket-db']);
 });

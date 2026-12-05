@@ -243,6 +243,10 @@ export function judgeKubernetesReconcile(result: { ok: Reconciliation } | { fail
   const others = inventory.filter((e) => !g.has(e.resource) && !priors.has(e.resource));
   const priorEntries = inventory.filter((e) => priors.has(e.resource));
   const gDep = gEntries.find((e) => isDeployment(e.resource));
+  // Whether the prior generation stands as frozen beside a g that is not
+  // available (make before break kept it serving): what the store needs to
+  // take a failed rollout as failed, never as a question (M660 (a)).
+  (read as Record<string, unknown>).prior_intact = x.prior.length > 0 && x.prior.every((p) => inventory.some((e) => e.resource === p.unit && (!isDeployment(p.unit) || e.state === 'active')));
   if (gEntries.length === g.size && gDep && gDep.state === 'active') {
     if (unread(gDep.tree) || unread(gDep.instance)) return answer('unknown');
     if (gDep.tree !== x.digest) return answer('conflicting');

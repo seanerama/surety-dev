@@ -280,6 +280,9 @@ const COLUMN_ENUMS: Record<string, string> = {
   'prototype_clock_exclusions.reason': 'ClockExclusionReason',
   'delegated_actions.kind': 'DelegatedActionKind',
   'delegated_actions.authorized_by_kind': 'DelegationAuthorityKind',
+  // The kubernetes service mode's image records (migration 0055; the M7
+  // plan §3n M656): how an image was tied to its candidate.
+  'kubernetes_image_records.identity_source': 'ImageIdentitySource',
 };
 
 const pascal = (text: string): string =>

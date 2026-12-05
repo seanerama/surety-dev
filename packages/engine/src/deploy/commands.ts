@@ -13,7 +13,7 @@ import { Refusal } from '../refusal.js';
 import type { Runtime } from '../runtime.js';
 import { type ConfigContent, DESIGN_PREVIEW_ENV, type SealedArtifact, environmentReserved } from '../store/transitions/deploy.js';
 import { seamArtifactFreeBytes } from '../testing/seam.js';
-import { ArtifactRefused, BUILDER, type Sealed, homeFreeBytes, removeUnrecorded, sealArtifact } from './artifact.js';
+import { ArtifactRefused, BUILDER, type PrepareBounds, type Sealed, artifactDigestOf, homeFreeBytes, removeUnrecorded, sealArtifact } from './artifact.js';
 import { candidateTree } from './compatibility-eval.js';
 import { contentNeeds } from './compatibility.js';
 import { configIdentity, homeHash, refuseLanguageMismatch, secretDigests, validateConfig } from './config.js';
@@ -22,7 +22,9 @@ import { checkServingEntry, checkStaticEntry, servingSpec, staticSpec } from './
 import { type ServingProposal, prepareServingProposal } from './serving-install.js';
 import { confirmRequired } from '../store/transitions/deploy-target.js';
 import { KUBECTL_SKEW_MAX, KubernetesAdapter, hostKubectl, skewReason, versionSkew } from './adapters/kubernetes.js';
-import { type KubernetesContent, checkKubectl, checkLocation, isKubernetes } from './kubernetes-config.js';
+import { type KubernetesContent, checkKubectl, checkLocation, isKubernetes, isServiceMode, repositoryOf } from './kubernetes-config.js';
+import { LABEL_ARTIFACT, LABEL_VERSION, readImage } from './registry.js';
+import { IMAGE_DIGEST_PART, IMAGE_REFERENCE } from '../config/schema.js';
 import { tarGzOfManifest } from './tarball.js';
 import type { ManifestEntry } from './artifact.js';
 import { type CredentialCall, credentialStates, requireCredential } from '../setup/deploy-secrets.js';
@@ -432,6 +434,14 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
       });
     }
     const kube = isKubernetes(facts.config.content);
+    const service = isServiceMode(facts.config.content);
+    // A kubernetes location in service mode deploys the candidate's recorded
+    // image (M656 (c)): with none recorded, refused before anything is
+    // sealed or authorized, naming the operator's step.
+    if (service) {
+      const image = await rt.read<unknown>('deploy.image_record_for', { environment: facts.environment, candidate: facts.candidate });
+      if (image === null) throw imageNotRecorded(project, facts.name, facts.candidate, facts.environment);
+    }
     if (kube) {
       const pin = kubernetesOf(rt).pinned((facts.config.content as KubernetesContent).kubectl);
       if (pin !== null) throw invalid('kubectl', `names ${pin}`);
@@ -455,6 +465,9 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
           freeBytes: () => seamArtifactFreeBytes() ?? homeFreeBytes(rt.home),
           admission: (digest) => rt.read('deploy.artifact_admission', { project, digest }),
           inspect: (paths) => {
+            // A service-mode location's workload is its image: the tree
+            // holds no start the engine runs.
+            if (service) return;
             const spec = staticSpec(facts.config.content);
             if (spec !== null) checkStaticEntry(spec, paths);
             else {
@@ -484,7 +497,7 @@ export async function prepareDeployment(rt: Runtime, project: string, body: unkn
     // The kubernetes image path (SHAPES.md (kubernetes) §§2, 3): the sealed
     // artifact travels gzipped in a ConfigMap, within artifact_max_bytes,
     // refused before any authorization when it does not fit.
-    if (kube) {
+    if (kube && !service) {
       const max = (facts.config.content as KubernetesContent).artifact_max_bytes;
       const size = tarGzOfManifest(sealed.path, sealed.manifest as ManifestEntry[]).length;
       if (size > max) {
@@ -528,4 +541,118 @@ async function cleanup(rt: Runtime, project: string, sealed: Sealed | null): Pro
   const rows = await rt.read<{ project: string; digest: string; path: string }[]>('deploy.artifact_rows');
   if (rows.some((r) => r.project === project && r.digest === sealed.digest)) return;
   removeUnrecorded(rt.home, sealed.path, rows.some((r) => r.project === project));
+}
+
+
+// ---- the kubernetes service mode's image record (the M7 plan §3n M656) ------------------------
+
+export function imageNotRecorded(project: string, name: string, candidate: string, environment: string): Refusal {
+  return new Refusal(
+    409,
+    'image_not_recorded',
+    `No image of candidate ${candidate} is recorded for ${name}: a kubernetes location in service mode runs the candidate's own image, which the operator builds and publishes.`,
+    `Build the image from the candidate with its artifact digest as the io.surety.artifact_digest label (GET /v1/projects/${project}/environments/${name}/images names it), publish it to the location's registry, then record it: POST /v1/projects/${project}/environments/${name}/images {"candidate": "${candidate}", "image_ref": "<registry host>/<repository>@sha256:<digest>", "built_by": "<who built it>", "published_by": "<who published it>"}. Then request the deployment again.`,
+    { environment, candidate },
+  );
+}
+
+function artifactBounds(rt: Runtime, project: string, startedMs: number): PrepareBounds {
+  const v = rt.config.values as unknown as Record<string, number>;
+  return {
+    maxEntries: v.artifact_max_entries!,
+    maxBytes: v.artifact_max_bytes!,
+    totalMax: v.artifacts_max_bytes!,
+    reserveDisk: v.host_reserve_disk!,
+    deadlineSeconds: v.artifact_prepare_deadline!,
+    startedMs,
+    freeBytes: () => seamArtifactFreeBytes() ?? homeFreeBytes(rt.home),
+    admission: (digest) => rt.read('deploy.artifact_admission', { project, digest }),
+    inspect: () => undefined,
+  };
+}
+
+// The artifact digest a candidate seals to in an environment (its
+// configuration's exclusions), computed from its tree.
+async function candidateArtifactDigest(rt: Runtime, project: string, facts: { repo: string; revision: string; config: { content: ConfigContent } }): Promise<string> {
+  const exclude = ((facts.config.content.artifact as { exclude?: string[] } | undefined)?.exclude ?? []).slice();
+  return (await artifactDigestOf({ repo: facts.repo, revision: facts.revision, exclude, bounds: artifactBounds(rt, project, nowMs()) })).digest;
+}
+
+const IMAGE_FIELDS = ['candidate', 'image_ref', 'built_by', 'published_by'];
+
+// POST /v1/projects/:p/environments/:e/images {candidate, image_ref,
+// built_by, published_by}: the image read from the location's registry by
+// its digest (a tag is refused), tied to the candidate by its
+// io.surety.artifact_digest label (another candidate's is refused), or, when
+// the registry gives no label, by the running /__surety/identity at
+// verification (`identity_source runtime_identity`). Surety builds and
+// publishes nothing; it records who the operator says did.
+export async function prepareImageRecord(rt: Runtime, project: string, name: string, body: unknown): Promise<Record<string, unknown>> {
+  if (!isObject(body)) throw new Refusal(400, 'invalid_value', 'The body must be a JSON object.', 'Send {"candidate", "image_ref", "built_by", "published_by"}.', { field: null });
+  for (const k of Object.keys(body)) if (!IMAGE_FIELDS.includes(k)) throw new Refusal(400, 'unknown_field', `"${k}" is not a field of an image record.`, 'Send {"candidate", "image_ref", "built_by", "published_by"}.', { field: k });
+  for (const k of IMAGE_FIELDS) {
+    const v = body[k];
+    if (typeof v !== 'string' || v === '' || v.length > (k === 'image_ref' ? 512 : 200)) throw new Refusal(400, 'invalid_value', `"${k}" must be a non-empty string.`, 'Send {"candidate", "image_ref", "built_by", "published_by"}.', { field: k });
+  }
+  const ref = body.image_ref as string;
+  if (!IMAGE_DIGEST_PART.test(ref)) {
+    throw new Refusal(400, 'mutable_image_reference', `The image ${JSON.stringify(ref)} is not named by its digest: a tag can be moved to other bytes.`, 'Name the image by its digest (<registry host>/<repository>@sha256:<64 hex>); nothing was recorded.', { field: 'image_ref', image: ref });
+  }
+  if (!IMAGE_REFERENCE.test(ref)) throw new Refusal(400, 'invalid_value', `"image_ref" ${JSON.stringify(ref)} is not an image reference.`, 'Send <registry host>/<repository>@sha256:<64 hex>.', { field: 'image_ref' });
+  const facts = await rt.read<{ candidate: string; revision: string; environment: string; name: string; config: { status: string; content: ConfigContent }; repo: string }>('deploy.request_facts', { project, candidate: body.candidate, environment: name });
+  if (!isServiceMode(facts.config.content)) {
+    throw new Refusal(409, 'not_service_mode', `${facts.name} is not a kubernetes location in service mode: an image is recorded only for one.`, 'Write the environment\'s configuration with mode "service", then record the image.', { environment: facts.environment });
+  }
+  const registry = (facts.config.content as KubernetesContent).registry!;
+  const repository = repositoryOf(ref, registry);
+  if (repository === null) {
+    throw new Refusal(422, 'image_not_in_registry', `The image ${ref} is not in the location's registry ${registry.host}.`, `Publish it to ${registry.host} and name it there; nothing was recorded.`, { field: 'image_ref', registry: registry.host });
+  }
+  const digest = ref.slice(ref.lastIndexOf('@') + 1);
+  const read = await readImage(registry.url, repository, digest, (rt.config.values as unknown as Record<string, number>).adapter_read_deadline! * 1000);
+  if ('failed' in read) {
+    throw new Refusal(read.failed.code === 'image_not_found' ? 404 : 409, read.failed.code, `The image ${ref} could not be read from ${registry.url}: ${read.failed.reason}.`, 'Publish the image to the location\'s registry (or make the registry reachable), then record it again; nothing was recorded.', { image: ref, registry: registry.url });
+  }
+  const artifact = await candidateArtifactDigest(rt, project, facts);
+  const label = read.ok.labels[LABEL_ARTIFACT] ?? null;
+  if (label !== null && label !== artifact) {
+    throw new Refusal(409, 'image_not_of_candidate', `The image ${ref} is labelled ${LABEL_ARTIFACT}=${label}, which is not candidate ${facts.candidate}'s artifact digest ${artifact}.`, 'Build the image from this candidate (its artifact digest as the label), publish it, then record it; nothing was recorded.', {
+      image: ref,
+      label,
+      artifact_digest: artifact,
+      candidate: facts.candidate,
+    });
+  }
+  return {
+    project,
+    environment: name,
+    candidate: facts.candidate,
+    artifact_digest: artifact,
+    image_ref: ref,
+    image_digest: read.ok.image_digest,
+    version: read.ok.labels[LABEL_VERSION] ?? null,
+    built_by: body.built_by,
+    published_by: body.published_by,
+    identity_source: label !== null ? 'image_label' : 'runtime_identity',
+  };
+}
+
+// GET /v1/projects/:p/environments/:e/images: the records, and the current
+// candidate with the artifact digest its image must carry (what the
+// operator builds with).
+export async function readImageRecords(rt: Runtime, project: string, name: string): Promise<Record<string, unknown>> {
+  const listed = await rt.read<{ environment: string; records: unknown[]; candidate: string | null }>('environment.images', { project, environment: name });
+  let current: Record<string, unknown> | null = null;
+  if (listed.candidate !== null) {
+    const facts = await rt.read<{ candidate: string; revision: string; repo: string; config: { content: ConfigContent } }>('deploy.request_facts', { project, candidate: listed.candidate, environment: name });
+    let artifact: string | null = null;
+    let why: string | null = null;
+    try {
+      artifact = await candidateArtifactDigest(rt, project, facts);
+    } catch (err) {
+      why = err instanceof Error ? err.message : String(err);
+    }
+    current = { id: facts.candidate, revision: facts.revision, artifact_digest: artifact, ...(why !== null ? { artifact_digest_unread: why } : {}), label: LABEL_ARTIFACT };
+  }
+  return { environment: listed.environment, records: listed.records, candidate: current };
 }
