@@ -2,7 +2,7 @@
 // M7 plan §3c M623 (DRAFT 1); D4 §2.5, §6; SHAPES.md (kubernetes) §3;
 // M611 (e) and the owner's ruling S3 of 2026-10-28 (teardown removes any
 // claim of current availability; history kept); contract/kubernetes.json;
-// SEAM.md §§582, 588.
+// SEAM.md §§583, 589.
 //
 // (a) teardown of a deployed generation: exactly the three objects deleted
 //     by name and label selector with a UID precondition; the relay

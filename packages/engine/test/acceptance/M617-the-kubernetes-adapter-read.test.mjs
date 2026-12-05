@@ -2,7 +2,7 @@
 // (DRAFT 1); D4 §2.1, §13.1; the owner's rulings of 2026-10-29 (the label;
 // namespace listing disabled; pin a compatible kubectl); SHAPES.md
 // (kubernetes) §§1, 6 and RECORD-k8s-followup.md (K2, the 5f67a8b5
-// addendum); contract/kubernetes.json; SEAM.md §§582, 583.
+// addendum); contract/kubernetes.json; SEAM.md §§583, 584.
 //
 // (a) GET /v1/adapters/kubernetes: label, description, deferred, credential
 //     naming the scoped ServiceAccount the bootstrap creates (surety-deployer)
@@ -23,7 +23,7 @@
 // reports was read from the binary, not from its directory's name). The
 // system path's candidate is whatever this host has; it is asked only
 // `version --client` by the engine, in the engine's own empty HOME, and is
-// asserted by shape only (SEAM.md §583).
+// asserted by shape only (SEAM.md §584).
 
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';

@@ -1,7 +1,7 @@
 // M622, deploy, rollout, verification, logs and the relay (slice 51; kernel
 // lane). The M7 plan §3c M622 (DRAFT 1); D4 §2.4, §5, §13.2; SHAPES.md
 // (kubernetes) §3; RECORD-k8s-followup.md; contract/kubernetes.json;
-// SEAM.md §§582, 587.
+// SEAM.md §§583, 588.
 //
 // (a) a static_site candidate deployed: exactly one ConfigMap
 //     (artifact.tar.gz + server.mjs + manifest.json, digests annotated), one

@@ -2,7 +2,7 @@
 // §3c M618 (DRAFT 1); D4 §2.2, §7; the owner's rulings of 2026-10-29;
 // SHAPES.md (kubernetes) §§2, 6; RECORD-k8s-followup.md (K1; the
 // least-privilege and kubectl addenda); contract/kubernetes.json; SEAM.md
-// §§582, 583.
+// §§583, 584.
 //
 // (a) PUT …/config with a kubeconfig reference, context, namespace,
 //     qualification_namespace, the pinned kubectl, digest images, node

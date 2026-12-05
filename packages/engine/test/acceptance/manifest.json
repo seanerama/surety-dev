@@ -606,6 +606,18 @@
       "M653-preview-recovery-after-an-engine-restart.test.mjs",
       "M654-preview-verdict-on-the-scripted-target.test.mjs",
       "M654-preview-verdict-after-an-engine-restart.test.mjs"
+    ],
+    "51": [
+      "M617-the-kubernetes-adapter-read.test.mjs",
+      "M618-the-location-and-its-binding.test.mjs",
+      "M619-deployment-credentials.test.mjs",
+      "M620-the-connection-and-permission-check.test.mjs",
+      "M621-qualification-in-the-configured-namespace.test.mjs",
+      "M622-deploy-rollout-verification-logs-and-the-relay.test.mjs",
+      "M623-teardown-ownership-and-reconciliation.test.mjs"
+    ],
+    "52": [
+      "M624-a-static-site-on-a-disposable-cluster.test.mjs"
     ]
   },
   "sandbox": [
@@ -733,7 +745,8 @@
     "M646-the-print-repair-on-the-real-check-runner.test.mjs",
     "M647-the-preparation-allowance-on-a-paid-provider.test.mjs",
     "M653-preview-recovery-after-an-engine-restart.test.mjs",
-    "M654-preview-verdict-after-an-engine-restart.test.mjs"
+    "M654-preview-verdict-after-an-engine-restart.test.mjs",
+    "M624-a-static-site-on-a-disposable-cluster.test.mjs"
   ],
   "exhaust": [
     "M133-resource-limits.test.mjs",

@@ -8620,3 +8620,181 @@ S3, verbatim: "Make current Alpha availability consistent across modes. Teardown
 - **The recorded outcome.** M610 (a) after the teardown and M611 (e) (kernel) after the replacement and after the teardown: `outcome.recorded` `{status, reason, next_step, recorded_at}` equals the read before (`alpha_ready`, `alpha_complete`, `open_alpha`, an ISO time) while `outcome.next_step` is `alpha_gone`; `outcome.note` names current guidance and the record.
 - **M611 (e) on a real unit** (the sandbox file `M611-a-disposable-local-service-alpha`, a second describe with its own engine): iteration 1's candidate A deployed by the policy on a real unit, verified, observed; iteration 2 built in real domains (its own brief, one phase, the real runner's checks with `accept-r4`), its candidate B deployed on the same environment, held at its post-deploy check. Read there, B finalized and not verified: A `developing`, `candidate.alpha_replaced` once for A naming the environment, B's operation and B, in B's `operation.finalized` transaction; iteration 1 `replaced`, `current` null, `next_step` `alpha_gone`, `outcome.recorded` unchanged. Then B verified, observed, torn down; iteration 2 `torn_down`, its record kept, no unit left.
   - **The observations on a real unit.** The observer runs on the engine's clock (cadence 30 s), so between a finalization and the read it may install a newer observation. The case (`assertEndedBy`) reads which: when the stored observation predates the finalization, it asserts `unknown`/`expired`, `stored_condition`, `ended_by {kind, operation, finalized_at}`, `expires_at` the finalization, the list `unknown`; when a newer one was installed, it asserts that one is current (no `ended_by`), of B's generation after a replacement and not `healthy` after a teardown, and that the earlier observation is kept in the history. The branch taken is reported with `t.diagnostic`. The observation made before the finalization is always required.
+
+## 580. The kubernetes adapter's two engine keys in the Verifier's configuration table (objection 223; SHAPES.md (kubernetes) §2 and the console's settled interface of 2026-10-29, point 3; the Builder's `build/kubernetes-adapter` 7a269e2c, 9047c1ec; the Verifier, on `verify/kubernetes-adapter` from 9047c1ec)
+
+The kubernetes adapter adds two engine keys, `kubernetes_image_init` and `kubernetes_image_runtime`. Each is an image reference pinned by digest (`<image>@sha256:<64 hex>`) that the owner sets, or null. The default is null and there are no numeric bounds. The engine never resolves a tag to a digest itself, because that needs registry egress and a trust decision. The adapter read `GET /v1/adapters/kubernetes` serves them as `images: {init, runtime}`, or `images: null` when either is unset. They are engine configuration, like `workspace_assistant` (objection 214), and not project policy. So they are rows of `contract/config.json`'s `engine` table, placed after `workspace_assistant` in the engine's `ENGINE_KEYS` order, each `{"default": null, "unit": …}`.
+
+- **M07-closed-configuration** "defaults are inspectable, finite and attributed to their source" now expects both keys in the closed key set, each `{value: null, source: "default"}`. The "valid values" case expects each to keep its default. The table states the refusal of a tag without a digest (`invalid_value`, naming the key) in `unit`. No case asserts that refusal yet: no row was given for it, and none was added.
+- **M73-executable-contract** "the contract holds the accepted corrections" compares the key sets. A null default is not a number, so the bound loop compares nothing for either key.
+
+The rest of the kubernetes slice's contract changes need no Verifier table:
+- `environments.cluster_read` (migration 0050) is checked both ways by M73's real-store case, which compares the contract with a store the engine made.
+- The slice emits no new event type. `event-types.ts` and `enums.EventType` are unchanged since `ebc6bd67`; `deploy.workload_started` and `deploy.cluster_read` are worker commands, not events.
+- `ADAPTERS` (now with `kubernetes`), the refusal codes (`mutable_image_reference`, `location_mismatch`, `cluster_unreachable`, `forbidden`) and the environment read's `status` and `conditions` are not part of the contract document. M73 has no table for them, and none was added. M73's first case still pins the committed `api/schema.json` to the export, and the export to the engine.
+
+## 581. M613 (a)'s "another adapter" once the kubernetes adapter is served (objection 225; the M7 plan's M613 (a) "404 for another adapter"; the Verifier, on `verify/kubernetes-adapter` from the Builder's `build/kubernetes-adapter` d705d169)
+
+- §578 read "another adapter" as `kubernetes` and `scripted`, each 404. That held on `integration/alpha-preview`, where the engine serves `local_service` only. Where the kubernetes adapter is merged, the engine serves `GET /v1/adapters/kubernetes` with 200 (`ADAPTERS` is `local_service, kubernetes`), so `kubernetes` is no longer an adapter the engine does not serve.
+- The case now reads `GET /v1/adapters/no_such_adapter`, a name no design defines and no engine serves, as 404 `not_found`, and keeps `GET /v1/adapters/scripted` as 404 `not_found`. Its meaning is unchanged: a name outside the adapters the engine serves is refused 404. This supersedes §578's choice of `kubernetes`; §578's text is kept as written.
+- What the kubernetes adapter read serves is not pinned by M613; whether a row pins it is the owner's (objection 225's last paragraph).
+- Numbering on this branch: §§572 to 579 are the integration candidate's (fe33a61f), §580 the kubernetes adapter's engine keys (objection 223), §581 this.
+
+## 583. The static-site Kubernetes preview's kernel rows: the Verifier's fake kubectl and its fixtures (rows M617 to M623; the M7 plan §3c DRAFT 1; SHAPES.md (kubernetes); RECORD-k8s-followup.md with its addenda; the Verifier, on `verify/kubernetes-adapter` from the Builder's `build/kubernetes-adapter` 6c1d1ecb)
+
+*Ported to `verify/k8s-stateful-app` (2026-12-05) from `verify/kubernetes-adapter` 635af0b7, where §§583 to 591 were numbered 582 to 590; renumbered by one because `main` holds its own §582. Every reference in the ported files moved with them.*
+
+- **The instrument is the Verifier's.** `harness/deploy/fake-kubectl.mjs` is a copy of the Builder's `test/unit/fixtures/kubernetes/fake-kubectl.mjs` at 6c1d1ecb. The rows rely on what it records, so the Builder's later changes to its own fixture do not change them.
+  - It adds records only. Each call line also names the directory of the kubeconfig file it was given (`kubeconfig_dir`) and the `HOME` and `KUBECONFIG` of its environment. `servers.jsonl` names the API server each call that resolved a context would reach. `applied.jsonl` names each object an apply created, with its labels. The ConfigMap's base64 makes an apply's standard input longer than the 4,096 characters the call line keeps, so the labels are read from `applied.jsonl`.
+  - It adds one scenario value: `apply_fails: "after_configmap_unreachable"`. The ConfigMap is made, the apply fails as `after_configmap` does, and the cluster stays unreachable for every later call until the test restores it. The fake cannot be paused between the effect and its reconcile read, and M623 (d) needs the read itself to find the API unreachable. Nothing else of the copy's behaviour changed.
+- **The engine and its HOME** (`harness/deploy/kubernetes.mjs`):
+  - `kubeFixture` starts a scripted harness engine (kernel lane) whose `HOME` is the fixture's `<root>/user`, not the engine home. That HOME holds a terminal `~/.kube/config` whose current context names another cluster (`ELSEWHERE`), which must never be addressed. Every kubeconfig of the location also names `ELSEWHERE` as its current context.
+  - `tools` installs fake kubectls as `<HOME>/surety-tools/kubectl/<dir>/kubectl`, each printing the client version the test gives it.
+  - The kubeconfig is held either from `--secret-file deploy/kube_alpha=<JSON file>` (`secretFile: true`), or registered by its protected YAML file through `POST /v1/setup/deploy-secrets`. Registration is the product's path, and it holds the token as a redaction fragment, which M622 (d) needs.
+  - Every token is synthetic. A JWT is unsigned and carries only `iss`, `sub` and `exp`.
+- **The engine's own kubectl candidates.** When the adapter read lists candidates, the engine runs the system path's first kubectl (on this workstation `/usr/local/bin/kubectl`, v1.34.2) as `version --client -o json`, in its own `HOME` (`<home>/run/kubectl-home`), with no kubeconfig or context. M617 (b) asserts that candidate by shape only (path, a SHA-256, `source: system_path`, at most one). Its version is the host's.
+- **Projects.** `kubeProject` is `deploy/kernel.mjs` `deployable`: the scripted Builder, the workspace checks recorded through the scripted check boundary, and the environment configured with `kubeConfig`. `deployedToAlpha` qualifies the adapter by the labelled fixture (SEAM §248), requests the deployment, and records the round's post-deploy execution passing, which carries the candidate to `alpha_deployed`.
+- **No other cluster.** No test of rows M617 to M623 runs kubectl against any context of `~/.kube/config`. The only kubectl a location names is the fake. The only real kubectl run is the client-version read above.
+
+## 584. Rows M617 and M618, and the Verifier's kubernetes table (`contract/kubernetes.json`; row M73)
+
+- **The table.** `contract/kubernetes.json` states what rows M617 to M623 compare the engine against: the adapter read's fixed values, the credential states and keys, the failure and refusal codes with their statuses, the location read's keys, the connection check's keys, the everyday verbs, the object labels, the ConfigMap's keys, the rollout phases, the reconcile outcomes and the qualification answer's keys. Where D4, SHAPES.md and the rows are silent, the names are the Builder's record's (5f67a8b5, b8a74377, K1 to K3).
+  - Its `events` (`deploy.credential_blocked`, `deploy.credential_registered`) and `columns` (`environments.cluster_read`) are in the contract document. M73's new case holds them both ways: each event is an owned, unreserved `EventType`, and the contract's `deploy.credential_*` types are exactly the table's.
+  - This supersedes §580's "the slice emits no new event type": 5f67a8b5 added these two.
+  - The adapter name, the refusal codes and the location fields are not in the contract document, which has no routes and no environment-configuration keys. They are read over HTTP by the rows.
+- **M617.**
+  - (a) "`credential` naming the scoped ServiceAccount" is read as: the serialised `credential` hint mentions a ServiceAccount. The engine's does not. Objection 227.
+  - "Namespaces never listed" is read in three places: the adapter read serves a sentence, never a list; the connection check's `namespaces` is null and its `namespaces_refused` is that sentence; and no recorded call (of the location's fake or of any candidate fake) runs `get namespaces` without a name, or asks `can-i list|watch namespaces`.
+  - (b) A candidate's version is the one its binary printed. The `v1.35.2` directory's fake prints `v1.35.9`, and the read serves `v1.35.9`. A directory not named as a version (`not-a-version`) is neither offered nor run. "Newest first" is by the directory's version. `kubectl` is the first candidate's `{path, sha256, version, source}` plus `supported_skew_minor_versions`.
+  - (c) The images are null on a fresh engine. With both keys set they are served exactly. With one key set they are null. A tag without a digest in the engine's configuration makes the engine refuse to start, `invalid_value` naming the key (`startRefused`), so no tag is ever served or resolved.
+  - (d) `no_such_adapter` and `scripted` are each 404 `not_found` (§581).
+- **M618.**
+  - (a) "200" is read as the configuration's write answered with its version (the harness's `configure` takes 200 or 201: a first version is 201). "Nowhere in the read, the events, the journal or the logs" is read over:
+    - the environment read and the registration answer;
+    - every event row;
+    - every file of the engine home: the store, its WAL, records, deploy journal, logs, and anything left in `run/`;
+    - the engine's stdout and stderr.
+    The needles are the token and two 24-character runs of the kubeconfig's base64.
+  - (d) The artifact over the bound is the location's `artifact_max_bytes: 1024` (the validation's minimum) with 6,000 random bytes, hex, in the tree. "Before any intent" means no operation, authorization, attempt intent or apply was added by the request.
+  - (e) "Every later call refuses location_mismatch naming what differs" is read call by call:
+    - the connection check answers `failure.code` `location_mismatch` naming `id`;
+    - the configuration written again with its recorded binding is refused 409 `location_mismatch`, `differs: ["id"]`;
+    - the deployment request is accepted (201, an authorization issued), and its effect is never issued (the operation ends `EFFECT_PRECONDITION_CHANGED`, no attempt). The environment read's condition `location_mismatch` names the id read and the id bound.
+    No write verb was called after the change, and the cluster's objects are unchanged. The request itself is not refused at HTTP. If the owner meant it to be, that is a design question, reported, not tested.
+  - (f) "Every kubectl invocation" excludes the client-version read (`version --client`, no kubeconfig, no context). `config get-contexts -o name` carries `--kubeconfig` but no context: it reads the file's context names, and the fake refuses any other call without both. Every call's `KUBECONFIG` is unset and its `HOME` is under the engine home. The resolved file is in `<home>/run`, mode 0600, and gone after the call. Every server addressed is the location's.
+
+## 585. Row M619 (objection 228)
+
+- (a) The kubeconfig is YAML, registered by its 0600 file.
+  - "Never served, logged, journaled or given to a model" is read as: none of the needles of §584 appears in any answer of the file, any event, any file of the engine home (the test's own planted file aside), the engine's output, or any file of the scripted roles' directory (their instructions, inputs and outputs). The JWT payloads of (e) are in none either.
+  - The 0644 file and "a path outside the owner's protected directory" (read as a file under the engine home, and a symbolic link to a 0600 file) are pinned at 422 as the row says. The engine answers 400 `secret_file_refused`, and at registration it names no chmod. Objection 228.
+- (b) The listing serves refs, paths, context names and `expires_at`. The refused files are not listed.
+- (c), (d) One static page (M616's `STATIC_PAGE_BUILT`, built to its phase's completion), with four kubernetes environments:
+  - `alpha` names `deploy/kube_gone`;
+  - `mode`, `old` and `revoked` name their own references.
+  `alpha` is configured first. The engine's serving check is approved and applied, and the checks are recorded until readiness is `ready`. Then:
+  - the `gone` file is removed;
+  - the `mode` file is made 0644;
+  - the `old` file is overwritten with an expired JWT;
+  - the engine is restarted with the cluster answering 401.
+  Readiness is read for `alpha`, the project's deployment environment: `blocked` naming the missing credential, and, after its reference is registered again from a file with an expired token, `blocked` naming the expired one.
+- **Rejected across a restart.** The engine cannot know a revoked token at its start without a call. The rejection is learnt at the first call that reaches the server: the connection check answers 200 with `failure.code` `credential_rejected`. Only then do the read and every later call say `rejected`. The start's events are for missing, unreadable and expired only. This is the reading taken of "(c) … rejected, then the engine restarted". It is reported to the owner.
+- (d) adds the configuration write (`PUT …/config`) to the row's three calls, as the brief and the Builder's record do. Each is 409 `credential_<state>`, its `what_to_do` exactly the environment read's `action`, and each is recorded as `deploy.credential_blocked` with its `call`.
+
+## 586. Row M620
+
+- (a) "Exactly the everyday verbs" is `contract/kubernetes.json`'s list: 2 by-name namespace reads, 19 verbs in the deployment namespace and, with a qualification namespace, its by-name read and the same 19 there (41). It is compared as a set of `verb resource @namespace`.
+  - `pods/portforward` must be asked `can-i create pods --subresource=portforward`, once in each namespace, and never as an argument `pods/portforward`.
+  - No `watch`, `secrets` or `events` is asked.
+- (b) "Without writing" means:
+  - the environment `beta` does not exist after the check (404);
+  - the count of configuration versions is unchanged;
+  - the event counts by type, the API audit and engine ticks aside, are unchanged;
+  - no write verb was called.
+- (d) "Within the read deadline" is the call's wall time at most `adapter_read_deadline` (the home's configuration, or the contract default of 10 s). The fake fails at once, so this pins only that the answer is not held.
+  - The environment is a deployed one, observed `healthy` first. After the cluster becomes unreachable, the next observation reads `unknown` (never `healthy`), with the condition `cluster_unreachable`.
+  - `namespace_exists` is null, never false.
+- (e) "With the owner's command" is read as the refusal's `what_to_do` naming the owner's procedure (`QUALIFICATION-BOOTSTRAP.md`), and its `reason` naming the namespace.
+
+## 587. Row M621
+
+- (b) "Inside qualification_namespace" means:
+  - every apply, patch, port-forward and logs call names `--namespace=<qualification_namespace>`;
+  - every raw delete's path is in it;
+  - no call names the deployment namespace;
+  - every call uses the location's context.
+  `out_of_band` is a `patch deployments.apps`. No delete names a pod.
+- (c) "Only labelled objects" is read from `applied.jsonl`.
+  - Each generation the run made is labelled `app.kubernetes.io/managed-by: surety`.
+  - The run's own stand-in for a foreign object (teardown's control, `surety-qual-foreign-<hex>`) is labelled `surety.dev/qualification: <the run>`. It is exactly one, and it is removed at the end by UID.
+  - The foreign ConfigMaps placed in both namespaces beforehand remain, with their UIDs and labels.
+- (d) "Bound to the adapter version, the location's cluster id and the kubectl sha256" is read as:
+  - the row's `adapter_version`;
+  - the run's evidence record, read from the records directory by the row's path, naming the kube-system UID and the pinned kubectl's SHA-256.
+  The row's lapse conditions are D4 §2.6's (engine build, adapter version, host qualification, profile fingerprint), and the cluster is not one of them. So "re-registering the credential does not invalidate it" holds, and so would a deployment to another cluster. That is the owner's open question in CREDENTIAL-LIFETIME-AND-ROTATION.md §7, reported, not tested.
+
+## 588. Row M622
+
+- (a) The objects are read from the fake's state after the apply: the ConfigMap's `binaryData` and `data` keys, the tar.gz unpacked by the test's own reader and compared with the site, `server.mjs` byte-equal to the built engine's `dist/design/preview/server.mjs`, `manifest.json` equal to the artifact row's manifest.
+  - The Deployment's init commands begin `sha256sum` (with `-c`) and `tar`, the latter mounting an `emptyDir`.
+  - The runtime command is `node …server.mjs --static … --identity`.
+  - The security context is per container, with `automountServiceAccountToken: false`.
+  - The node selector and the resources (requests and limits) are as configured: `surety.dev/pool: preview`, 150m/64Mi, port 8090.
+- (b) The rollout is held `progressing` by the scenario while the deploy effect polls. The tick is requested without waiting for it, because the effect holds the tick, and the environment read is polled meanwhile. The test then makes the pods Running and the scenario `available`.
+  - `available_replicas` is null while none is available: unknown, not zero.
+  - "A pod rescheduled by the cluster" is the Deployment's pod replaced by another (a new name, UID and start time). It reads as one out-of-band change `restarted` of `deployment/<base>`, with its `out_of_band_change` decision open and the observation not healthy.
+- (c) "Through the check runner" on the kernel lane is the scripted check boundary (SEAM §190), as for M614. The engine's real check domain runs it in M624.
+  - The serving check is the engine's proposal, approved by the owner's `check_correction_tightening` decision and applied.
+  - The identity reads of the verification match the artifact digest, read through a `port-forward pod/…`. Every port-forward binds `--address=127.0.0.1`.
+- (d) The logs hold the registered kubeconfig's token (a held fragment) and more than the bound. The call carries `--tail` and `--limit-bytes`. The collected record, read through `GET …/records/:id`, is within the limit, starts with the first log line, holds no token and holds `[REDACTED]`.
+  - The engine kept 31 bytes of the 1.2 MB: the two first lines, without the cut long line. This is observed, not pinned.
+- (e) "127.0.0.1 only" means:
+  - the relay's port-forward argv names `--address=127.0.0.1` and `<local_port>:80` to `service/<base>`;
+  - it connects on 127.0.0.1;
+  - nothing answers on the host's first non-loopback IPv4 address at that port.
+  A failed bind is the fake's `port_forward_fails`: 409 `port_forward_failed`, no relay recorded, and the environment's last condition `port_forward_failed`.
+- (f) "The engine's decision raised" is `rollout_partial` on the deploy operation. Each environment's condition names the failure and the operation. The rollout reads `failed`, the candidate is not `alpha_deployed`, and nothing reads healthy.
+
+## 589. Row M623
+
+- (a) "By name and label selector with a UID precondition" means:
+  - exactly three `delete --raw` calls, each of one named object in the namespace, its body's `preconditions.uid` the UID of that object as the cluster held it;
+  - a `get … -l surety.dev/environment=<env>` read before them.
+  - The selector's generation term is not pinned: the engine selects by environment and checks the generation by name.
+  "Availability withdrawn" is the candidate's `progress` `developing` with one `candidate.alpha_withdrawn` (M611 (e), the owner's ruling S3). "History kept" is the deploy operation, its verification (`verified`), the artifact row and `last_verified`.
+- (b) After the deployment, the test replaces the engine's Service with an unlabelled Service of the same name (another UID) beside the foreign ConfigMap. The teardown deletes neither, read by listing after.
+- (c) The teardown of (b) reads `conflicting` (`foreign:service/<base>`), with a decision open.
+  - An apply that reached nothing (`apply_fails: unreachable`) has its receipt `uncertain` and its read `absent`.
+  - An interrupted deploy (`after_configmap`) has its receipt `uncertain`, its read `partial` with exactly the ConfigMap, its attempt `reconciled_partial`, the operation `partial`, and `rollout_partial` open.
+  - "A foreign same-name object read as conflicting" is the reconcile of a deploy interrupted with the connection lost, once a foreign Deployment bears the generation's name and the cluster answers again.
+  - A foreign object already bearing the name before a deploy is refused before any apply (`a name in use is refused`), so no reconcile reads it. That case pins only that nothing was applied over it.
+- (d) The reconcile read while the API is unreachable is `unknown`, incomplete, `cluster_unreachable`. The operation is not `succeeded` and not finalized, and a `blocker` decision is open on it.
+- (e) No call of either file creates or deletes a namespace. Every delete names one object within the namespace.
+
+## 590. Row M624 (sandbox, slice 52): gated, and not run here
+
+- The file is the Verifier's adaptation of the Builder's hand-run journey (`test/unit/kubernetes-k3s-scoped.sandbox.mjs`, 5b630a5f), held in the acceptance tree with the row's assertions and the gate.
+- **The gate.** It runs only with `SURETY_K8S_SANDBOX=1` and at least 6 GiB available. Otherwise it FAILS with a message naming the gate (never a skip). A full run that includes the sandbox lane therefore fails on this row unless the gate is set on a host that can carry the cluster.
+- **What it does.**
+  - It creates one container, `surety-k3s-<SURETY_K8S_TAG, default k8v>`, refusing to start if a container of that name exists, with its API on 127.0.0.1 only.
+  - It runs QUALIFICATION-BOOTSTRAP.md's four owner steps as written, with the disposable admin kubeconfig.
+  - It registers the scoped kubeconfig by its file, then checks, qualifies, deploys with the serving check in a real check domain, and collects logs, opens the relay and tears down.
+  - It then stops its engine, removes the container by its exact name and the two kubeconfig files, and asserts: no container of that name, no kubeconfig file, no resolved file in the home, no unit of the home's hash.
+- **Not run here** on 2026-10-29. `free -g` showed 5 GiB free (9 available) and other agents share the host. The brief's condition, at least 6 GiB free and no other agent running, did not hold. Its ungated run fails as designed, with the gate's message.
+
+## 591. Objections 227 and 228 answered (upheld), and M618 (e)'s refusal at the request (rows M617 (a), M618 (e), M619 (a) as amended on `main`; the Builder's `build/kubernetes-adapter` eab432d3; the Verifier, on `verify/kubernetes-adapter` after merging it)
+
+- **M617 (a).** `credential.service_account` names the ServiceAccount the bootstrap creates:
+  - `name` is `surety-deployer` and `namespace` is `surety-preview`;
+  - `bound_in` is both namespaces;
+  - the statement names the scoped ServiceAccount, "never the admin kubeconfig", and the register route.
+  This supersedes §584's reading ("mentions a ServiceAccount").
+- **M619 (a).** As the amended row: "protected" is a regular 0600/0400 file outside the engine home.
+  - A 0644 file is 400 `secret_file_refused`, naming the mode, its `what_to_do` exactly the chmod-and-register text with the path.
+  - A file under the engine home, and a symbolic link, are each 400 `secret_file_refused` with the reason named.
+  This supersedes §585's 422 reading.
+- **M618 (e).** The deployment request to a location whose kube-system UID changed is refused at the request.
+  - The refusal is 409 `location_mismatch`, with `differs: ["id"]`, `read.id` the new UID, `bound.id` the bound UID, and both named in the reason.
+  - No operation, authorization or attempt intent is created (counted before and after the request and three ticks).
+  This supersedes §584's "accepted, its effect never issued".
+- **New case:** a cluster read that fails at the request (the cluster unreachable) refuses nothing there. The request is 201, its effect is never issued, and nothing is written. The effect's own binding read decides.
