@@ -37,8 +37,9 @@
 //       M652 (b));
 //   (c) in that state (a fresh installed observation of generation n,
 //       `degraded` `supervision_unknown`) the iteration read's
-//       `alpha.current_state` is the observation's condition, not
-//       `available`, `current_reason` naming the detail code, and
+//       `alpha.current_state` is `unknown` naming `redaction_unavailable`
+//       (amended for M654 (c), objection 244 R4), not
+//       `available`, `current_reason` naming the detail code too, and
 //       `alpha.current.healthy` false; once n+1 is verified and observed
 //       healthy, `available` with `current.healthy` true.
 // The kernel half ((a) and (d) with and without a request, the adapter
@@ -312,12 +313,16 @@ describe('M653 preview recovery after an engine restart, on a real unit', () => 
     assertVerifiedOnRows(J.restarted, '(a) after the restart');
   });
 
-  test('(c) in that state current_state is the observation\'s condition, not available; current_reason names the detail code; current.healthy false', (t) => {
+  // Amended 2026-12-04 (objection 244, driver ruling R4; row M654 (c), (d)):
+  // with supervision lost the verdict rules, so current_state is unknown
+  // naming redaction_unavailable, no longer the observation's condition.
+  test('(c) in that state current_state is unknown naming redaction_unavailable (M654 (c)), not available; current_reason names the detail code; current.healthy false', (t) => {
     const a = J.restarted.it.alpha;
     t.diagnostic(`alpha: ${show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current })}`);
     assert.notEqual(a.current_state, 'available', `not available beside a degraded observation (${show({ current_state: a.current_state, current_reason: a.current_reason, current: a.current, served_at: J.restarted.it.served_at, observed_at: J.obs2.observed_at })})`);
-    assert.equal(a.current_state, J.restarted.env.observed?.condition, `the observation's condition (${show(J.restarted.env.observed)})`);
-    assert.equal(a.current_state, 'degraded');
+    assert.equal(J.restarted.env.observed?.condition, 'degraded', `the fixture is live: the environment read's observation is degraded (${show(J.restarted.env.observed)})`);
+    assert.equal(a.current_state, 'unknown', 'M654 (c): the verdict not_openable for lost supervision rules: unknown');
+    assert.ok(typeof a.current_reason === 'string' && a.current_reason.includes('redaction_unavailable'), `current_reason names redaction_unavailable (${a.current_reason})`);
     assert.ok(typeof a.current_reason === 'string' && a.current_reason.includes(J.obs2.detail.code), `current_reason names ${J.obs2.detail.code} (${a.current_reason})`);
     assert.ok(a.current && typeof a.current === 'object', `alpha.current is served (${show(a.current)})`);
     assert.equal(a.current.healthy, false, show(a.current));

@@ -603,7 +603,9 @@
       "M651-the-environment-list-carries-the-observations-generation.test.mjs",
       "M652-the-owners-service-configuration-is-evidence.test.mjs",
       "M653-preview-recovery-on-the-scripted-target.test.mjs",
-      "M653-preview-recovery-after-an-engine-restart.test.mjs"
+      "M653-preview-recovery-after-an-engine-restart.test.mjs",
+      "M654-preview-verdict-on-the-scripted-target.test.mjs",
+      "M654-preview-verdict-after-an-engine-restart.test.mjs"
     ]
   },
   "sandbox": [
@@ -730,7 +732,8 @@
     "M625-a-python-service-on-a-real-unit.test.mjs",
     "M646-the-print-repair-on-the-real-check-runner.test.mjs",
     "M647-the-preparation-allowance-on-a-paid-provider.test.mjs",
-    "M653-preview-recovery-after-an-engine-restart.test.mjs"
+    "M653-preview-recovery-after-an-engine-restart.test.mjs",
+    "M654-preview-verdict-after-an-engine-restart.test.mjs"
   ],
   "exhaust": [
     "M133-resource-limits.test.mjs",
