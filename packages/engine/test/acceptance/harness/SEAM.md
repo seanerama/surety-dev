@@ -8867,3 +8867,11 @@ R-K1 (the driver, on the Builder's objection 245): amend M617 (a), M620 (a) and 
   - The first read after the restart is `openable` on every form.
 - **Not signalled by the test:** a held fake left after the stop ends by itself within 20 s. The test counts any that are left, as a diagnostic, and signals none.
 - **This settles §593's "observed once".** It was a read cut short by the stop and stored as `cluster_unreachable`, the Builder's finding in 6f687ad3, fixed there.
+
+## 596. Kubernetes service mode: the rules the Builder's slices 3–5 and the rulings R-K2–R-K5 fixed (rows M656–M662; build/k8s-stateful-app 33394666; recorded by the driver with the release-candidate merge, 2026-12-06)
+- The previous generation is removed only after the new one is `verified`; otherwise the new one is removed and the previous one recorded serving again (M657 (c), M659 (a); d231acaa, a120936c).
+- An image-digest or identity mismatch makes the request `not_verified` with no question raised (M657 (c); R-K5, 33394666).
+- A redeploy of the verified candidate deploys the verified image record, unless the candidate's newer record was never deployed in this environment (M660 (b); R-K3/R-K3a, 8f479a90, 5743677f, 3cabb160: `next_action` names the record and digest it will deploy).
+- The read's `teardown`, `verification` and `next_action` come from the store and the configuration only, never from a cluster read or mutation (M662 (d), M657 (d); R-K2 9b027086, R-K4 da1fcdde); after a teardown nothing is offered as a recovery and `teardown.removes` lists nothing already gone.
+- An interrupted kubectl read is never a cluster failure (M655 (c); 6f687ad3; §595).
+- Objection 246 (the superseded verified candidate's redeploy refused `CANDIDATE_SUPERSEDED`) is the owner's, DECISIONS item 74; the tests assert today's refusal.
