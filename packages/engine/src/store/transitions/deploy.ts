@@ -2005,12 +2005,12 @@ export function preemptTeardown(tx: Tx, args: { environment: string; cause: stri
 
 // The operation's way out (D4 §4.7): the lease released, the orchestration
 // ended, and the deploy work item settled.
-function endOperation(tx: Tx, op: OpRow, work: 'complete' | 'cancelled' | 'blocked' | 'none', cause: string, blockerFacts: Record<string, unknown> = {}): void {
+function endOperation(tx: Tx, op: OpRow, work: 'complete' | 'cancelled' | 'blocked' | 'not_verified' | 'none', cause: string, blockerFacts: Record<string, unknown> = {}): void {
   const f = frozenOf(op);
   if (op.orchestration_stage !== 'ended') bumpRevision(tx, f.environment);
   releaseOperationLeases(tx, op);
   tx.db.prepare(`UPDATE "operations" SET "orchestration_stage" = 'ended' WHERE "id" = ?`).run(op.id);
-  settleRequest(tx, op, work === 'complete' ? 'deployed' : work === 'blocked' ? 'not_verified' : work === 'cancelled' && cause !== 'preempted' ? 'failed' : 'unknown');
+  settleRequest(tx, op, work === 'complete' ? 'deployed' : work === 'blocked' || work === 'not_verified' ? 'not_verified' : work === 'cancelled' && cause !== 'preempted' ? 'failed' : 'unknown');
   if (f.work_item === null || work === 'none') return;
   const item = getWorkItem(tx, f.work_item);
   if (!item || item.status === 'complete' || item.status === 'cancelled') return;
@@ -2018,7 +2018,9 @@ function endOperation(tx: Tx, op: OpRow, work: 'complete' | 'cancelled' | 'block
     let it = item;
     if (it.status === 'awaiting_decision') it = transitionWork(tx, it, 'executing', { blocker: null }, { cause: 'completion', operation: op.id });
     transitionWork(tx, it, 'complete', { blocker: null }, { operation: op.id, cause });
-  } else if (work === 'cancelled') {
+  } else if (work === 'cancelled' || work === 'not_verified') {
+    // `not_verified` (driver ruling R-K5): a definite verification failure is
+    // the record, never a question; the work ends with its cause.
     transitionWork(tx, item, 'cancelled', { blocker: null }, { operation: op.id, cause });
   } else if (item.status === 'executing') {
     const waiting = transitionWork(tx, item, 'awaiting_decision', { blocker: JSON.stringify({ reason: cause, raised_at: tx.at, decision: null, operation: op.id, ...blockerFacts }) }, { operation: op.id, cause });
@@ -4345,7 +4347,30 @@ export function afterCompletion(tx: Tx, args: { operation: string; candidate: st
   // Never while an execution of its rounds is live: its link may be open,
   // and the lease is released only once ingress is closed (D4 §4.7; m1).
   if (liveExecutionIds(tx.db, op.id).length > 0) return;
-  if (op.orchestration_stage === 'completion') endOperation(tx, op, 'blocked', `deploy_completion_refused:${args.reasons.join(',')}`, { evaluation: args.evaluation });
+  if (op.orchestration_stage !== 'completion') return;
+  // A kubernetes service-mode release whose verification failed definitely
+  // (image_digest_mismatch, identity_differs; driver ruling R-K5): the
+  // request settles not_verified and the work ends; no question is raised,
+  // the previous generation serving (the settle restored it).
+  const definite = definiteVerificationFailure(tx.db, op);
+  if (definite !== null) {
+    endOperation(tx, op, 'not_verified', `deploy_verification_failed:${definite}`);
+    return;
+  }
+  endOperation(tx, op, 'blocked', `deploy_completion_refused:${args.reasons.join(',')}`, { evaluation: args.evaluation });
+}
+
+export const DEFINITE_VERIFICATION_FAILURES = ['image_digest_mismatch', 'identity_differs'] as const;
+
+// The code of a kubernetes service-mode deploy's newest verification when it
+// failed definitely, else null.
+function definiteVerificationFailure(db: Db, op: OpRow): string | null {
+  const f = frozenOf(op);
+  if (op.kind !== 'deploy' || f.adapter !== 'kubernetes' || !f.image) return null;
+  const v = db.prepare('SELECT "outcome", "identity_reads" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op.id) as { outcome: string; identity_reads: string } | undefined;
+  if (!v || v.outcome !== 'failed') return null;
+  const code = (parseJson<{ detail?: { code?: string } | null }[]>(v.identity_reads) ?? []).map((x) => x.detail?.code).find((c) => typeof c === 'string' && (DEFINITE_VERIFICATION_FAILURES as readonly string[]).includes(c));
+  return code ?? null;
 }
 
 // ---- reads (D4 §6.1; N02: stored reads only) --------------------------------------------------------

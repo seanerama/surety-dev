@@ -72,7 +72,11 @@ async function fakeRegistry(t) {
   };
 }
 
-test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operator\'s image recorded by digest, deployed and verified; a release that never becomes ready fails while generation 1 serves; the owner\'s redeploy recorded as its recovery', async (t) => {
+test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operator\'s image recorded by digest, deployed and verified; a release that never becomes ready fails while generation 1 serves; the owner\'s redeploy recorded as its recovery', (t) => serviceJourney(t));
+
+test('M657 (c), driver ruling R-K5: an app answering another identity fails its verification definitely: not_verified, no question raised, generation 1 kept serving and named', (t) => serviceJourney(t, { identityRelease: true }));
+
+async function serviceJourney(t, { identityRelease = false } = {}) {
   // The registry listens before the engine's port is chosen (no collision).
   const registry = await fakeRegistry(t);
   const fx = await scriptedEngine(t, { start: false });
@@ -157,6 +161,27 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   const execution = await tickUntil(engine, project, () => postDeployExecutions(fx.home, ctx.candidate.id)[0], { max: 16, what: 'the round to register its post-deploy check' });
   await completeRound(ctx, execution);
   const [op1] = operationsOf(fx.home, project, 'deploy');
+  if (identityRelease) {
+    // A fresh image of the candidate whose app answers another identity (never deployed: R-K3a deploys it).
+    const other = registry.put('ticket', { 'io.surety.artifact_digest': artifact, 'io.surety.version': 'v1' }, 9);
+    assert.equal((await record(`${REGISTRY_HOST}/ticket@${other}`)).status, 201);
+    setScenario({ version_by_generation: { 1: 'v1', 2: 'v1' }, identity: `sha256:${'8'.repeat(64)}` });
+    const r2 = await requestDeployment(engine, project, ctx.candidate.id, 'alpha');
+    assert.ok([200, 201].includes(r2.status), r2.text);
+    const op2 = await tickUntil(engine, project, () => operationsOf(fx.home, project, 'deploy').find((o) => o.id !== op1.id && withStore(fx.home, (db) => db.prepare('SELECT "orchestration_stage" FROM "operations" WHERE "id" = ?').get(o.id).orchestration_stage) === 'ended'), { max: 24, what: 'the second release ended' });
+    const v = withStore(fx.home, (db) => db.prepare('SELECT "outcome", "identity_reads" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op2.id));
+    assert.equal(v.outcome, 'failed', JSON.stringify(v));
+    assert.ok(JSON.parse(v.identity_reads).some((x) => x.detail?.code === 'identity_differs'), v.identity_reads);
+    const req = withStore(fx.home, (db) => db.prepare('SELECT r."outcome", r."work_item" FROM "deployment_requests" r JOIN "operations" o ON o."authorization" = r."authorization" WHERE o."id" = ?').get(op2.id));
+    assert.equal(req.outcome, 'not_verified');
+    const open = withStore(fx.home, (db) => db.prepare(`SELECT "kind", "subject_id" FROM "decisions" WHERE "status" = 'open' AND ("subject_id" = ? OR "subject_id" = ?)`).all(op2.id, req.work_item));
+    assert.deepEqual(open, [], 'no question about the release');
+    const er2 = (await engine.get(`/v1/projects/${project}/environments/alpha`)).body.environment;
+    t.diagnostic(`identity failure read: ${JSON.stringify({ serving: er2.serving, last_failure: er2.last_failure, next_action: er2.next_action?.action })}`);
+    assert.deepEqual([er2.serving.generation, er2.serving.image_digest], [1, good]);
+    assert.equal(er2.last_failure.code, 'identity_differs');
+    return;
+  }
   const frozen = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "finalizer_inputs" FROM "operations" WHERE "id" = ?').get(op1.id).finalizer_inputs));
   assert.deepEqual(frozen.image, { record: rec.body.image.id, image_ref: `${REGISTRY_HOST}/ticket@${good}`, image_digest: good, artifact_digest: artifact, version: 'v1', identity_source: 'image_label' });
   const verification = withStore(fx.home, (db) => db.prepare('SELECT "outcome", "identity_reads" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op1.id));
@@ -261,4 +286,4 @@ test('M656, M657, M660, M661 on the fake kubectl and a fake registry: an operato
   assert.equal(er.serving, null);
   assert.equal(er.next_action, null);
   assert.deepEqual(er.teardown.removes, []);
-});
+}
