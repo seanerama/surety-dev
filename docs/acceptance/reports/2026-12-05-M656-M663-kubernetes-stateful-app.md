@@ -106,3 +106,18 @@ None filed. No row was found wrong. The failures above are the Builder's.
 - Evidence: /tmp/k8sv2/evidence2.
 
 **M663 on da1fcdde: not run.** At 17:46:33Z its own gate refused it in under a second ("no other disposable cluster is alive"), because the Builder's surety-k3s-k8sb-d9365e was up. It created nothing. I did not retry it.
+
+## R-K5 head 33394666 (2026-12-06; scratch = this branch + 33394666)
+
+**M657** passed 12/12/0 twice, (c) and (d) included. The identity_differs release now raises no blocker decision.
+
+**M663** ran once under its gate, 16:12:10Z–16:23:01Z (653 s): 1/1/0. Before the start there were 0 `surety-k3s-` containers and 10 GiB available.
+- v2: 18 samples, none with zero ready pods; one 0002 row.
+- v3-bad: rollout_timeout in 91 s with v2 serving.
+- Restart: generation 2 openable, observation `degraded`, serving.source `workload_read`; counts unchanged by the reads.
+- (b), the static control on the same cluster, took 167 s: 41 permissions, 9 qualification cases qualified, serving_verified true, relay 200, teardown left only configmap/someone-elses.
+- (c): surety-k3s-k8sv2-bcf1bf, k8sv2-registry-bcf1bf, k8sv2-net-bcf1bf and the three images were removed by exact name. Nothing named k8sv2 is left.
+- The log has no isolation_unqualified or host-qualification message.
+- Evidence: /tmp/k8sv2/evidence4.
+
+I did not rerun the other kernel files on 33394666. Their last counts are da1fcdde's, above.
