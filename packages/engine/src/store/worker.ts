@@ -87,7 +87,7 @@ import {
   storedRecords,
 } from './transitions/records.js';
 import { type CredentialFacts, admitTurn as admitAssistantTurn, admittedTurns, assistantStateBody, authorizeTurnLaunch, claimOf, endTurn, recordTurnUsage, requestTurnCancel, turnDispatched, turnLaunched, turnLimitCheck, turnOf, unendedTurns } from './transitions/assistant.js';
-import { type EngineSettings, engineSettings, setEngineSettings, setServiceHost } from './transitions/settings.js';
+import { type EngineSettings, engineSettings, setEngineSettings, setKubernetesHost, setServiceHost } from './transitions/settings.js';
 import { setCheckLimits } from '../checks/limits.js';
 import { ENGINE_ACTOR, type Actor, type Tx, transact } from './transitions/tx.js';
 import { chainBoundary, resumeWork } from './transitions/work.js';
@@ -168,6 +168,19 @@ import {
   qualificationAttemptRunning,
   runArtifacts,
   qualificationHostFacts,
+  kubernetesPins,
+  kubernetesTarget,
+  kubernetesSettle,
+  kubernetesRestore,
+  recordWorkloadFacts,
+  imageRecordFor,
+  listImageRecords,
+  recordImage,
+  recordClusterRead,
+  recordCredentialBlocked,
+  recordCredentialRegistered,
+  recordCredentialsAtStart,
+  workloadStarted,
 } from './transitions/deploy.js';
 import { logsDue, observationLapsed, observationPlan, observationsDue, recordLogs, recordObservation as recordEnvironmentObservation, refuseLogs, requestLogs } from './transitions/observe.js';
 import { type CheckRow, requiredSet } from './transitions/evidence.js';
@@ -335,6 +348,8 @@ const ok = (body: unknown): CommandResult => ({ status: 200, body });
 // API commands: each is one transition. The api.act record commits in the
 // same transaction as the command (D1 §11.1).
 const COMMANDS: Record<string, (tx: Tx, args: any) => CommandResult> = {
+  // The M7 plan §3n M656: the operator's image of a candidate recorded.
+  'environment.image_record': (tx, a) => recordImage(tx, a),
   'project.pause': (tx, a: { project: string }) => ok(setPaused(tx, { project: a.project, paused: true })),
   'project.resume': (tx, a: { project: string }) => ok(setPaused(tx, { project: a.project, paused: false })),
   'project.policy_submit': (tx, a) => submitPolicy(tx, a),
@@ -442,6 +457,12 @@ const READS: Record<string, (db: Database.Database, args: any) => unknown> = {
   'environment.config_content': (d, a) => currentConfigContent(d, a),
   'environment.relay_target': (d, a) => relayTarget(d, a),
   'deploy.relay_check': (d, a) => relayCheck(d, a),
+  'deploy.kubernetes_target': (d, a) => kubernetesTarget(d, a),
+  'deploy.kubernetes_pins': (d) => kubernetesPins(d),
+  'deploy.kubernetes_settle': (d, a: { operation: string }) => kubernetesSettle(d, a),
+  'deploy.image_record_for': (d, a: { environment: string; candidate: string }) => imageRecordFor(d, a.environment, a.candidate),
+  'environment.images': (d, a) => listImageRecords(d, a),
+  'deploy.link_adapter': (d, a: { environment: string }) => d.prepare('SELECT "adapter" FROM "environments" WHERE "id" = ?').get(a.environment) ?? null,
   'deploy.observations_due': (d, a) => observationsDue(d, a),
   'deploy.observation_plan': (d, a) => observationPlan(d, a),
   'deploy.logs_due': (d, a) => logsDue(d, a),
@@ -840,6 +861,13 @@ const ENGINE_OPS: Record<string, (tx: Tx, args: any) => unknown> = {
   'deploy.attempt': (tx, a) => startDeployAttempt(tx, a, (t, e) => evaluateGate(t, e as never)),
   'deploy.launch_authorize': (tx, a) => launchAuthorize(tx, a),
   'deploy.app_started': (tx, a) => applicationStarted(tx, a),
+  'deploy.workload_started': (tx, a) => workloadStarted(tx, a),
+  'deploy.workload_facts': (tx, a) => recordWorkloadFacts(tx, a),
+  'deploy.kubernetes_restore': (tx, a) => kubernetesRestore(tx, a),
+  'deploy.cluster_read': (tx, a) => recordClusterRead(tx, a),
+  'deploy.credential_blocked': (tx, a) => recordCredentialBlocked(tx, a),
+  'deploy.credentials_at_start': (tx, a) => recordCredentialsAtStart(tx, a),
+  'deploy.credential_registered': (tx, a) => recordCredentialRegistered(tx, a),
   'deploy.launcher_placed': (tx, a) => serviceLauncherPlaced(tx, a),
   'deploy.app_disagreement': (tx, a) => applicationDisagreement(tx, a),
   'deploy.app_exited': (tx, a) => applicationExited(tx, a),
@@ -988,6 +1016,11 @@ const OPS: Record<string, (args: any) => unknown> = {
   read: (a: { name: string; args: unknown }) => {
     const read = READS[a.name];
     if (!read) throw new Error(`unknown read ${a.name}`);
+    // A read the API hands the deploy credentials' states to (as the main
+    // thread read them for it) refreshes what the preview verdict judges a
+    // kubernetes relay by (row M655), before it is served: one source.
+    const credentials = (a.args as { credentials?: unknown } | null | undefined)?.credentials;
+    if (credentials !== undefined) setKubernetesHost({ credentials });
     return read(store(), a.args);
   },
   engine: (a: { name: string; args: unknown }) => {
@@ -1007,6 +1040,9 @@ const OPS: Record<string, (args: any) => unknown> = {
   // Whether a service host runs in this engine now (no store write; row
   // M654): the relay route and the preview verdict read it.
   'deploy.service_host': (a: { present: boolean }) => setServiceHost(a?.present === true),
+  // What the kubernetes adapter can serve a relay with (no store write; row
+  // M655): the preview verdict and the relay route read it.
+  'deploy.kubernetes_host': (a: unknown) => setKubernetesHost(a),
   // The runner self-test's boxes running now, for the resource envelope (no
   // store write; review m6).
   'envelope.self_test_boxes': (a: { boxes: SelfTestBox[] }) => setSelfTestBoxes(Array.isArray(a.boxes) ? a.boxes : []),

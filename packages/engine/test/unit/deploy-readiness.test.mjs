@@ -218,7 +218,8 @@ const read = (db, trees) => readProject(db, { project: 'prj_1', ...(trees ? { tr
 test('the output kinds and the capabilities table: local_service in service mode hosts a Node service, in static mode a static site', () => {
   assert.deepEqual([...OUTPUT_KINDS], ['static_site', 'node_service', 'unknown']);
   assert.deepEqual(modesOf('local_service'), ['service', 'static']);
-  assert.equal(modesOf('kubernetes'), null);
+  assert.deepEqual(modesOf('kubernetes'), ['static', 'service'], 'the kubernetes adapter hosts static sites and (the M7 plan §3n) a Node service from its recorded image');
+  assert.equal(modesOf('container'), null);
   assert.deepEqual(ADAPTER_CAPABILITIES.local_service.outputs, [{ kind: 'node_service', hosted: true }, { kind: 'static_site', hosted: true, downloadable: true }]);
   assert.deepEqual(HOSTING_REQUIRED, { static_site: false, node_service: true, unknown: null });
 });
@@ -908,4 +909,111 @@ test('RECORD-engine item 3: a rapid prototype with its build complete and undepl
   db.prepare(`UPDATE projects SET mode = 'planned'`).run();
   db.prepare('DELETE FROM prototype_iterations').run();
   assert.equal(read(db).now.state, 'build_complete');
+});
+
+// ---- the owner's ruling of 2026-10-29: a location's deploy credential not usable blocks it -------
+
+const { missingCredential } = await import(join(dist, 'deploy', 'credential-state.js'));
+const KUBE_CONTENT = validateConfig({
+  adapter: 'kubernetes',
+  adapter_version: '1',
+  targets: ['alpha'],
+  mode: 'static',
+  location: { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha', cluster: { server: 'https://10.20.30.40:6443', ca_sha256: HEX, id: '1b4e28ba-2fa1-11d2-883f-0016d3cca427' } },
+  kubectl: { path: '/usr/local/bin/kubectl', sha256: HEX },
+  images: { init: `docker.io/library/busybox:1.37@sha256:${HEX}`, runtime: `docker.io/library/node:22-alpine@sha256:${HEX}` },
+  port: 8080,
+  access: { method: 'port_forward', local_port: 18080 },
+});
+
+test('a kubernetes location whose credential is not usable: blocked, naming the credential, its state and the action; the environment read serves the credential; usable again, ready; a configuration whose secret digests changed: blocked until written again', async (t) => {
+  const { db, site } = builtStaticSite(t);
+  nominationEvaluation(db, await readTreeKind(site.dir, site.revision));
+  configure(db, 'alpha', KUBE_CONTENT);
+  // Main's readiness (DECISIONS item 42): a static site is ready only with
+  // the engine's serving check in the effective protected version.
+  effectiveV1(db);
+  db.prepare(`INSERT INTO checks (id, created_at, project, protected_version, key, kind, required, gate_kinds, definition_path, definition_hash, runner_class) VALUES ('chk_s', ?, 'prj_1', 'pv_1', 'surety-static-serving', 'post_deploy_serving', 1, '["alpha_complete"]', 'x', 'h', 'direct')`).run(AT);
+  const readWith = (credentials) => readProject(db, { project: 'prj_1', credentials }).project;
+  // No credential states given (a caller that judges none): ready, as before.
+  assert.equal(read(db).build.deploy_readiness.state, 'ready', JSON.stringify(read(db).build.deploy_readiness));
+  // The main thread holds none of it: missing.
+  const missing = readWith({}).build.deploy_readiness;
+  assert.equal(missing.state, 'blocked');
+  assert.equal(missing.environment, 'alpha');
+  assert.equal(missing.decision, null);
+  assert.equal(missing.credential.state, 'missing');
+  assert.deepEqual(missing.blocker, { what: 'credential_unusable', subject: 'deploy/kube_alpha' });
+  assert.match(missing.reason, /^The environment alpha can host this output \(static site\) with kubernetes in static mode, but a deployment would be refused now: the location's deployment credential deploy\/kube_alpha is missing \(the engine holds no kubeconfig for deploy\/kube_alpha: .*\): Register the kubeconfig: POST \/v1\/setup\/deploy-secrets \{"ref": "deploy\/kube_alpha"/);
+  assert.match(readWith({}).now.reason, /It cannot be deployed to alpha yet: the location's deployment credential deploy\/kube_alpha is missing/);
+  // Expired, as the main thread read it.
+  const expired = { ...missingCredential('deploy/kube_alpha'), state: 'expired', source: 'registered_file', path: '/home/o/kc', reason: 'the token in the kubeconfig deploy/kube_alpha expired at 2026-10-01T00:00:00.000Z', action: 'Create a new token and register the file again: …', expires_at: '2026-10-01T00:00:00.000Z', expires_in_days: -28 };
+  const blocked = readWith({ 'deploy/kube_alpha': expired }).build.deploy_readiness;
+  assert.equal(blocked.state, 'blocked');
+  assert.deepEqual(blocked.credential, expired);
+  const env = readOneEnvironment(db, { project: 'prj_1', environment: 'alpha', credentials: { 'deploy/kube_alpha': expired } }).environment;
+  assert.deepEqual(env.credential, expired);
+  assert.equal(readOneEnvironment(db, { project: 'prj_1', environment: 'alpha', credentials: {} }).environment.credential.state, 'missing');
+  assert.equal(readOneEnvironment(db, { project: 'prj_1', environment: 'alpha' }).environment.credential, null, 'none given: not judged, null');
+  // Usable: ready.
+  const ok = { ...expired, state: 'ok', reason: null, action: null, expires_at: '2027-01-27T00:00:00.000Z', expires_in_days: 90 };
+  assert.equal(readWith({ 'deploy/kube_alpha': ok }).build.deploy_readiness.state, 'ready');
+  // A changed value marks the configuration secrets_changed: blocked until written again.
+  db.prepare(`UPDATE environment_configs SET status = 'secrets_changed' WHERE status = 'current'`).run();
+  const changed = readWith({ 'deploy/kube_alpha': ok }).build.deploy_readiness;
+  assert.equal(changed.state, 'blocked');
+  assert.deepEqual(changed.blocker, { what: 'config_secrets_changed', subject: null });
+  assert.match(changed.reason, /records a secret value other than the one the engine holds now \(secrets_changed\): write it again, POST \/v1\/projects\/prj_1\/environments\/alpha\/config\/resolve-secrets\.$/);
+});
+
+// ---- the M7 plan §3n M656 (c): a service-mode location with no image recorded for the candidate --------
+
+const { recordImage } = await import(join(dist, 'store', 'transitions', 'deploy.js'));
+const KUBE_SERVICE = validateConfig({
+  adapter: 'kubernetes',
+  adapter_version: '1',
+  targets: ['alpha'],
+  mode: 'service',
+  location: { name: 'mini', kubeconfig: 'deploy/kube_alpha', context: 'alpha-ctx', namespace: 'surety-alpha', cluster: { server: 'https://10.20.30.40:6443', ca_sha256: HEX, id: '1b4e28ba-2fa1-11d2-883f-0016d3cca427' } },
+  kubectl: { path: '/usr/local/bin/kubectl', sha256: HEX },
+  registry: { host: 'registry.k8sb.test:5000', url: 'http://127.0.0.1:5000' },
+  secret_refs: [{ env: 'DATABASE_PASSWORD', secret: 'ticket-db', key: 'password' }],
+  port: 8080,
+  access: { method: 'port_forward', local_port: 18080 },
+});
+
+test('M656 (c): a service-mode kubernetes location blocks readiness image_not_recorded, naming the operator\'s step, until the candidate\'s image is recorded', async (t) => {
+  const db = store(t);
+  approve(db, { rep: spec(), map: BROWSER_MAP });
+  specEnvironment(db);
+  completeBuild(db);
+  const app = repoWith(t, { 'package.json': '{"scripts":{"start":"node server.mjs"}}', 'server.mjs': 'export {};\n' });
+  db.prepare(`UPDATE projects SET dev_repo_path = ?`).run(app.dir);
+  candidate(db, 'cand_1', 1, app.revision);
+  nominationEvaluation(db, await readTreeKind(app.dir, app.revision));
+  configure(db, 'alpha', KUBE_SERVICE);
+  effectiveV1(db);
+  db.prepare(`INSERT INTO checks (id, created_at, project, protected_version, key, kind, required, gate_kinds, definition_path, definition_hash, runner_class) VALUES ('chk_b', ?, 'prj_1', 'pv_1', 'behaviour', 'post_deploy_behavior', 1, '["alpha_complete"]', 'x', 'h', 'direct')`).run(AT);
+  const ok = { ...(await import(join(dist, 'deploy', 'credential-state.js'))).missingCredential('deploy/kube_alpha'), state: 'ok', reason: null, action: null };
+  const readWith = () => readProject(db, { project: 'prj_1', credentials: { 'deploy/kube_alpha': ok } }).project.build.deploy_readiness;
+  const blocked = readWith();
+  assert.equal(blocked.state, 'blocked', JSON.stringify(blocked));
+  assert.deepEqual(blocked.blocker, { what: 'image_not_recorded', subject: 'cand_1' });
+  assert.match(blocked.reason, /no image of candidate cand_1 is recorded for alpha \(image_not_recorded\): the operator builds it .*POST \/v1\/projects\/prj_1\/environments\/alpha\/images/);
+  const env = db.prepare(`SELECT id FROM environments WHERE name = 'alpha'`).get().id;
+  const recorded = transact(db, { actor_kind: 'human', actor_id: 'owner', request_id: null }, (tx) =>
+    recordImage(tx, { project: 'prj_1', environment: 'alpha', candidate: 'cand_1', artifact_digest: `sha256:${'a'.repeat(64)}`, image_ref: `registry.k8sb.test:5000/ticket@sha256:${'b'.repeat(64)}`, image_digest: `sha256:${'b'.repeat(64)}`, version: 'v1', built_by: 'operator', published_by: 'operator', identity_source: 'image_label' }),
+  );
+  assert.equal(recorded.status, 201);
+  assert.deepEqual(Object.keys(recorded.body.image).sort(), ['artifact_digest', 'built_by', 'candidate', 'id', 'identity_source', 'image_digest', 'image_ref', 'published_by', 'recorded_at', 'version']);
+  // The same image again: its record (200), never a second row.
+  const again = transact(db, { actor_kind: 'human', actor_id: 'owner', request_id: null }, (tx) =>
+    recordImage(tx, { project: 'prj_1', environment: 'alpha', candidate: 'cand_1', artifact_digest: `sha256:${'a'.repeat(64)}`, image_ref: `registry.k8sb.test:5000/ticket@sha256:${'b'.repeat(64)}`, image_digest: `sha256:${'b'.repeat(64)}`, version: 'v1', built_by: 'operator', published_by: 'operator', identity_source: 'image_label' }),
+  );
+  assert.deepEqual([again.status, again.body.image.id], [200, recorded.body.image.id]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM kubernetes_image_records WHERE environment = ?').get(env).n, 1);
+  assert.equal(readWith().state, 'ready', JSON.stringify(readWith()));
+  // A static-mode location records no image.
+  configure(db, 'alpha', KUBE_CONTENT);
+  assert.throws(() => transact(db, ENGINE_ACTOR, (tx) => recordImage(tx, { project: 'prj_1', environment: 'alpha', candidate: 'cand_1', artifact_digest: 'x', image_ref: 'y', image_digest: 'z', version: null, built_by: 'o', published_by: 'o', identity_source: 'image_label' })), /not a kubernetes location in service mode/);
 });

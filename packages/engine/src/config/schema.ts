@@ -91,6 +91,19 @@ export const ENGINE_FIXED: Record<string, number> = { body_cap: BODY_CAP, upload
 // `not_exercised`, excused.
 export const ENGINE_BOOLEANS: Record<string, boolean> = { ui_bootstrap: false, isolation_probe_exhaustion: false };
 
+// The kubernetes adapter's suggested images (the console slice's settled
+// interface of 2026-10-29, point 3): a digest-pinned image reference the
+// owner sets, or null (the default). The engine never resolves a public tag
+// to a digest on its own (that needs registry egress and a trust decision);
+// with null, the adapter read serves `images: null` and the console asks.
+export const ENGINE_IMAGES: Record<string, null> = { kubernetes_image_init: null, kubernetes_image_runtime: null };
+
+// An image reference pinned by digest (SHAPES.md §2): an optional registry
+// host (with a port), path components, an optional tag, and `@sha256:` with
+// 64 lower-case hex. A reference without the digest is mutable.
+export const IMAGE_REFERENCE = /^(?:[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?\/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}$/;
+export const IMAGE_DIGEST_PART = /@sha256:[0-9a-f]{64}$/;
+
 // The order in which keys are validated and reported. api_port precedes
 // api_authority because the authority is checked against the port.
 export const ENGINE_KEYS = [
@@ -166,6 +179,9 @@ export const ENGINE_KEYS = [
   // default, every field required when present and none defaulted
   // (engine-config.ts).
   'workspace_assistant',
+  // The kubernetes adapter's suggested images (ENGINE_IMAGES).
+  'kubernetes_image_init',
+  'kubernetes_image_runtime',
 ] as const;
 
 // The `workspace_assistant` block's fields (the assistant design §1.2). Every

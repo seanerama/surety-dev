@@ -18,6 +18,7 @@
 // qualification has a qualified `check_runner`. On the kernel lane's
 // scripted boundary registrations stay `queued`.
 
+import { startKubernetesLink } from '../deploy/kubernetes-link.js';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -646,7 +647,32 @@ export class Supervisor implements DomainHolder {
     // The service link (D4 §5.2; J8): an execution bound to a deployment
     // reaches the frozen generation's service through a socket the engine
     // relays, forwarded inside the check's namespace to its target's port.
-    if (a.link && rt.deploy?.services) {
+    // A kubernetes deployment's link relays to its pod through the
+    // adapter's port-forward (deploy/kubernetes-link.ts).
+    const kubeLink = a.link && rt.deploy?.kubernetes ? await rt.read<{ adapter: string } | null>('deploy.link_adapter', { environment: a.link.environment }).catch(() => null) : null;
+    if (a.link && rt.deploy?.kubernetes && kubeLink?.adapter === 'kubernetes') {
+      this.link = await startKubernetesLink(rt, rt.deploy.kubernetes, {
+        execution: a.execution,
+        attempt: a.link.attempt,
+        environment: a.link.environment,
+        generation: a.link.generation,
+        checkDomain: a.domain,
+        limits: {
+          connectTimeoutMs: rt.config.values.service_link_connect_timeout * 1000,
+          tunnelMaxMs: rt.config.values.service_link_tunnel_max_seconds * 1000,
+          tunnelsMax: rt.config.values.service_link_tunnels_max,
+          bufferMaxBytes: rt.config.values.service_link_buffer_max_bytes,
+          logMaxBytes: rt.setting('egress_log_max_bytes'),
+        },
+        onLogBound: () => {
+          if (this.cancelAt === null && this.sandbox?.exitReport == null) {
+            this.cancelAt = performance.now();
+            this.cancelCause = 'egress';
+          }
+          this.fireCancel();
+        },
+      });
+    } else if (a.link && rt.deploy?.services) {
       this.link = await rt.deploy.services.startLink({
         execution: a.execution,
         attempt: a.link.attempt,

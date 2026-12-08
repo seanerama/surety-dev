@@ -13,6 +13,7 @@ import { closeInheritedDescriptors } from './invoke/descriptors.js';
 import { SecretFileRefused, holdSecretFiles, parseRefValue } from './invoke/keys.js';
 import { Refusal } from './refusal.js';
 import { loadSavedCredentials } from './setup/credentials.js';
+import { credentialState, loadSavedDeploySecrets } from './setup/deploy-secrets.js';
 import { parseQualify, sendQualify } from './trust/qualify-command.js';
 import { parseEnv, sendEnv } from './deploy/env-command.js';
 import { designExport, designVerdicts, parseDesignCommand, parseDesignExport, parseDesignVerdicts } from './design/design-command.js';
@@ -324,6 +325,20 @@ try {
 try {
   loadSavedCredentials(home, secretFiles.map(f => f.ref));
   holdSecretFiles(secretFiles, providerCaps, home);
+  // Kubeconfig files the owner registered (setup/deploy-secrets.ts): one
+  // that can no longer be used is held as nothing and said so; the start
+  // goes on (a --secret-file of the same reference wins). The owner's ruling
+  // of 2026-10-29: a deploy credential blocks its location, never the
+  // engine; the line is a log line (no `code`: it is not a startup refusal),
+  // and the start's deploy.credential_blocked events record it.
+  for (const r of loadSavedDeploySecrets(home, secretFiles.map((f) => f.ref))) {
+    if (r.ref === null) {
+      process.stderr.write(`${JSON.stringify({ log: 'warning', at: new Date().toISOString(), what: 'deploy credential', ref: null, state: 'unreadable', reason: r.refused })}\n`);
+      continue;
+    }
+    const c = credentialState(home, r.ref);
+    process.stderr.write(`${JSON.stringify({ log: 'warning', at: new Date().toISOString(), what: 'deploy credential', ref: r.ref, state: c.state, reason: `The registered kubeconfig for ${r.ref} was not loaded: ${r.refused}.`, what_to_do: c.action })}\n`);
+  }
 } catch (err) {
   if (err instanceof Refusal) { process.stderr.write(`${JSON.stringify(err.body())}\n`); process.exit(EXIT.config); }
   if (!(err instanceof SecretFileRefused)) throw err;

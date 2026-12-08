@@ -16,6 +16,7 @@ import {
   DECISION_KINDS_WITHOUT_TARGET,
   ENGINE_BOOLEANS,
   ENGINE_FIXED,
+  ENGINE_IMAGES,
   ENGINE_KEYS,
   ASSISTANT_FIELDS,
   ASSISTANT_NUMBERS,
@@ -29,9 +30,11 @@ import { projectOptionSpecs } from '../config/project-policy.js';
 import { DEFAULT_MIGRATIONS_DIR } from '../paths.js';
 import { migrate } from '../store/migrate.js';
 import { FRESHNESS, NOW_STATES, PROVENANCE } from '../store/projections.js';
-import { PREVIEW_REASONS, PREVIEW_STATES } from '../store/transitions/deploy.js';
+import { PREVIEW_REASONS, PREVIEW_STATES, TEARDOWN_REMOVED_KINDS, TEARDOWN_SURVIVOR_KINDS, VERIFICATION_IDENTITY_RESULTS } from '../store/transitions/deploy.js';
 import { OBSERVED_CONDITIONS } from '../store/transitions/environments.js';
 import { EVENT_OWNERS, EVENT_TYPES } from '../store/transitions/event-types.js';
+import { FAILURE_CODES } from '../deploy/adapters/kubernetes.js';
+import { CREDENTIAL_STATES } from '../deploy/credential-state.js';
 import { LIFECYCLES } from '../store/transitions/lifecycle.js';
 import { KINDS, MANIFEST_KEYS } from '../store/transitions/queue.js';
 import { ROLE_OF } from '../store/transitions/runs.js';
@@ -277,6 +280,9 @@ const COLUMN_ENUMS: Record<string, string> = {
   'prototype_clock_exclusions.reason': 'ClockExclusionReason',
   'delegated_actions.kind': 'DelegatedActionKind',
   'delegated_actions.authorized_by_kind': 'DelegationAuthorityKind',
+  // The kubernetes service mode's image records (migration 0055; the M7
+  // plan §3n M656): how an image was tied to its candidate.
+  'kubernetes_image_records.identity_source': 'ImageIdentitySource',
 };
 
 const pascal = (text: string): string =>
@@ -304,6 +310,19 @@ const CODE_ENUMS: Record<string, readonly string[]> = {
   // Row M654 (DECISIONS item 73): the preview verdict's state and reason.
   PreviewState: PREVIEW_STATES,
   PreviewReason: PREVIEW_REASONS,
+  // The kubernetes adapter (the M7 plan §3c, §3n; COMPARISON §2): the
+  // failure class a cluster read records (environments.cluster_read
+  // failure.code, the refusal codes of its calls) and a deploy credential's
+  // state (the environment read's credential.state).
+  ClusterFailure: FAILURE_CODES,
+  CredentialState: CREDENTIAL_STATES,
+  // Driver ruling R-K2: the kinds a kubernetes environment read's
+  // `teardown` names (what it removes, what survives it).
+  TeardownRemovedKind: TEARDOWN_REMOVED_KINDS,
+  TeardownSurvivorKind: TEARDOWN_SURVIVOR_KINDS,
+  // Driver ruling R-K4: the identity result a kubernetes environment read's
+  // `verification` names.
+  VerificationIdentityResult: VERIFICATION_IDENTITY_RESULTS,
 };
 
 // ---- the document ---------------------------------------------------------------------------
@@ -315,6 +334,7 @@ function configSection(): ContractDocument['config'] {
     if (number) engine[key] = { default: number.default, min: number.min, max: number.max, integer: number.integer, ...(ENGINE_AT_LEAST[key] ? { at_least: ENGINE_AT_LEAST[key] } : {}) };
     else if (ENGINE_FIXED[key] !== undefined) engine[key] = { default: ENGINE_FIXED[key], fixed: true };
     else if (ENGINE_BOOLEANS[key] !== undefined) engine[key] = { default: ENGINE_BOOLEANS[key], type: 'boolean' };
+    else if (key in ENGINE_IMAGES) engine[key] = { default: null, type: 'image_reference', rule: 'pinned by digest: <image>@sha256:<64 hex>; null: none suggested' };
     else if (key === 'classifier_authority') engine[key] = { default: { mode: 'recommend' }, modes: ['recommend', 'authoritative'], version: 'integer, required by authoritative' };
     else if (key === 'workspace_assistant') {
       engine[key] = {

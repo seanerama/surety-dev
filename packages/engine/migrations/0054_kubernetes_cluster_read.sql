@@ -1,0 +1,15 @@
+-- The kubernetes adapter (the owner's objective of 2026-10-29; SHAPES.md
+-- (kubernetes) §§3, 4): what the engine last read of an environment's
+-- cluster, for the environment read (stored reads only, N02).
+--
+--   cluster_read  JSON, written by the adapter's own reads (deploy/adapters/
+--                 kubernetes.ts, through deploy.cluster_read):
+--                 { at, status: { phase, observed_generation,
+--                   updated_replicas, available_replicas, conditions: [{type,
+--                   status, reason, message}], pod: { phase, images: [{name,
+--                   digest}] } | null } | null,
+--                   failure: { code, reason, at, operation? } | null }
+--                 `code` one of SHAPES.md §4's classes; NULL for an
+--                 environment no kubernetes read has touched (and for every
+--                 local_service environment).
+ALTER TABLE environments ADD COLUMN cluster_read TEXT;

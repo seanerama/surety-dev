@@ -42,6 +42,7 @@ import type { DeclaredServing } from './serving-install.js';
 import type { GapAuthoring } from '../store/transitions/alpha-gap.js';
 import type { ReviewWait } from '../store/transitions/alpha-review.js';
 import { isPlainRelative, modeOf, servingSpec, staticSpec } from './static-site.js';
+import type { CredentialState } from './credential-state.js';
 
 type Db = Database;
 
@@ -132,6 +133,9 @@ export interface DeployReadiness {
   // When the `alpha_deploy` policy can start the deployment (projections.ts
   // deployFacts; deploy.ts policyAutomatic), in every state.
   automatic?: unknown;
+  // `blocked` by the location's deploy credential only: its state, reason
+  // and action (deploy/credential-state.ts).
+  credential?: CredentialState;
 }
 
 // What `ready` means: `request_deployment`, a deployment can be requested
@@ -171,6 +175,7 @@ export interface AdmissionBlock {
   blocker: Blocker;
   authoring?: ReadinessAuthoring;
   review?: ReviewWait;
+  credential?: CredentialState;
 }
 
 // The Verifier's authoring of a missing required check as the readiness
@@ -197,8 +202,13 @@ export interface ReadinessAuthoring extends GapAuthoring {
 // (`subject` null for these two); or (DECISIONS item 44) a deployment
 // request refused for the tier's Reviewer sign-off alone while the
 // engine's review of the candidate is queued, under way or waiting for its
-// owner (`subject` `SIGNOFF_MISSING`).
-export const BLOCKERS = ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending'] as const;
+// owner (`subject` `SIGNOFF_MISSING`); or (the owner's ruling of
+// 2026-10-29, the kubernetes adapter) a kubernetes location's deploy
+// credential not usable (`subject` its reference) or its configuration
+// `secrets_changed` (`subject` null); or (the M7 plan §3n M656) a
+// service-mode location with no image recorded for the candidate
+// (`subject` the candidate).
+export const BLOCKERS = ['required_check_missing', 'serving_check_pending', 'checks_running', 'checks_unread', 'signoff_pending', 'credential_unusable', 'config_secrets_changed', 'image_not_recorded'] as const;
 export type BlockerKind = (typeof BLOCKERS)[number];
 export interface Blocker {
   what: BlockerKind;
@@ -864,6 +874,7 @@ export function readinessOf(
             ...(b.authoring ? { authoring: b.authoring } : {}),
             ...(b.review ? { review: b.review } : {}),
             ...basis,
+            ...(b.credential ? { credential: b.credential } : {}),
           },
           sentence: ` It cannot be deployed to ${env.name} yet: ${b.clause}.`,
         };

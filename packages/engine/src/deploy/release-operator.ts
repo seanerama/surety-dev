@@ -24,6 +24,8 @@ import { cgroupInode, readPopulated } from '../boundary/cgroup.js';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { LocalService, showUnits } from './adapters/local-service.js';
+import { KubernetesAdapter } from './adapters/kubernetes.js';
+import { kubernetesStart } from './kubernetes-objects.js';
 import { ServiceHost } from './service-host.js';
 import { serviceEnvironment } from './service-profile.js';
 import { wholeLinesWithin } from './withhold.js';
@@ -43,7 +45,8 @@ import {
 } from './adapter.js';
 import { type ManifestEntry, rehash, sweepArtifacts } from './artifact.js';
 import { heldDigests, secretDigestKey } from './config.js';
-import { judgeReconcile } from './reconcile.js';
+import { credentialStates } from '../setup/deploy-secrets.js';
+import { judgeKubernetesReconcile, judgeReconcile } from './reconcile.js';
 import { staticServer } from './static-site.js';
 import { Observer } from './observe.js';
 
@@ -77,6 +80,11 @@ export class ReleaseOperator {
   // at start when this engine deploys to real units.
   services: ServiceHost | null = null;
 
+  // The kubernetes adapter (adapters/kubernetes.ts), built at every start:
+  // inert until a kubernetes environment calls it (it starts no process of
+  // its own), and the owner of that environment's relays and links.
+  kubernetes: KubernetesAdapter | null = null;
+
   // The observation job's own loop (D4 §6.2; deploy/observe.ts), never
   // awaited by the tick.
   readonly observer: Observer;
@@ -96,6 +104,21 @@ export class ReleaseOperator {
     return { effectMs: v.adapter_effect_deadline! * 1000, readMs: v.adapter_read_deadline! * 1000, outputBytes: v.adapter_output_max_bytes! };
   }
 
+  // Every current configuration whose held values no longer give its
+  // digests marked `secrets_changed` (RV5): at start, and when a deploy
+  // credential is registered again (a changed kubeconfig is a changed
+  // configuration, said at once rather than at the next start).
+  async markChangedSecrets(): Promise<string[]> {
+    const configs = await this.rt.read<{ config: string; refs: string[]; digests: { ref: string; digest: string }[] }[]>('deploy.configs_with_secrets');
+    const changed = configs.map((c) => {
+      const now = heldDigests(this.rt.home, c.refs);
+      return { config: c.config, changed: c.digests.filter((d) => now[d.ref] !== d.digest).map((d) => d.ref) };
+    });
+    if (!changed.some((c) => c.changed.length > 0)) return [];
+    const r = await this.rt.engine<{ changed: string[] }>('deploy.secrets_changed', { configs: changed });
+    return r?.changed ?? [];
+  }
+
   // At start: the HMAC key made if it is not there, and every current
   // configuration whose held values no longer give its digests marked
   // `secrets_changed` (RV5).
@@ -112,6 +135,8 @@ export class ReleaseOperator {
     // A relay lives in the engine that opened it: every one recorded open by
     // an earlier incarnation is recorded closed (D4 §5.2).
     await this.rt.engine('deploy.relays_reset', {});
+    this.kubernetes = new KubernetesAdapter(this.rt);
+    setProductionAdapter(this.kubernetes);
     // An adapter qualification an earlier incarnation left running ended
     // `interrupted` (D4 §2.6; deploy/qualify.ts); its environment is left.
     // Its sealed fixture copies are rehashed first (the slice-29 review,
@@ -123,12 +148,24 @@ export class ReleaseOperator {
     // A design preview's operations an earlier incarnation left under way,
     // ended and their environment's lease released (the slice-40 review's B2).
     await this.rt.engine('design.preview_interrupt', { incarnation: this.rt.incarnation });
-    const configs = await this.rt.read<{ config: string; refs: string[]; digests: { ref: string; digest: string }[] }[]>('deploy.configs_with_secrets');
-    const changed = configs.map((c) => {
-      const now = heldDigests(this.rt.home, c.refs);
-      return { config: c.config, changed: c.digests.filter((d) => now[d.ref] !== d.digest).map((d) => d.ref) };
+    await this.markChangedSecrets();
+    // A location whose deploy credential is not usable is recorded blocked,
+    // with its action, and the start goes on (the owner's ruling of
+    // 2026-10-29: never stop the whole engine, never silently).
+    await this.rt.engine('deploy.credentials_at_start', { states: credentialStates(this.rt.home) }).catch((err) => log('deploy credentials', err));
+    // What the kubernetes adapter can serve a relay with, in the store
+    // worker's memory before the API serves (row M655): the adapter present,
+    // the deploy credentials' states, and every pinned kubectl the store's
+    // kubernetes configurations name, checked on this host now. From here
+    // the adapter reports each change itself (adapters/kubernetes.ts).
+    const kubernetes = this.kubernetes;
+    kubernetes.reporter = (facts) => this.rt.store.call('deploy.kubernetes_host', facts);
+    const pins = await this.rt.read<{ path: string; sha256: string }[]>('deploy.kubernetes_pins').catch((err) => {
+      log('kubernetes host', err);
+      return [] as { path: string; sha256: string }[];
     });
-    if (changed.some((c) => c.changed.length > 0)) await this.rt.engine('deploy.secrets_changed', { configs: changed });
+    for (const p of pins) kubernetes.pinned(p);
+    kubernetes.reportHost();
     // The launch socket, once recovery has closed every earlier launch (D4
     // §9.2: before the engine accepts any launch request), and the real
     // adapter that creates the units its launchers connect from.
@@ -149,6 +186,8 @@ export class ReleaseOperator {
 
   stop(): void {
     this.services?.stop();
+    // Every relay's and link's port-forward ended through its handle.
+    void this.kubernetes?.stop().catch((err) => log('kubernetes stop', err));
   }
 
   // The observer stopped and its reads awaited (the driver's ruling on the
@@ -354,7 +393,11 @@ export class ReleaseOperator {
     const scripted = seamDeployAdmission(f.environment);
     let admission: 'granted' | 'held';
     let hold: AdmissionHold | null = null;
-    if (scripted !== null && scripted !== undefined) {
+    if (f.adapter === 'kubernetes') {
+      // A kubernetes workload runs in the cluster: no service domain of this
+      // host is admitted for it (SHAPES.md (kubernetes) §3).
+      admission = 'granted';
+    } else if (scripted !== null && scripted !== undefined) {
       admission = scripted;
       if (admission !== 'granted') hold = { code: 'resource_envelope', reason: "the service's admission is not granted (SEAM.md §247)", subject: { limit: 'scripted_admission' } };
     } else if (this.real) {
@@ -486,6 +529,7 @@ export class ReleaseOperator {
     if (d.kind === 'teardown') {
       // A teardown closes the environment's relay before its effect (D4 §5.2).
       await this.services?.closeRelays({ environment: d.frozen.environment }, 'teardown');
+      await this.kubernetes?.closeRelays({ environment: d.frozen.environment }, 'teardown');
       const jobs = await this.pendingJobs(d);
       if (jobs !== null) {
         await this.rt.engine('deploy.receipt', { attempt, receipt: { result: 'uncertain', steps: [{ at: nowIso(), step: 'jobs', detail: jobs }] }, bound: 'pending_job' });
@@ -581,6 +625,27 @@ export class ReleaseOperator {
         ),
       this.bounds(),
     );
+    if (f.adapter === 'kubernetes') {
+      // The workload read running by this reconcile (its Deployment
+      // available and its pod's identity read): its instance recorded once,
+      // before the outcome is taken (adapters/kubernetes.ts).
+      const ok = 'ok' in result ? (result.ok as Reconciliation) : null;
+      const read = ok?.identity?.find((r) => r && typeof r.instance === 'object' && r.instance !== null);
+      if (d.kind === 'deploy' && a.app_instance === null && read && read.match === 'match' && typeof read.instance === 'object') {
+        await this.rt.engine('deploy.workload_started', { attempt: a.id, app: { ...read.instance, exe: 'node', exe_sha256: null, argv: f.static ? kubernetesStart(f.static.root, f.static.entry) : [] } });
+      }
+      const k = judgeKubernetesReconcile(result as { ok: Reconciliation } | { failure: never }, {
+        kind: d.kind,
+        digest: f.artifact_digest,
+        create_units: a.intent?.create_units ?? [],
+        prior: a.intent?.prior ?? [],
+        stop_units: a.intent?.resources ?? [],
+        recorded: d.recorded_units,
+        cleanup: a.intent?.cleanup ?? [],
+        keep_prior: Boolean(f.image),
+      });
+      return { outcome: k.outcome, read: k.read };
+    }
     const judged = judgeReconcile(result as { ok: Reconciliation } | { failure: never }, {
       kind: d.kind,
       prefix: f.prefix,
@@ -612,6 +677,12 @@ export class ReleaseOperator {
       // the review's m1).
       const live = await this.rt.read<{ count: number }>('deploy.live_executions', { operation: d.id });
       if (live.count > 0) return false;
+      // A kubernetes service-mode deploy (M657 (c), M659 (a)): once its
+      // round is decided, the prior generation is deleted only after a
+      // `verified`; on any other outcome the new generation's objects are
+      // deleted and the prior one is recorded serving again. Idempotent: a
+      // delete of an object already gone is `absent`.
+      if (!(await this.settleKubernetes(d))) return false;
       await pausePoint('deploy.before_completion');
       const candidate = d.frozen.candidate!;
       const facts = await gateFacts(this.rt, d.project, candidate);
@@ -621,6 +692,23 @@ export class ReleaseOperator {
     let more = false;
     for (const r of open) more = (await this.driveRound(d, r.id)) || more;
     return more;
+  }
+
+  // A kubernetes service-mode deploy's settle once its round is decided
+  // (M657 (c), M659 (a)): after a `verified` the prior generation's objects
+  // are deleted by UID; after any other outcome the new generation's are,
+  // and the prior generation is recorded serving again. Run when the round
+  // is decided and again before completion (idempotent: an object already
+  // gone is `absent`). false: not settled yet.
+  private async settleKubernetes(d: DeployDetail): Promise<boolean> {
+    if (d.frozen.adapter !== 'kubernetes' || !d.frozen.image || !this.kubernetes) return true;
+    const due = await this.rt.read<{ outcome: string; environment: string; retire: string[]; remove: string[] } | null>('deploy.kubernetes_settle', { operation: d.id });
+    if (due === null) return true;
+    const units = due.outcome === 'verified' ? due.retire : due.remove;
+    const done = await this.kubernetes.removeOwned(due.environment, units);
+    if (!done) return false;
+    if (due.outcome !== 'verified') await this.rt.engine('deploy.kubernetes_restore', { operation: d.id });
+    return true;
   }
 
   // One step of one open round. true: it can go further now.
@@ -649,6 +737,7 @@ export class ReleaseOperator {
     const step = await this.rt.engine<{ state: string; step?: string }>('deploy.round_step', { round: rd.id, incarnation: this.rt.incarnation });
     if (step.state === 'superseded') return true;
     if (step.state === 'decided') {
+      await this.settleKubernetes(d);
       await recorded();
       return false;
     }
@@ -679,6 +768,7 @@ export class ReleaseOperator {
     }
     const r = rd.executions.length > 0 ? await read() : { reads: null, failure: null };
     await finalize(r);
+    await this.settleKubernetes(d);
     return false;
   }
 }

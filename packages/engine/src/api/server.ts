@@ -26,12 +26,13 @@ import { prepareBootstrap, preparePolicy, prepareRebind } from '../projects/comm
 import { withIdeaText } from '../projects/idea-text.js';
 import { defaultProjectsDirectory, defaultProjectsDirectoryExists, prepareNewProject } from '../setup/projects.js';
 import { credentialStatus, registerCredential } from '../setup/credentials.js';
+import { credentialEvent, credentialState, credentialStates, deploySecretStatus, registerDeploySecret } from '../setup/deploy-secrets.js';
 import { policyDefaults } from '../setup/policy-defaults.js';
 import { resolveInstallation } from '../trust/fixture.js';
 import { join } from 'node:path';
 import { treesForRead } from '../deploy/compatibility-eval.js';
 import type { TreeAnswer } from '../deploy/output-kind.js';
-import { prepareConfig, prepareDeployment, prepareRelayClose, prepareRelayOpen, prepareResolveSecrets, settleDeployment, settleRelayOpen } from '../deploy/commands.js';
+import { connectionCheck, prepareConfig, prepareImageRecord, readImageRecords, prepareDeployment, prepareRelayClose, prepareRelayOpen, prepareResolveSecrets, settleDeployment, settleRelayOpen } from '../deploy/commands.js';
 import { homePaths } from '../paths.js';
 import { adapterRead } from '../deploy/adapter-read.js';
 import { withDeclaredLanguage } from '../deploy/host-runtimes.js';
@@ -307,6 +308,34 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
     if (s.length === 3 && s[1] === 'setup' && s[2] === 'credentials' && post) {
       return { kind: 'local', handler: async b => ({ status: 200, body: registerCredential(state.home, b) }) };
     }
+    // The owner's ruling of 2026-10-29: a kubeconfig is registered by its
+    // protected file's path and encoded by the engine itself
+    // (setup/deploy-secrets.ts); its content is never sent or answered.
+    if (s.length === 3 && s[1] === 'setup' && s[2] === 'deploy-secrets' && post) {
+      return {
+        kind: 'local',
+        handler: async (b) => {
+          const body = registerDeploySecret(state.home, b);
+          const ref = (body.secret as { ref: string; path: string; format: string; contexts: string[] | null }) ?? null;
+          // Recorded (never a value), and every configuration whose recorded
+          // digest the new value no longer gives marked secrets_changed now
+          // (deploy/release-operator.ts markChangedSecrets); neither failing
+          // undoes the registration, each is logged.
+          if (ref !== null && state.store) {
+            await store()
+              .call('engine', { name: 'deploy.credential_registered', args: { ...credentialEvent(credentialState(state.home, ref.ref)), format: ref.format, contexts: ref.contexts } })
+              .catch((err: unknown) => log('deploy credential', err, { ref: ref.ref }));
+            await state.runtime?.deploy?.markChangedSecrets().catch((err: unknown) => log('deploy credential', err, { ref: ref.ref }));
+            // The preview verdict judges a kubernetes relay by it (row M655).
+            state.runtime?.deploy?.kubernetes?.reportCredentials();
+          }
+          return { status: 200, body };
+        },
+      };
+    }
+    if (s.length === 3 && s[1] === 'setup' && s[2] === 'deploy-secrets' && get) {
+      return { kind: 'direct', handler: async () => ({ status: 200, body: deploySecretStatus(state.home) }) };
+    }
     if (s.length === 3 && s[1] === 'projects' && s[2] === 'new' && post) {
       return { kind: 'prepared', name: 'project.create', prepare: b => prepareNewProject(runtime(), b) };
     }
@@ -362,10 +391,11 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         kind: 'prepared',
         name: 'adapter.qualify_answer',
         prepare: async (b) => {
-          onlyFields(b ?? {}, []);
+          // The kubernetes adapter's run names its location (SHAPES.md (kubernetes) §1).
+          const body = onlyFields(b ?? {}, adapter === 'kubernetes' ? ['location', 'kubectl', 'images', 'node_selector', 'resources'] : []);
           const qualifier = runtime().qualifier;
           if (!qualifier) throw new Refusal(503, 'engine_starting', 'The adapter qualification is not available yet.', 'Wait for startup to finish.', { step: state.step });
-          return { run: await qualifier.run(adapter) };
+          return { run: await qualifier.run(adapter, body) };
         },
       };
     }
@@ -383,7 +413,7 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
       return { kind: 'prepared', name: 'project.create', prepare: (b) => prepareBootstrap(runtime(), b) };
     }
     if (s.length === 2 && s[1] === 'projects' && get) {
-      return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'projects.list', args: { trees: await readTrees(null) } }) }) };
+      return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'projects.list', args: { trees: await readTrees(null), credentials: credentialStates(state.home) } }) }) };
     }
     if (s.length === 2 && s[1] === 'events' && method === 'GET') {
       return {
@@ -404,7 +434,7 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         kind: 'direct',
         handler: async () => ({
           status: 200,
-          body: await withIdeaText(await store().call('read', { name: 'project.read', args: { project, trees: await readTrees(project) } }), () => store().call<{ repo: string } | null>('read', { name: 'project.repo', args: { project } })),
+          body: await withIdeaText(await store().call('read', { name: 'project.read', args: { project, trees: await readTrees(project), credentials: credentialStates(state.home) } }), () => store().call<{ repo: string } | null>('read', { name: 'project.repo', args: { project } })),
         }),
       };
     }
@@ -472,7 +502,7 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
       if (rest.length === 2 && rest[0] === 'environments' && get) {
         const environment = decodeSegment(rest[1]!);
         if (environment === null) return null;
-        return { kind: 'direct', handler: async () => ({ status: 200, body: withDeclaredLanguage(await store().call('read', { name: 'environment.read', args: { project, environment, trees: await readTrees(project) } })) }) };
+        return { kind: 'direct', handler: async () => ({ status: 200, body: withDeclaredLanguage(await store().call('read', { name: 'environment.read', args: { project, environment, trees: await readTrees(project), credentials: credentialStates(state.home) } })) }) };
       }
       if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'config' && method === 'PUT') {
         const environment = decodeSegment(rest[1]!);
@@ -483,6 +513,23 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
         const environment = decodeSegment(rest[1]!);
         if (environment === null) return null;
         return { kind: 'prepared', name: 'environment.configure', prepare: async (b) => prepareResolveSecrets(runtime(), project, environment, b) };
+      }
+      // The M7 plan §3n M656: the operator's images of the candidates, by digest.
+      if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'images' && post) {
+        const environment = decodeSegment(rest[1]!);
+        if (environment === null) return null;
+        return { kind: 'prepared', name: 'environment.image_record', prepare: async (b) => prepareImageRecord(runtime(), project, environment, b) };
+      }
+      if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'images' && get) {
+        const environment = decodeSegment(rest[1]!);
+        if (environment === null) return null;
+        return { kind: 'direct', handler: async () => ({ status: 200, body: await readImageRecords(runtime(), project, environment) }) };
+      }
+      // SHAPES.md (kubernetes) §4: the connection and permission check, a read.
+      if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'connection-check' && post) {
+        const environment = decodeSegment(rest[1]!);
+        if (environment === null) return null;
+        return { kind: 'direct', handler: async (r) => ({ status: 200, body: await connectionCheck(runtime(), project, environment, await body(r)) }) };
       }
       // D4 §5.2, A.8 (Q7; SEAM.md §317): the operator relay.
       if (rest.length === 3 && rest[0] === 'environments' && rest[2] === 'relay' && (post || method === 'DELETE')) {
@@ -962,12 +1009,12 @@ export function createApiServer(state: EngineState, opts: ApiOptions): http.Serv
       // Rapid prototype, slice E1 (R7, R9): the iterations, one iteration's
       // usage, limits and Alpha, and its receipt as a download. Reads.
       if (rest.length === 1 && rest[0] === 'iterations' && get) {
-        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iterations.list', args: { project } }) }) };
+        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iterations.list', args: { project, credentials: credentialStates(state.home) } }) }) };
       }
       if (rest.length === 2 && rest[0] === 'iterations' && get) {
         const iteration = decodeSegment(rest[1]!);
         if (iteration === null) return null;
-        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iteration.read', args: { project, iteration } }) }) };
+        return { kind: 'direct', handler: async () => ({ status: 200, body: await store().call('read', { name: 'iteration.read', args: { project, iteration, credentials: credentialStates(state.home) } }) }) };
       }
       // Slice E2 (R4, R8): Stop and Discard of an iteration, each two steps
       // through its confirmation; the running engine's facts about each of

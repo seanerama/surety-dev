@@ -458,6 +458,10 @@
       "ended",
       "unknown"
     ],
+    "ImageIdentitySource": [
+      "image_label",
+      "runtime_identity"
+    ],
     "LeaseKind": [
       "run",
       "integration",
@@ -1031,6 +1035,9 @@
       "deploy.journal_ambiguous",
       "deploy.journal_finalized",
       "deploy.capability_refused",
+      "deploy.credential_registered",
+      "deploy.credential_blocked",
+      "deploy.image_recorded",
       "deploy.launch_authorized",
       "deploy.round_registered",
       "deploy.round_superseded",
@@ -1194,6 +1201,43 @@
       "no_running_service",
       "redaction_unavailable",
       "relay_unavailable"
+    ],
+    "ClusterFailure": [
+      "cluster_unreachable",
+      "location_mismatch",
+      "forbidden",
+      "image_pull_failed",
+      "rollout_timeout",
+      "port_forward_failed",
+      "context_not_found",
+      "kubectl_version_skew",
+      "credential_missing",
+      "credential_unreadable",
+      "credential_expired",
+      "credential_rejected"
+    ],
+    "CredentialState": [
+      "ok",
+      "missing",
+      "unreadable",
+      "expired",
+      "rejected"
+    ],
+    "TeardownRemovedKind": [
+      "Deployment",
+      "Service",
+      "ConfigMap"
+    ],
+    "TeardownSurvivorKind": [
+      "Secret",
+      "StatefulSet",
+      "PersistentVolumeClaim",
+      "Namespace"
+    ],
+    "VerificationIdentityResult": [
+      "match",
+      "differs",
+      "unread"
     ]
   },
   "tables": {
@@ -2656,6 +2700,9 @@
         },
         "restore": {
           "required": false
+        },
+        "recovery": {
+          "required": false
         }
       }
     },
@@ -3580,6 +3627,9 @@
         },
         "origin": {
           "required": false
+        },
+        "cluster_read": {
+          "required": false
         }
       }
     },
@@ -4245,6 +4295,53 @@
         }
       }
     },
+    "kubernetes_image_records": {
+      "fields": {
+        "id": {
+          "required": true
+        },
+        "created_at": {
+          "required": true
+        },
+        "project": {
+          "required": true,
+          "references": "projects"
+        },
+        "environment": {
+          "required": true,
+          "references": "environments"
+        },
+        "candidate": {
+          "required": true,
+          "references": "candidates"
+        },
+        "artifact_digest": {
+          "required": true
+        },
+        "image_ref": {
+          "required": true
+        },
+        "image_digest": {
+          "required": true
+        },
+        "version": {
+          "required": false
+        },
+        "built_by": {
+          "required": true
+        },
+        "published_by": {
+          "required": true
+        },
+        "identity_source": {
+          "required": true,
+          "enum": "ImageIdentitySource"
+        },
+        "recorded_at": {
+          "required": true
+        }
+      }
+    },
     "leases": {
       "fields": {
         "id": {
@@ -4626,6 +4723,9 @@
           "required": false
         },
         "app_disagreement": {
+          "required": false
+        },
+        "workload_facts": {
           "required": false
         }
       }
@@ -8251,6 +8351,15 @@
     "deploy.capability_refused": {
       "owner": "store/transitions/deploy.ts"
     },
+    "deploy.credential_registered": {
+      "owner": "store/transitions/deploy.ts"
+    },
+    "deploy.credential_blocked": {
+      "owner": "store/transitions/deploy.ts"
+    },
+    "deploy.image_recorded": {
+      "owner": "store/transitions/deploy.ts"
+    },
     "deploy.launch_authorized": {
       "owner": "store/transitions/deploy.ts"
     },
@@ -9019,6 +9128,16 @@
         },
         "recommended_is": "the owner's explicit initial configuration (2026-10-27), written into config.json by the owner; allowances, not expected consumption; never applied by the engine",
         "limit_is": "an admission limit and an in-flight stop, not a hard maximum: within one turn the overshoot is bounded by the turn deadline (D2 §4.2)"
+      },
+      "kubernetes_image_init": {
+        "default": null,
+        "type": "image_reference",
+        "rule": "pinned by digest: <image>@sha256:<64 hex>; null: none suggested"
+      },
+      "kubernetes_image_runtime": {
+        "default": null,
+        "type": "image_reference",
+        "rule": "pinned by digest: <image>@sha256:<64 hex>; null: none suggested"
       }
     },
     "project": {

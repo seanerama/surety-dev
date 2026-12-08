@@ -12,7 +12,7 @@ import { unaccountedUnits } from '../../deploy/reconcile.js';
 import { Refusal } from '../../refusal.js';
 import { notFound, parseJson } from './common.js';
 import { type DecisionRow, invalidateDecision, raiseDecision } from './decisions.js';
-import { attemptSupervision, environmentByName, runningService, expectationOf, getEnv, recordedCgroups, recordedUnits, requestTeardown, unitName } from './deploy.js';
+import { attemptSupervision, environmentByName, runningService, expectationOf, generationUnit, getEnv, recordedCgroups, recordedUnits, requestTeardown } from './deploy.js';
 import { projectPolicy } from './settings.js';
 import type { CommandResult } from './control.js';
 import type { Tx } from './tx.js';
@@ -74,7 +74,7 @@ export function expectedService(db: Db, environment: string, anyGeneration = fal
     frozen,
     expected: {
       target: frozen.target_set?.[0] ?? 'app',
-      unit: unitName(env.prefix, generation),
+      unit: generationUnit(env, generation),
       generation,
       invocation: d?.invocation_id ?? null,
       instance: app ? { pid: app.pid, start_time: app.start_time } : null,

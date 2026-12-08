@@ -1,0 +1,92 @@
+# The ticket service's database (a FIXTURE): made by the operator with the
+# sandbox's ADMIN kubeconfig, never by Surety, and never labelled
+# app.kubernetes.io/managed-by=surety. Its data outlives every application
+# release: a PersistentVolumeClaim of the cluster's local-path class. The
+# password is generated per run and written only here (the applied copy is
+# in the test's own TMPDIR) and in the Secret.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ticket-db
+  namespace: __NAMESPACE__
+  labels:
+    app: ticket-db
+    fixture: k8sb-ticket
+type: Opaque
+stringData:
+  password: "__PASSWORD__"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ticket-db
+  namespace: __NAMESPACE__
+  labels:
+    app: ticket-db
+    fixture: k8sb-ticket
+spec:
+  selector:
+    app: ticket-db
+  ports:
+    - name: pg
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ticket-db
+  namespace: __NAMESPACE__
+  labels:
+    app: ticket-db
+    fixture: k8sb-ticket
+spec:
+  serviceName: ticket-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ticket-db
+  template:
+    metadata:
+      labels:
+        app: ticket-db
+        fixture: k8sb-ticket
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae
+          env:
+            - name: POSTGRES_USER
+              value: ticket
+            - name: POSTGRES_DB
+              value: ticket
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ticket-db
+                  key: password
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "ticket", "-d", "ticket"]
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          fixture: k8sb-ticket
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 256Mi

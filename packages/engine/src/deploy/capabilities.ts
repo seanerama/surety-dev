@@ -26,6 +26,10 @@ export interface AdapterCapabilities {
   default_mode: string;
   modes: Record<string, AdapterMode>;
   outputs: { kind: Exclude<OutputKind, 'unknown'>; hosted: boolean; downloadable?: boolean }[];
+  // What this release of the adapter is, when it is a first slice of it,
+  // and what it does not do yet (the owner's ruling of 2026-10-29).
+  label?: string;
+  deferred?: readonly string[];
 }
 
 export const ADAPTER_CAPABILITIES: Readonly<Record<string, AdapterCapabilities>> = Object.freeze({
@@ -39,6 +43,29 @@ export const ADAPTER_CAPABILITIES: Readonly<Record<string, AdapterCapabilities>>
       { kind: 'node_service', hosted: true },
       { kind: 'static_site', hosted: true, downloadable: true },
     ],
+  },
+  // SHAPES.md (kubernetes) §1: static sites served by the engine's static
+  // server in a pod; and (§3n) a Node service from its recorded image. The
+  // owner's ruling of 2026-10-29:
+  // "Label this first slice static-site Kubernetes preview, since image
+  // build/publish remains deferred."
+  kubernetes: {
+    default_mode: 'static',
+    modes: {
+      static: { hosts: 'static_site', what: "serves the artifact's files with the engine's static server in a pod (a static-site Kubernetes preview; image build and publish are deferred)" },
+      // The M7 plan §3n (M656): the candidate's own image, built and
+      // published by the operator, recorded by digest and verified; Surety
+      // never builds or publishes an image.
+      service: { hosts: 'node_service', what: "runs the candidate's own image, built and published by the operator and recorded by its digest, in a pod" },
+    },
+    outputs: [
+      { kind: 'node_service', hosted: true },
+      { kind: 'static_site', hosted: true, downloadable: true },
+    ],
+    label: 'static-site Kubernetes preview',
+    // What Surety does not do: the operator builds and publishes the image
+    // (M656 (b)); the owner's relabel of the slice is carried, not taken.
+    deferred: Object.freeze(['image build', 'image publish (registry)']),
   },
 });
 
