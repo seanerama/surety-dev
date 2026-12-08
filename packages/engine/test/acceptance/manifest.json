@@ -619,6 +619,16 @@
     ],
     "52": [
       "M624-a-static-site-on-a-disposable-cluster.test.mjs"
+    ],
+    "53": [
+      "M656-from-a-sealed-candidate-to-an-image-digest.test.mjs",
+      "M657-the-workload-verified-against-digest-and-identity.test.mjs",
+      "M658-data-separate-from-the-release.test.mjs",
+      "M659-upgrade-to-v2-make-before-break.test.mjs",
+      "M660-a-failed-release-keeps-the-previous-serving.test.mjs",
+      "M661-restart-reports-the-clusters-release.test.mjs",
+      "M662-scoped-teardown-leaves-the-data.test.mjs",
+      "M663-the-journey-on-a-disposable-cluster.test.mjs"
     ]
   },
   "sandbox": [
@@ -747,7 +757,8 @@
     "M647-the-preparation-allowance-on-a-paid-provider.test.mjs",
     "M653-preview-recovery-after-an-engine-restart.test.mjs",
     "M654-preview-verdict-after-an-engine-restart.test.mjs",
-    "M624-a-static-site-on-a-disposable-cluster.test.mjs"
+    "M624-a-static-site-on-a-disposable-cluster.test.mjs",
+    "M663-the-journey-on-a-disposable-cluster.test.mjs"
   ],
   "exhaust": [
     "M133-resource-limits.test.mjs",
