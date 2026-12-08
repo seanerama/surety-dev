@@ -44,6 +44,8 @@ import { LIFECYCLE, WORK, legalEdges } from './harness/transitions.mjs';
 const CONTRACT_REFUSED = 8;
 // D4 §13's amendments as the Verifier states them (contract/static-preview.json; SEAM.md §577).
 const STATIC_PREVIEW = JSON.parse(readFileSync(new URL('./contract/static-preview.json', import.meta.url), 'utf8'));
+// The static-site Kubernetes preview as the Verifier states it (contract/kubernetes.json; SEAM.md §584).
+const KUBE = JSON.parse(readFileSync(new URL('./contract/kubernetes.json', import.meta.url), 'utf8'));
 const API_DIR = join(REPO_ROOT, 'packages', 'engine', 'api');
 const D1 = join(REPO_ROOT, 'docs', 'design', 'sdlc-design-D1-engine-core.md');
 
@@ -281,6 +283,22 @@ describe('M73 the executable contract and the generated appendix', () => {
       assert.ok(doc.tables[table]?.fields?.[field], `${path} is declared`);
       if (spec.enum !== undefined) assert.equal(doc.tables[table].fields[field].enum, spec.enum, `${path} is of ${spec.enum}`);
     }
+  });
+
+  // The static-site Kubernetes preview (the owner's rulings of 2026-10-29;
+  // rows M617 to M623): the Verifier's table contract/kubernetes.json, its
+  // events and columns held both ways, its enums exactly (SEAM.md §§584, 592;
+  // objection 245, R-K1: the §3n service mode's image record, workload facts
+  // and recovery).
+  test("the contract holds the Kubernetes preview's events and column as the Verifier's kubernetes table states them, no more and no fewer", (t) => {
+    const { doc } = fixture(t);
+    for (const type of KUBE.events) {
+      assert.ok(doc.enums.EventType.includes(type), `${type} is an EventType`);
+      assert.ok(typeof doc.events[type]?.owner === 'string' && doc.events[type].owner !== '' && doc.events[type].reserved !== true, `${type} is declared with its owner (${JSON.stringify(doc.events[type])})`);
+    }
+    assert.deepEqual(doc.enums.EventType.filter((type) => type.startsWith('deploy.credential_') || type.startsWith('deploy.image_')).sort(), [...KUBE.events].sort(), "every deploy.credential_* and deploy.image_* EventType of the contract is in the Verifier's kubernetes table, and no other");
+    for (const [name, values] of Object.entries(KUBE.enums)) assert.deepEqual(doc.enums[name], values, `the contract's ${name} is the table's`);
+    for (const [table, columns] of Object.entries(KUBE.columns)) for (const c of columns) assert.ok(doc.tables[table]?.fields?.[c], `${table}.${c} is declared`);
   });
 
   for (const mutation of MUTATIONS) {
