@@ -31,8 +31,9 @@
 // published on 127.0.0.1 only; no context of any ~/.kube/config is read;
 // no Secret's value is read back; the evidence refuses to hold a credential.
 //
-// Inputs (defaults: the evidence batch of 2026-10-29 and the pinned
-// kubectl): SURETY_K8S_BOOTSTRAP, SURETY_K8S_MANIFEST, SURETY_K8S_KUBECTL,
+// Inputs (defaults: the harness copies of the owner's documents in
+// harness/deploy/k8s-prerequisites/ and the pinned kubectl, resolved by
+// harness/deploy/k8s-prerequisites.mjs, SEAM.md §597): SURETY_K8S_BOOTSTRAP, SURETY_K8S_MANIFEST, SURETY_K8S_KUBECTL,
 // SURETY_K8S_K3S_IMAGE, SURETY_K8S_EVIDENCE (default $TMPDIR/k8sv2-evidence).
 
 import assert from 'node:assert/strict';
@@ -51,6 +52,7 @@ import { REAL_ADAPTER, realAdapterStarts, requestLong, ticksUntil } from './harn
 import { addItem, roleThat, runToEnd, step, waitForCandidates } from './harness/gitruns.mjs';
 import { changePolicy } from './harness/journal.mjs';
 import { sandboxEngine } from './harness/sandbox/lane.mjs';
+import { assertK8sPrerequisites, resolveK8sPrerequisites } from './harness/deploy/k8s-prerequisites.mjs';
 import { withStore } from './harness/store.mjs';
 import { REGISTRY_ALIAS, buildAndPush, removeAll, startRegistry } from './harness/deploy/ticket/build.mjs';
 import { runStaticSiteJourney } from './harness/deploy/k8s-static-journey.mjs';
@@ -59,13 +61,14 @@ import { TICKET_PACKAGE, ticketServer } from './harness/deploy/ticket/server-sou
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TICKET = join(HERE, 'harness', 'deploy', 'ticket');
 const GATE = 'SURETY_K8S_SANDBOX';
-const EVIDENCE = '/home/smahoney/surety-evidence/batch-2026-10-29/kubernetes';
+// The three host prerequisites, the variables first, else the harness's copies and the pinned kubectl (SEAM.md §597).
+const PREREQ = resolveK8sPrerequisites();
 const env = (k) => {
   const v = process.env[k];
   assert.ok(v, `${k} must be set`);
   return v;
 };
-const KUBECTL = process.env.SURETY_K8S_KUBECTL ?? '/home/smahoney/surety-tools/kubectl/v1.36.6/kubectl';
+const KUBECTL = PREREQ.kubectl.path;
 const K3S = process.env.SURETY_K8S_K3S_IMAGE ?? 'rancher/k3s@sha256:057cfd5a9d51b89f1f0ee139c28d5d5fdd5aa7ddeac2742a0ba90c6dbc0329bb';
 const TAG = process.env.SURETY_K8S_TAG ?? 'k8sv2';
 // The images the adapter qualification's static cases run (public, by digest).
@@ -117,10 +120,10 @@ function ownerSteps(markdown) {
 
 test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket, v2 with its migration, a failed v3 and the owner\'s recovery, a restart, the scoped teardown', { timeout: 7_200_000 }, async (t) => {
   assert.equal(process.env[GATE], '1', `M663 runs only with ${GATE}=1 on a host with at least 7 GiB available and no other cluster alive (the sandbox row of §3n, slice 53). It was not run: this is a failure, not a pass.`);
-  const DOC = process.env.SURETY_K8S_BOOTSTRAP ?? join(EVIDENCE, 'QUALIFICATION-BOOTSTRAP.md');
-  const MANIFEST = process.env.SURETY_K8S_MANIFEST ?? join(EVIDENCE, 'proposed-scoped-credential.yaml');
+  const DOC = PREREQ.bootstrap.path;
+  const MANIFEST = PREREQ.manifest.path;
   const OUTDIR = process.env.SURETY_K8S_EVIDENCE ?? join(process.env.TMPDIR ?? '/tmp', 'k8sv2-evidence');
-  for (const [what, p] of [['the bootstrap procedure', DOC], ['the scoped credential manifest', MANIFEST], ['the pinned kubectl', KUBECTL]]) assert.ok(existsSync(p), `${what} is at ${p}`);
+  assertK8sPrerequisites('M663', PREREQ);
   assert.equal(run('docker', ['ps', '--format', '{{.Names}}']).stdout.split('\n').filter((n) => n.startsWith('surety-k3s-')).length, 0, 'no other disposable cluster is alive');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const t0 = Date.now();
