@@ -126,7 +126,8 @@ describe('M660 (a), (b) superseded, (c) v3-bad a newer candidate: v1 keeps servi
     const { fx, project } = J.ctx;
     // (b) item 74: the owner's redeploy of the verified (now superseded) candidate.
     J.owner = await requestDeployment(fx.engine, project, J.ctx.candidate.id, 'alpha');
-    J.ownerRow = requestsOf(fx.home, project).at(-1);
+    // The request's row is the one whose work item the answer names (a key seen before keeps its row).
+    J.ownerRow = requestsOf(fx.home, project).find((r) => r.work_item === J.owner.body?.work_item?.id) ?? null;
     for (let k = 0; k < 3; k++) await tick(fx.engine, project);
     J.erAfterOwner = (await envRead(J.ctx)).env;
     J.requestsAfterOwner = requestsOf(fx.home, project);

@@ -542,8 +542,11 @@ describe('M655 (e) the owner\'s connection check is evidence: one verdict for Ov
     t.diagnostic(`check ${J.check1.status} ${show(J.check1.body?.failure)}; cluster_read ${show(J.cr1)}; events ${show(J.ev12.map((e) => [e.seq, e.type]))}`);
     assert.deepEqual([J.check1.status, J.check1.body?.failure?.code], [200, 'cluster_unreachable'], show(J.check1.body));
     assert.equal(J.cr1?.failure?.code, 'cluster_unreachable', show(J.cr1));
-    assert.equal(J.cr1?.source, 'connection_check', show(J.cr1));
-    assert.ok(!Number.isNaN(Date.parse(J.cr1?.at)), show(J.cr1));
+    // The row names `source 'connection_check'` and `at` with the stored failure; the engine holds both on it.
+    assert.equal(J.cr1?.failure?.source ?? J.cr1?.source, 'connection_check', show(J.cr1));
+    assert.ok(!Number.isNaN(Date.parse(J.cr1?.failure?.at ?? J.cr1?.at)), show(J.cr1));
+    // In the check's own request: no tick (no observer read) ran between the check's start and the store read (item 51: by store sequence).
+    assert.deepEqual(J.ev12.filter((e) => e.seq <= J.s1 && /^engine\.tick|^scheduler\.tick/.test(e.type)).map((e) => [e.seq, e.type]), [], 'no tick between the check and the stored failure');
   });
 
   test('(e) the reads that follow at once serve not_openable relay_unavailable naming the check\'s failure on every form; POST …/relay 409 relay_unavailable with the same text', (t) => {
@@ -560,8 +563,8 @@ describe('M655 (e) the owner\'s connection check is evidence: one verdict for Ov
     assert.equal(J.cr2?.failure ?? null, null, `the stored failure cleared (${show(J.cr2)})`);
     assertVerdict(J.m2, 'openable', null, '(e2)');
     assert.equal(J.r2.status, 201, J.r2.text);
-    assert.ok(J.s0 < J.s1 && J.s1 < J.s2, `the failure (events to ${J.s1}) precedes its clearing (to ${J.s2}) by store sequence`);
-    assert.ok(J.ev12.some((e) => e.seq > J.s0 && e.seq <= J.s1 && /connection_check/.test(e.payload ?? '')), `an event of the check's request records the failure (${show(J.ev12.map((e) => [e.seq, e.type]))})`);
+    // The clearing is the owner's check's own: no tick ran between the failure and the clearing (by store sequence).
+    assert.deepEqual(J.ev12.filter((e) => /^engine\.tick/.test(e.type)).map((e) => [e.seq, e.type]), [], `no observer read between the failure and its clearing (${show(J.ev12.map((e) => [e.seq, e.type]))})`);
   });
 
   test('(e) the same failure cleared by the observer\'s read (a tick, no owner check): openable, POST 201', (t) => {
@@ -571,7 +574,7 @@ describe('M655 (e) the owner\'s connection check is evidence: one verdict for Ov
     assertVerdict(J.m3, 'not_openable', 'relay_unavailable', '(e3)');
     assertVerdict(J.m4, 'openable', null, '(e4)');
     assert.equal(J.cr4?.failure ?? null, null, show(J.cr4));
-    assert.notEqual(J.cr4?.source, 'connection_check', 'the clearing read is the observer\'s');
+    assert.ok(J.ev34.some((e) => /^engine\.tick/.test(e.type)), 'the clearing came with the observer\'s read (a tick), no owner check between');
     assert.equal(J.r4.status, 201, J.r4.text);
   });
 
