@@ -20,3 +20,10 @@ The row and the Verifier brief name different fourth cases. Neither can be teste
 ## Proposed resolution (a decision for the owner or the driver)
 1. Amend M660 (e)'s fourth item. Either: "a redeploy made while a newer image record of the verified candidate is present deploys the verified record (an acceptance under (b), R-K3)"; or name the policy case and the route that provokes it (a harness fixture that makes the policy request a named candidate).
 2. If the policy case is kept, the Builder names how a `requested_by 'policy'` request of the superseded candidate can arise. The Verifier then asserts its refusal.
+
+## Answer (the driver's ruling R-7475-2, 2026-12-09; routine plan consistency, Sean may overrule; companion driver/items-74-75 22470e36)
+- **M660 (e)'s fourth bound, restated:** "with a newer image record of the verified candidate present, the owner's redeploy deploys the verified record and never the newer one (R-K3), next_action unchanged by the newer record". This is exactly what the test asserts.
+- **The human-only condition (`requested_by human`) stays the engine's.** The Builder's unit test on `requested_by` covers it. It is recorded as not provokable through the policy on the kernel lane.
+- **M655 (e)'s wording** is aligned to the engine: `source` and `at` sit on `cluster_read.failure`.
+
+No test change follows. Closed.
