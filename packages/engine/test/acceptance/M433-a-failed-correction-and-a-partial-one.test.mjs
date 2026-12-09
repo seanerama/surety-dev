@@ -50,12 +50,28 @@ const assessmentsOf = (home, project) => withStore(home, (db) => (db.prepare(`SE
 const proposalsOfItem = (home, item) => withStore(home, (db) => db.prepare('SELECT p.* FROM "protected_proposals" p JOIN "runs" r ON r."id" = p."run" WHERE r."work_item" = ?').all(item));
 // What stands for a run with no captured correction: an assessment of such a
 // run, or an obligation resolved by one (the driver's ruling on S1).
+// The proposals, the assessments and the obligations are read from one
+// snapshot of the store (the owner's ruling, 2026-12-09): one connection, one
+// read transaction, the same SQL as proposalsOfItem, assessmentsOf and
+// obligationsOf, so the three reads see the same committed state.
 function uncaptured(home, project, item) {
-  const captured = new Set(proposalsOfItem(home, item).map((x) => x.run));
+  const snap = withStore(home, (db) => {
+    db.exec('BEGIN');
+    try {
+      return {
+        proposals: db.prepare('SELECT p.* FROM "protected_proposals" p JOIN "runs" r ON r."id" = p."run" WHERE r."work_item" = ?').all(item),
+        assessments: db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'assessments'`).get() ? db.prepare('SELECT * FROM "assessments" WHERE "project" = ? ORDER BY rowid').all(project) : [],
+        obligations: db.prepare('SELECT * FROM "check_obligations" WHERE "project" = ? ORDER BY rowid').all(project),
+      };
+    } finally {
+      if (db.inTransaction) db.exec('ROLLBACK');
+    }
+  });
+  const captured = new Set(snap.proposals.map((x) => x.run));
   const bad = [];
-  const byId = new Map(assessmentsOf(home, project).map((a) => [a.id, a]));
+  const byId = new Map(snap.assessments.map((a) => [a.id, a]));
   for (const a of byId.values()) if (!captured.has(a.run)) bad.push({ assessment: a.id, run: a.run });
-  for (const o of obligationsOf(home, project).filter((x) => x.resolved_by && x.resolved_by.startsWith('asmt_'))) {
+  for (const o of snap.obligations.filter((x) => x.resolved_by && x.resolved_by.startsWith('asmt_'))) {
     const a = byId.get(o.resolved_by);
     if (!a || !captured.has(a.run)) bad.push({ obligation: o.key, resolved_by: o.resolved_by });
   }
