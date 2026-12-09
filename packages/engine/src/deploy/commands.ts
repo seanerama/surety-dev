@@ -153,12 +153,48 @@ export async function bindLocation(rt: Runtime, content: KubernetesContent, call
   return { ...content, kubectl: { ...content.kubectl, version: v.client }, location: { ...content.location, cluster: read.ok } };
 }
 
+// The verbs the relay itself needs in the location's namespace (item 75):
+// what `kubectl port-forward service/<name>` does — the Service read, its
+// pods read and listed, and the port-forward subresource created.
+export const RELAY_VERBS: readonly (readonly [string, string])[] = Object.freeze([
+  ['get', 'services'],
+  ['get', 'pods'],
+  ['list', 'pods'],
+  ['create', 'pods/portforward'],
+]);
+const RELAY_FAILURE_CODES = ['cluster_unreachable', 'location_mismatch', 'context_not_found', 'kubectl_version_skew'];
+
+interface RelayCheckAnswer {
+  failure: { code: string; reason: string } | null;
+  namespace_exists: boolean | null;
+  permissions: { verb: string; resource: string; namespace: string | null; allowed: boolean | null }[];
+}
+
+// What a connection check of the written location establishes about the
+// relay: a failure to store, null to clear the stored one, undefined to
+// change nothing.
+export function relayEvidence(answer: RelayCheckAnswer, namespace: string): { code: string; reason: string } | null | undefined {
+  const f = answer.failure;
+  if (f === null) return null;
+  if (RELAY_FAILURE_CODES.includes(f.code) || f.code.startsWith('credential_')) return { code: f.code, reason: f.reason };
+  if (f.code === 'forbidden') {
+    const denied = answer.permissions.filter((p) => p.namespace === namespace && p.allowed !== true && RELAY_VERBS.some(([v, r]) => v === p.verb && r === p.resource));
+    if (denied.length > 0) return { code: 'forbidden', reason: `the identity may not ${denied.map((p) => `${p.verb} ${p.resource} in ${namespace}${p.allowed === null ? ' (unread)' : ''}`).join(', ')}, which the relay needs` };
+    if (answer.namespace_exists === false) return { code: 'forbidden', reason: `the namespace ${namespace} does not exist; the relay has nothing to reach` };
+  }
+  return undefined;
+}
+
 // POST /v1/projects/:p/environments/:e/connection-check (SHAPES.md
 // (kubernetes) §4; the console's settled interface, point 1): with no body
 // or {}, the environment's written location (404 when none is written);
 // with {location, kubectl?}, that location before it is written (kubectl:
-// the host's found kubectl when not named). A read: nothing is created,
-// written or recorded.
+// the host's found kubectl when not named). Nothing is created or written
+// in the cluster. For the written location only (item 75, M655 (e)) its
+// outcome is evidence stored with the environment's cluster read: a failure
+// that establishes the relay cannot open replaces the stored failure, a
+// check answering `failure: null` clears it, a refused verb the relay does
+// not need changes nothing; the `{location, kubectl}` form records nothing.
 export async function connectionCheck(rt: Runtime, project: string, name: string, body: unknown): Promise<Record<string, unknown>> {
   if (body !== undefined && body !== null && !isObject(body)) throw new Refusal(400, 'invalid_value', 'The request body must be a JSON object.', 'Send {} or {"location": {...}}.', { field: null });
   const b = (body ?? {}) as Record<string, unknown>;
@@ -183,6 +219,10 @@ export async function connectionCheck(rt: Runtime, project: string, name: string
   }
   await locationCredential(rt, target.location.kubeconfig, 'connection_check', { project, environment: name });
   const answer = await kubernetesOf(rt).connectionCheck(target);
+  if (b.location === undefined) {
+    const evidence = relayEvidence(answer as unknown as RelayCheckAnswer, target.location.namespace);
+    if (evidence !== undefined) await rt.engine('deploy.connection_check_read', { project, environment: name, failure: evidence });
+  }
   return answer as unknown as Record<string, unknown>;
 }
 

@@ -437,11 +437,13 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
   log('after v3-bad', steps.fail_v3);
   assert.equal(er.serving.version, 'v2', 'v2 still serves');
   assert.equal(er.preview.state === 'open' || er.preview.state === 'openable', true);
-  // The owner's route as the read states it: the verified candidate's redeploy, or (it being
-  // superseded by v3) a fixed candidate (objection 246).
-  assert.ok(er.next_action && [er.next_action.candidate, er.next_action.superseded_verified_candidate].includes(v2.id), JSON.stringify(er.next_action));
-  // The owner's documented route (M653 (b)): POST …/deployments of the verified candidate. v2 is
-  // superseded by v3 (a newer candidate was nominated): what the engine does with it is recorded as it is.
+  // The owner's route as the read states it (item 74, Sean 2026-12-09): the verified candidate's
+  // redeploy though superseded by v3, naming the verified record and the release still serving.
+  assert.equal(er.next_action?.action, 'redeploy_verified_candidate', JSON.stringify(er.next_action));
+  assert.deepEqual([er.next_action.candidate, er.next_action.superseded_verified_candidate, er.next_action.image_record?.image_digest], [v2.id, v2.id, imgV2.image_digest]);
+  assert.match(er.next_action.text, /\(v2\) still serves, and leaving it running is a valid choice/);
+  // The owner's documented route (M653 (b)): POST …/deployments of the verified candidate, accepted
+  // under the narrow exception to CANDIDATE_SUPERSEDED (M660 (b)).
   const beforeR = operationsOf(fx.home, p.id, 'deploy').map((o) => o.id);
   const asked = await requestDeployment(engine, p.id, v2.id, 'alpha');
   log('owner: POST deployments of the verified candidate', asked.status, asked.body?.authorization?.status ?? asked.body?.code ?? asked.body);
@@ -450,6 +452,9 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
     const opR = await ticksUntil(fx, p.id, () => operationsOf(fx.home, p.id, 'deploy').find((o) => !beforeR.includes(o.id)), { what: 'recovery: the deploy operation', timeoutMs: 300_000 }).catch((err) => ({ error: err.message }));
     if (opR.id) {
       recoveryVerification = await ticksUntil(fx, p.id, () => withStore(fx.home, (db) => db.prepare('SELECT "outcome", "deployment_generation" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(opR.id)), { timeoutMs: 900_000, what: 'recovery: the verification' }).catch((err) => ({ error: err.message }));
+      await ticksUntil(fx, p.id, () => withStore(fx.home, (db) => db.prepare('SELECT "orchestration_stage" FROM "operations" WHERE "id" = ?').get(opR.id).orchestration_stage) === 'ended' || undefined, { timeoutMs: 300_000, what: 'recovery: the operation ended' }).catch(() => null);
+      recoveryVerification.image_digest = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "finalizer_inputs" FROM "operations" WHERE "id" = ?').get(opR.id).finalizer_inputs).image?.image_digest);
+      recoveryVerification.request = withStore(fx.home, (db) => db.prepare('SELECT "outcome" FROM "deployment_requests" WHERE "authorization" = ? ORDER BY rowid DESC LIMIT 1').get(asked.body.authorization.id)?.outcome);
       if (!recoveryVerification.outcome) recoveryVerification.operation = withStore(fx.home, (db) => db.prepare('SELECT "status", "orchestration_stage", "outcome_detail" FROM "operations" WHERE "id" = ?').get(opR.id));
     } else recoveryVerification = opR;
   }
@@ -459,15 +464,16 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
   const writeR = await call(localPort, 'POST', `/tickets/${ticketId}/status`, { status: 'resolved' });
   steps.recover = { initiated: 'owner', request: { status: asked.status, body: asked.body?.authorization ?? asked.body }, verification: recoveryVerification, recovery: er.recovery, serving: er.serving, last_failure: er.last_failure, relay: rr.status, ticket_read: readR.body, ticket_write: writeR.body, automatic_rollback: false };
   log('after recovery', steps.recover);
-  // Until the owner rules on DECISIONS item 74 (objection 246): the superseded verified candidate's
-  // redeploy is refused CANDIDATE_SUPERSEDED, the read offers a fixed candidate, no recovery is recorded.
-  assert.equal(asked.status, 409, asked.text);
-  assert.equal(asked.body?.code, 'authorization_not_issued');
-  assert.ok((asked.body?.subject?.reasons ?? []).some((r) => r.code === 'CANDIDATE_SUPERSEDED'), JSON.stringify(asked.body));
-  assert.equal(steps.fail_v3.next_action?.action, 'deploy_a_fixed_candidate', JSON.stringify(steps.fail_v3.next_action));
-  assert.equal(steps.fail_v3.next_action?.superseded_verified_candidate, v2.id);
-  assert.equal(er.recovery, null, 'no recovery is recorded on a refused request');
-  assert.equal(er.serving.version, 'v2', 'v2 still serves after the refusal');
+  // Item 74 (Sean 2026-12-09; M660 (b), (c)): accepted though superseded, the verified record
+  // deployed and verified, recovery recorded with its exception, v2 serving its new generation.
+  assert.ok([200, 201].includes(asked.status) && asked.body?.authorization?.status === 'issued', asked.text);
+  assert.equal(recoveryVerification?.outcome, 'verified', JSON.stringify(recoveryVerification));
+  assert.equal(recoveryVerification.image_digest, imgV2.image_digest, 'the verified record');
+  assert.equal(recoveryVerification.request, 'deployed');
+  assert.deepEqual([er.recovery?.initiated_by, er.recovery?.recovery_exception?.verified_candidate], ['owner', v2.id], JSON.stringify(er.recovery));
+  assert.equal(er.recovery.to_generation, er.serving.generation);
+  assert.equal(er.serving.version, 'v2', 'v2 serves after the recovery');
+  assert.equal(er.last_failure, null);
   assert.equal(readR.status, 200, 'the ticket is read after the failed release');
   assert.equal(writeR.status, 200, 'and written');
 

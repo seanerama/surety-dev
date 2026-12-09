@@ -841,8 +841,36 @@ function markRecovery(tx: Tx, id: string, args: { requested_by: string; candidat
   if (failed === null) return;
   const rec = tx.db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined;
   if (parseJson<{ candidate?: string }>(rec?.last_verified ?? null)?.candidate !== args.candidate) return;
-  const recovery = { initiated_by: 'owner', from_generation: failed.generation, serving_generation: servingGeneration(tx.db, env.id), to_generation: null, at: tx.at, failed_operation: failed.operation };
+  // Item 74: the candidate superseded, its deployment authorized under the
+  // one narrow exception, recorded as the fact it is.
+  const supersededBy = (tx.db.prepare('SELECT "superseded_by" FROM "candidates" WHERE "id" = ?').get(args.candidate) as { superseded_by: string | null } | undefined)?.superseded_by ?? null;
+  const recovery = {
+    initiated_by: 'owner',
+    from_generation: failed.generation,
+    serving_generation: servingGeneration(tx.db, env.id),
+    to_generation: null,
+    at: tx.at,
+    failed_operation: failed.operation,
+    ...(supersededBy !== null ? { recovery_exception: { environment: env.id, verified_candidate: args.candidate, superseded_by: supersededBy, failed_release: { operation: failed.operation, generation: failed.generation, code: failed.code } } } : {}),
+  };
   tx.db.prepare('UPDATE "deployment_requests" SET "recovery" = ? WHERE "id" = ?').run(canonical(recovery), id);
+}
+
+// The one narrow exception to CANDIDATE_SUPERSEDED (Sean 2026-12-09,
+// DECISIONS item 74; M660 (b), (e)): the owner's (a human's) request to
+// deploy an environment's `last_verified` candidate to that environment,
+// while a newer release of it failed after the serving generation (the read's
+// `last_failure`). null when any of these does not hold; every other check
+// of the gate and the preconditions is unchanged.
+export function recoveryException(db: Db, args: { environment: string; candidate: string; requestedBy: string }): { environment: string; verified_candidate: string; failed_release: { operation: string; generation: number | null; code: string } } | null {
+  if (args.requestedBy !== 'human') return null;
+  const env = getEnv(db, args.environment);
+  if (!env || env.adapter !== 'kubernetes') return null;
+  const rec = db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(env.id) as { last_verified: string | null } | undefined;
+  if (parseJson<{ candidate?: string }>(rec?.last_verified ?? null)?.candidate !== args.candidate) return null;
+  const failed = kubernetesFailedRelease(db, env.id);
+  if (failed === null) return null;
+  return { environment: env.id, verified_candidate: args.candidate, failed_release: { operation: failed.operation, generation: failed.generation, code: failed.code } };
 }
 
 // The request's row: one per key. The owner's request again under a key
@@ -1485,7 +1513,7 @@ export function requestDeployment(tx: Tx, args: RequestArgs, evaluate: Evaluate)
   const { evaluation } =
     restore !== null
       ? { evaluation: recordRestoreEvaluation(tx, { source: restore, authorization: { ...auth, project: args.project }, environment: env.id, artifact: artifact.digest }) }
-      : evaluate(tx, { ...args.facts, project: args.project, candidate: candidate.id, kind: 'alpha_authorize', authorization: auth.id });
+      : evaluate(tx, { ...args.facts, project: args.project, candidate: candidate.id, kind: 'alpha_authorize', authorization: auth.id, recovery_exception: recoveryException(tx.db, { environment: env.id, candidate: candidate.id, requestedBy }) });
   const now = tx.db.prepare('SELECT * FROM "deployment_authorizations" WHERE "id" = ?').get(auth.id) as AuthRow;
   if (now.status !== 'issued') {
     // The refused request keeps its evaluation on the proposed row (A.3:
@@ -2191,7 +2219,11 @@ export function intendDeploy(tx: Tx, args: { workItem: string; incarnation: stri
   // deploys the image record that was verified for it (last_verified names
   // it), never a newer record of that candidate; any other request deploys
   // the candidate's newest record.
-  const record = kube && content?.mode === 'service' ? recordToDeploy(tx.db, env.id, auth.candidate) : null;
+  // Item 74: a request authorized under the recovery exception (the
+  // candidate superseded) deploys exactly the verified record.
+  const supersededNow = (tx.db.prepare('SELECT "superseded_by" FROM "candidates" WHERE "id" = ?').get(auth.candidate) as { superseded_by: string | null } | undefined)?.superseded_by ?? null;
+  const viaException = kube && supersededNow !== null && exceptionOfAuthorization(tx.db, env.id, auth.candidate, auth.id) !== null;
+  const record = kube && content?.mode === 'service' ? recordToDeploy(tx.db, env.id, auth.candidate, viaException) : null;
   if (kube && content?.mode === 'service' && record === null) return { skipped: 'image_not_recorded' };
   const mapping = (JSON.parse(auth.source_delivery_mapping) as { mapping?: string }).mapping ?? null;
   const artifact = getArtifact(tx.db, item.project, auth.artifact_digest);
@@ -2517,7 +2549,7 @@ function eligible(tx: Tx, op: OpRow, frozen: FrozenIntent, gate: Record<string, 
   const events = tx.events.length;
   tx.db.exec('SAVEPOINT deploy_eligibility');
   try {
-    const { evaluation } = evaluate(tx, { ...gate, project: op.project, candidate: frozen.candidate, kind: 'alpha_authorize', authorization: frozen.authorization });
+    const { evaluation } = evaluate(tx, { ...gate, project: op.project, candidate: frozen.candidate, kind: 'alpha_authorize', authorization: frozen.authorization, recovery_exception: exceptionOfOperation(tx.db, frozen) });
     return { ok: evaluation.outcome === 'satisfied', reasons: evaluation.reasons };
   } catch (err) {
     return { ok: false, reasons: [{ code: 'EVALUATION_FAILED', subjects: [(err as Error).message] }] };
@@ -2531,6 +2563,27 @@ function eligible(tx: Tx, op: OpRow, frozen: FrozenIntent, gate: Record<string, 
 // Every precondition, read again immediately before the effect, in order
 // (SEAM.md §250's facts, those this slice can read). Admission alone may
 // wait, within the orchestration deadline.
+// The recovery exception for a deploy operation: the request its
+// authorization was issued for, by whom.
+// The recovery exception for an authorization: its request, by whom.
+function exceptionOfAuthorization(db: Db, environment: string, candidate: string, authorization: string): ReturnType<typeof recoveryException> {
+  const req = db.prepare('SELECT "requested_by" FROM "deployment_requests" WHERE "authorization" = ? ORDER BY rowid DESC LIMIT 1').get(authorization) as { requested_by: string } | undefined;
+  return req ? recoveryException(db, { environment, candidate, requestedBy: req.requested_by }) : null;
+}
+
+// `recorded`: at completion the failed release is no longer the newest
+// (the recovery itself is verified): the request's recorded exception decides.
+function exceptionOfOperation(db: Db, frozen: FrozenIntent, recorded = false): ReturnType<typeof recoveryException> {
+  if (frozen.authorization === null || frozen.candidate === null) return null;
+  const req = db.prepare('SELECT "requested_by", "recovery" FROM "deployment_requests" WHERE "authorization" = ? ORDER BY rowid DESC LIMIT 1').get(frozen.authorization) as { requested_by: string; recovery: string | null } | undefined;
+  if (!req) return null;
+  if (recorded) {
+    const e = parseJson<{ recovery_exception?: ReturnType<typeof recoveryException> }>(req.recovery)?.recovery_exception ?? null;
+    return req.requested_by === 'human' && e && e.verified_candidate === frozen.candidate ? e : null;
+  }
+  return recoveryException(db, { environment: frozen.environment, candidate: frozen.candidate, requestedBy: req.requested_by });
+}
+
 export function readPreconditions(tx: Tx, args: { operation: string; facts: PreconditionFacts }, evaluate: Evaluate): Verdict {
   const op = getOp(tx.db, args.operation);
   if (!op) return { verdict: 'none', why: 'no operation' };
@@ -2584,7 +2637,14 @@ export function readPreconditions(tx: Tx, args: { operation: string; facts: Prec
     const auth = tx.db.prepare('SELECT * FROM "deployment_authorizations" WHERE "id" = ?').get(frozen.authorization) as AuthRow | undefined;
     fact('authorization', auth?.status === 'consumed' && op.authorization === auth.id, { authorization: frozen.authorization, status: auth?.status ?? null });
     const candidate = getCandidate(tx.db, frozen.candidate!);
-    fact('candidate_superseded', candidate !== undefined && (candidate.superseded_by ?? null) === null, { candidate: frozen.candidate, superseded_by: candidate?.superseded_by ?? null });
+    // Item 74: the owner's recovery of the environment's verified candidate
+    // holds though superseded (recoveryException); nothing else does.
+    const exception = candidate !== undefined && (candidate.superseded_by ?? null) !== null ? exceptionOfOperation(tx.db, frozen) : null;
+    fact('candidate_superseded', candidate !== undefined && ((candidate.superseded_by ?? null) === null || exception !== null), {
+      candidate: frozen.candidate,
+      superseded_by: candidate?.superseded_by ?? null,
+      ...(exception !== null ? { recovery_exception: exception } : {}),
+    });
     const config = currentConfig(tx.db, env);
     fact('configuration_changed', config?.id === frozen.config_version, { current: config ? { id: config.id, version: config.version } : null, frozen: frozen.config_version });
     const changed = frozen.secret_digests.filter((d) => f.secretDigests[d.ref] !== d.digest).map((d) => d.ref);
@@ -4357,6 +4417,17 @@ export function afterCompletion(tx: Tx, args: { operation: string; candidate: st
     endOperation(tx, op, 'not_verified', `deploy_verification_failed:${definite}`);
     return;
   }
+  // Item 74: the owner's recovery of a superseded verified candidate, its
+  // generation verified, refused alpha_complete only as CANDIDATE_SUPERSEDED
+  // (D4 §5.5: a superseded candidate never advances): the deployment is
+  // complete (the request `deployed`), the candidate's progress untouched,
+  // and no question is raised.
+  const frozen = frozenOf(op);
+  const verified = (tx.db.prepare('SELECT "outcome" FROM "deployment_verifications" WHERE "operation" = ? ORDER BY rowid DESC LIMIT 1').get(op.id) as { outcome: string } | undefined)?.outcome === 'verified';
+  if (verified && args.reasons.length > 0 && args.reasons.every((r) => r === 'CANDIDATE_SUPERSEDED') && exceptionOfOperation(tx.db, frozen, true) !== null) {
+    endOperation(tx, op, 'complete', 'recovery_verified');
+    return;
+  }
   endOperation(tx, op, 'blocked', `deploy_completion_refused:${args.reasons.join(',')}`, { evaluation: args.evaluation });
 }
 
@@ -4561,7 +4632,7 @@ function kubernetesRelayRefusal(db: Db, env: EnvRow, content: ConfigContent | nu
   const row = db.prepare('SELECT "cluster_read" FROM "environments" WHERE "id" = ?').get(env.id) as { cluster_read: string | null } | undefined;
   const failure = parseJson<ClusterRead>(row?.cluster_read ?? null)?.failure ?? null;
   if (failure && (RELAY_BLOCKING_FAILURES as readonly string[]).includes(failure.code)) {
-    return refuse(`the cluster's last read failed ${failure.code} (${failure.reason.replace(/\.\s*$/, '')}, at ${failure.at})`, 'Run the connection check (POST …/connection-check {}) and correct what it names, then open the relay.', { class: failure.code });
+    return refuse(`${failure.source === 'connection_check' ? "the owner's connection check" : "the cluster's last read"} failed ${failure.code} (${failure.reason.replace(/\.\s*$/, '')}, at ${failure.at})`, 'Run the connection check (POST …/connection-check {}) and correct what it names, then open the relay.', { class: failure.code });
   }
   return null;
 }
@@ -4893,34 +4964,42 @@ function kubernetesServiceRead(db: Db, env: EnvRow, rec: { last_verified: string
   // at the gate (CANDIDATE_SUPERSEDED), so it is not offered as the route;
   // the read says what serves and what would replace the failed release.
   const supersededBy = verified ? ((db.prepare('SELECT "superseded_by" FROM "candidates" WHERE "id" = ?').get(verified) as { superseded_by: string | null } | undefined)?.superseded_by ?? null) : null;
-  const redeployRecord = lastFailure && verified && supersededBy === null ? recordToDeploy(db, env.id, verified) : null;
+  // Item 74: the owner may redeploy the environment's verified candidate,
+  // superseded or not, while a newer release of it failed (recoveryException,
+  // the same rule the gate applies); deploy_a_fixed_candidate stays for a
+  // verified candidate the exception would refuse.
+  const allowed = lastFailure !== null && verified !== null && (supersededBy === null || recoveryException(db, { environment: env.id, candidate: verified, requestedBy: 'human' }) !== null);
+  const redeployRecord = allowed ? recordToDeploy(db, env.id, verified!, supersededBy !== null) : null;
+  const servingVersion = typeof serving?.version === 'string' ? serving.version : null;
+  const servingName = `generation ${servingGen ?? 'none'}${servingVersion ? ` (${servingVersion})` : ''}`;
   // Nothing serves (no `running`, e.g. after a teardown): no recovery is
   // offered here; the readiness read names the next step.
   const next =
     servingGen === null
       ? null
-      : lastFailure && verified && supersededBy === null
-      ? {
-          action: 'redeploy_verified_candidate',
-          candidate: verified,
-          method: 'POST',
-          path: `/v1/projects/${env.project}/deployments`,
-          body: { candidate: verified, environment: env.name },
-          image_record: redeployRecord ? { id: redeployRecord.id, image_digest: redeployRecord.image_digest, version: redeployRecord.version } : null,
-          text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} still serves. To recover, redeploy the verified candidate ${verified}${redeployRecord ? `: it deploys image record ${redeployRecord.id} (${redeployRecord.image_digest}${redeployRecord.version ? `, ${redeployRecord.version}` : ''})` : ''}. The engine starts no rollback of its own.`,
-        }
-      : lastFailure && verified
+      : allowed
         ? {
-            action: 'deploy_a_fixed_candidate',
-            candidate: null,
-            superseded_verified_candidate: verified,
-            superseded_by: supersededBy,
-            method: null,
-            path: null,
-            body: null,
-            text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); generation ${servingGen ?? 'none'} (candidate ${verified}) still serves and stays. Its redeploy is refused (CANDIDATE_SUPERSEDED: ${supersededBy} is newer), so the route is a fixed candidate deployed in turn; the engine starts no rollback of its own.`,
+            action: 'redeploy_verified_candidate',
+            candidate: verified,
+            method: 'POST',
+            path: `/v1/projects/${env.project}/deployments`,
+            body: { candidate: verified, environment: env.name },
+            image_record: redeployRecord ? { id: redeployRecord.id, image_digest: redeployRecord.image_digest, version: redeployRecord.version } : null,
+            ...(supersededBy !== null ? { superseded_verified_candidate: verified, superseded_by: supersededBy } : {}),
+            text: `The release of generation ${lastFailure!.generation} failed (${lastFailure!.code}); ${servingName} still serves, and leaving it running is a valid choice. To restore the verified release instead, redeploy the verified candidate ${verified}${supersededBy !== null ? ` (superseded by ${supersededBy}; the owner's recovery of the verified release is allowed)` : ''}${redeployRecord ? `: it deploys image record ${redeployRecord.id} (${redeployRecord.image_digest}${redeployRecord.version ? `, ${redeployRecord.version}` : ''})` : ''}. The engine starts no rollback of its own.`,
           }
-        : null;
+        : lastFailure && verified
+          ? {
+              action: 'deploy_a_fixed_candidate',
+              candidate: null,
+              superseded_verified_candidate: verified,
+              superseded_by: supersededBy,
+              method: null,
+              path: null,
+              body: null,
+              text: `The release of generation ${lastFailure.generation} failed (${lastFailure.code}); ${servingName} (candidate ${verified}) still serves and stays. Its redeploy is refused (CANDIDATE_SUPERSEDED: ${supersededBy} is newer), so the route is a fixed candidate deployed in turn; the engine starts no rollback of its own.`,
+            }
+          : null;
   const recovery = db.prepare(`SELECT "id", "recovery" FROM "deployment_requests" WHERE "environment" = ? AND "recovery" IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(env.id) as { id: string; recovery: string } | undefined;
   const current = verificationOfGeneration(db, env.id, env.current_generation);
   const verifiedV = typeof lastVerified?.generation === 'number' && lastVerified.generation !== env.current_generation ? verificationOfGeneration(db, env.id, lastVerified.generation) : null;
@@ -4952,11 +5031,16 @@ function runningServing(db: Db, environment: string, running: Record<string, unk
 
 // ---- the kubernetes adapter's store side (SHAPES.md (kubernetes)) -----------------------------------
 
+export const CLUSTER_READ_SOURCES = ['connection_check'] as const;
+
 export interface ClusterFailure {
   code: string;
   reason: string;
   at: string;
   operation?: string;
+  // Item 75: who read it — the observer's (or an operation's) read of the
+  // cluster (absent, as before), or the owner's connection check.
+  source?: 'connection_check';
 }
 export interface ClusterRead {
   at: string;
@@ -5003,6 +5087,19 @@ function kubectlOf(v: unknown): { path: string | null; sha256: string | null; ve
 // The adapter's latest read of an environment's cluster, recorded (the
 // rollout and the failure class; deploy/adapters/kubernetes.ts). `status`
 // absent keeps the last rollout read (a read that did not reach it).
+// Item 75 (M655 (e)): the owner's connection check of an environment's
+// written location, as evidence: a failure that establishes the relay
+// cannot open replaces the stored failure (`source: 'connection_check'`);
+// a check answering `failure: null` clears it; anything else (a refused verb
+// the relay does not need) leaves it as it was. The main thread decides
+// which (deploy/commands.ts connectionCheck).
+export function recordConnectionCheck(tx: Tx, args: { project: string; environment: string; failure: { code: string; reason: string } | null }): { recorded: boolean } {
+  const env = environmentByName(tx.db, args.project, args.environment);
+  if (!env || env.adapter !== 'kubernetes') return { recorded: false };
+  recordClusterRead(tx, { environment: env.id, failure: args.failure === null ? null : { code: args.failure.code, reason: args.failure.reason, at: tx.at, source: 'connection_check' } });
+  return { recorded: true };
+}
+
 export function recordClusterRead(tx: Tx, args: { environment: string; status?: Record<string, unknown> | null; failure: ClusterFailure | null }): void {
   const env = getEnv(tx.db, args.environment);
   if (!env || env.adapter !== 'kubernetes') return;
@@ -5163,10 +5260,13 @@ const imageOf = (r: ImageRow): ImageRecord => ({
 // was already deployed here and is not that one (a failed release is never
 // redeployed); otherwise the newest record (a never-deployed newer record is
 // a fresh release). null: none recorded.
-export function recordToDeploy(db: Db, environment: string, candidate: string): ImageRecord | null {
+// `recovery` (item 74): the owner's recovery of a superseded verified
+// candidate deploys exactly the record last_verified names, never a newer one.
+export function recordToDeploy(db: Db, environment: string, candidate: string, recovery = false): ImageRecord | null {
   const newest = imageRecordFor(db, environment, candidate);
   if (newest === null) return null;
   const verified = parseJson<{ candidate?: string; image_record?: string }>((db.prepare('SELECT "last_verified" FROM "environment_records" WHERE "environment" = ?').get(environment) as { last_verified: string | null } | undefined)?.last_verified ?? null);
+  if (recovery && verified?.candidate === candidate && typeof verified.image_record === 'string') return imageRecordById(db, verified.image_record) ?? newest;
   if (verified?.candidate !== candidate || typeof verified.image_record !== 'string' || verified.image_record === newest.id) return newest;
   const deployed = db.prepare(`SELECT 1 FROM "operations" WHERE "kind" = 'deploy' AND json_extract("target", '$.environment') = ? AND json_extract("finalizer_inputs", '$.image.record') = ? LIMIT 1`).get(environment, newest.id) !== undefined;
   return deployed ? (imageRecordById(db, verified.image_record) ?? newest) : newest;

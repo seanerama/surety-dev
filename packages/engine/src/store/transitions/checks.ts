@@ -1317,10 +1317,22 @@ export function cancelSuperseded(tx: Tx, project: string): number {
        WHERE x."project" = ? AND x."status" = 'queued' AND (c."superseded_by" IS NOT NULL OR v."superseded_by" IS NOT NULL) ORDER BY x."execution_seq"`,
     )
     .all(project) as { id: string; by_candidate: string | null; by_version: string | null }[];
+  // Item 74 (M660 (b)): the post-deploy checks of the owner's recovery of a
+  // superseded verified candidate (its request's recovery_exception) are its
+  // verification, never cancelled for the candidate's supersession; a
+  // superseded protected version still cancels them.
+  const recovering = tx.db.prepare(
+    `SELECT 1 FROM "check_executions" x JOIN "operations" o ON o."id" = json_extract(x."deployment", '$.operation')
+     JOIN "deployment_requests" r ON r."authorization" = o."authorization"
+     WHERE x."id" = ? AND json_extract(r."recovery", '$.recovery_exception') IS NOT NULL LIMIT 1`,
+  );
+  let n = 0;
   for (const r of rows) {
+    if (r.by_version === null && recovering.get(r.id) !== undefined) continue;
     cancelExecution(tx, { execution: r.id, why: r.by_version !== null ? `its protected version was superseded by ${r.by_version}` : `its candidate was superseded by ${r.by_candidate}` });
+    n += 1;
   }
-  return rows.length;
+  return n;
 }
 
 // ---- the scripted check boundary (kernel lane; SEAM.md §190) ---------------------------------

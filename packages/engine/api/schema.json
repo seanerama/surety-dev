@@ -1238,6 +1238,9 @@
       "match",
       "differs",
       "unread"
+    ],
+    "ClusterReadSource": [
+      "connection_check"
     ]
   },
   "tables": {

@@ -221,6 +221,10 @@ test('M655 (a)(b): the kubernetes verdict, fact by fact, the same object on ever
     fx.clusterRead({ code, reason: 'x' });
     sameVerdict(fx, OPENABLE, `stored ${code}`);
   }
+  // Item 75: the owner's connection check stored as the failure: the same verdict on every read (the
+  // iteration read's alpha.preview included), the relay route refusing with it, its sentence naming the check.
+  fx.clusterRead({ code: 'forbidden', reason: 'the identity may not create pods/portforward in surety-alpha, which the relay needs', source: 'connection_check' });
+  sameVerdict(fx, UNAVAILABLE(`the owner's connection check failed forbidden (the identity may not create pods/portforward in surety-alpha, which the relay needs, at ${AT})`), 'a stored check failure');
   fx.clusterRead(null);
   // Open: open with its url on 127.0.0.1:<access.local_port>; closed: openable.
   transact(db, ENGINE_ACTOR, (tx) => relayOpened(tx, { environment: 'env_1', attempt: 'att_1', generation: 3, port: 18080 }));
