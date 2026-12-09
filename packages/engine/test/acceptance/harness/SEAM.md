@@ -8897,3 +8897,55 @@ The README.md there says these are copies: the owner's documents are the source,
 **What changed in M624 and M663.** Neither names `~/surety-evidence` any more: their constants come from the resolver, and their precondition loop is the assertion above.
 
 **Not changed.** `test/unit/kubernetes-ticket.sandbox.mjs` and `kubernetes-k3s-scoped.sandbox.mjs` are the Builder's.
+
+## 598. M660 (b), (e): the owner's recovery of the environment's `last_verified` though superseded (DECISIONS item 74, Sean 2026-12-09; the companion `driver/items-74-75` 6724d36f; the Builder's `build/items-74-75` 758fbbd4 and dfc63a33; the Verifier, on `verify/items-74-75`)
+
+**The fixture** is the new describe in `M660-a-failed-release-keeps-the-previous-serving.test.mjs`, on the service fake kubectl.
+- Environment `beta` sits in the fake's second namespace (`surety-qual`).
+- c1 is deployed and verified in beta only. Its image is also recorded for alpha, so that refusing c1 in alpha tests the exception's bound, not `image_not_recorded`.
+- c2, then c3, are verified in alpha. alpha's `last_verified` is c3, generation 2.
+- c4 is nominated and the "no failure" bound is asked. Then c4's release (v4-bad) fails `rollout_timeout`.
+- A newer image record of c3 is recorded before the owner's redeploy of c3.
+- The fake's app answers its version by generation in any namespace, so beta's generation 1 carries alpha's generation-1 label.
+
+**The bounds asserted.** Each refusal is 409 `authorization_not_issued` with `CANDIDATE_SUPERSEDED`, and `next_action` deep-equal before and after:
+- the older candidate c2;
+- beta's c1 requested for alpha;
+- c3 while no release of alpha has failed.
+
+**The acceptance asserted.** The owner's redeploy of c3:
+- is issued with `requested_by human`;
+- freezes and applies exactly the record `last_verified` names;
+- records `recovery {initiated_by owner, from_generation 3, to_generation, at}`;
+- is verified and observed healthy;
+- leaves the policy's `deployment_requests` rows unchanged.
+
+The read before it serves `next_action.text` naming the serving generation and version and saying that leaving it running is a valid choice.
+
+**The fourth bound is objection 248.** The row names a redeploy naming a newer record; the brief names the policy's own request.
+
+**Harness.** `kubernetes-service.mjs` takes `{environment}` in `recordImageRef`, `operatorImage`, `deployService` and `envRead`. `deployService`'s wait for "a new execution or the operation's end" now returns `{none: true}` for the end, since `tickUntil` never returns null. `candidateArtifact` reads a non-current candidate's artifact from its image records or its deploy operation.
+
+## 599. M655 (e): the owner's connection check is evidence (DECISIONS item 75, Sean 2026-12-09; the companion 6724d36f; the Builder's 4a38f65a; the Verifier, on `verify/items-74-75`)
+
+**The describe.** `M655 (e)` in `M655-preview-verdict-on-kubernetes.test.mjs`, on the static prototype fixture of §593.
+
+**Where the stored failure is held.** On `environments.cluster_read.failure` as `{code, reason, at, source: 'connection_check'}`.
+
+**Order is by store sequence, never wall time.** The check records no event. That the failure and its clearing are the check's own is asserted as "no `engine.tick` event between the check and the store read". The observer's clearing is asserted as "an `engine.tick` between". The observer runs on the engine's clock past the 10 s cadence (`advanceClock` 12 s per tick).
+
+**The unrelated permissions.** `create deployments.apps` is denied: the answer's `failure` is `forbidden` and the verdict stays `openable`. `create secrets` is denied: it appears in `data_verbs[]` and the verdict stays `openable`.
+
+**The `{location, kubectl}` form** stores nothing. The relay is then opened only once the cluster is reachable again: the relay itself needs the cluster.
+
+## 600. M663 step 4 under item 74 (the Verifier, on `verify/items-74-75`)
+
+The journey's owner redeploy of v2, superseded by v3-bad, is asserted accepted:
+- issued;
+- verification `verified`;
+- observed `healthy` at the recovery's generation, the observer polled on its cadence;
+- the serving digest is v2's verified record;
+- `recovery {initiated_by owner, to_generation}` as served;
+- the ticket read and written afterwards.
+
+Before it, the read's `next_action` is `redeploy_verified_candidate` naming v2 and its image record.

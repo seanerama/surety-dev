@@ -186,35 +186,35 @@ export async function artifactOf(ctx, candidate = ctx.candidate.id) {
 }
 
 // POST …/images of an image ref.
-export const recordImageRef = (ctx, candidate, image_ref, extra = {}) =>
-  ctx.fx.engine.post(`/v1/projects/${ctx.project}/environments/alpha/images`, { candidate, image_ref, built_by: 'operator: docker buildx (scripted)', published_by: 'operator: docker push (scripted)', ...extra });
+// `extra.environment` names another environment than alpha (not sent).
+export const recordImageRef = (ctx, candidate, image_ref, { environment = 'alpha', ...extra } = {}) =>
+  ctx.fx.engine.post(`/v1/projects/${ctx.project}/environments/${environment}/images`, { candidate, image_ref, built_by: 'operator: docker buildx (scripted)', published_by: 'operator: docker push (scripted)', ...extra });
 
 // The operator's image of `candidate` (the scripted builder): built with the
 // label naming its artifact, put in the fake registry and recorded. Returns
 // {digest, image_ref, record}.
 let salt = 0;
-export async function operatorImage(ctx, candidate, version) {
-  const res = await ctx.fx.engine.get(`/v1/projects/${ctx.project}/environments/alpha/images`);
+export async function operatorImage(ctx, candidate, version, { environment = 'alpha' } = {}) {
+  const res = await ctx.fx.engine.get(`/v1/projects/${ctx.project}/environments/${environment}/images`);
   assert.equal(res.status, 200, res.text);
   const artifact = res.body.candidate?.id === candidate ? res.body.candidate.artifact_digest : candidateArtifact(ctx, candidate);
   assert.match(artifact ?? '', /^sha256:[0-9a-f]{64}$/, `the candidate's artifact digest is known (${JSON.stringify(res.body.candidate)})`);
   const digest = ctx.registry.put('ticket', { [LABEL]: artifact, 'io.surety.version': version }, `${version}-${++salt}`);
   const image_ref = `${REGISTRY_HOST}/ticket@${digest}`;
-  const rec = await recordImageRef(ctx, candidate, image_ref);
+  const rec = await recordImageRef(ctx, candidate, image_ref, { environment });
   assert.equal(rec.status, 201, `the operator's image of ${candidate} (${version}) is recorded (→ ${rec.status} ${rec.text})`);
   return { digest, image_ref, record: rec.body.image, artifact };
 }
 
 // A candidate's artifact digest from the store (the sealed artifact's).
 export function candidateArtifact(ctx, candidate) {
+  // A candidate no longer current: the artifact digest an earlier image
+  // record of it names, else its deploy operation's sealed artifact.
   return withStore(ctx.fx.home, (db) => {
-    const cols = db.prepare('PRAGMA table_info("candidates")').all().map((c) => c.name);
-    if (cols.includes('artifact_digest')) {
-      const v = db.prepare('SELECT "artifact_digest" FROM "candidates" WHERE "id" = ?').get(candidate)?.artifact_digest;
-      if (v) return v;
-    }
-    const a = db.prepare('SELECT * FROM "artifacts" WHERE "candidate" = ? ORDER BY rowid DESC LIMIT 1').get(candidate);
-    return a?.digest ?? a?.artifact_digest ?? null;
+    const rec = db.prepare('SELECT "artifact_digest" FROM "kubernetes_image_records" WHERE "candidate" = ? ORDER BY rowid DESC LIMIT 1').get(candidate)?.artifact_digest;
+    if (rec) return rec;
+    const op = db.prepare(`SELECT "subject" FROM "operations" WHERE "kind" = 'deploy' AND json_extract("subject", '$.candidate') = ? ORDER BY "seq" DESC LIMIT 1`).get(candidate);
+    return op ? (JSON.parse(op.subject).artifact_digest ?? null) : null;
   });
 }
 
@@ -243,24 +243,26 @@ export const verificationOf = (home, op) => withStore(home, (db) => db.prepare('
 // The owner's deployment of `candidate`, carried through its verification
 // round (the post-deploy check recorded with `exit`) to the operation's end.
 // Returns {request, operation, execution, verification, detail}.
-export async function deployService(ctx, candidate, { exit = 0, expectExecution = true, max = 24 } = {}) {
+export async function deployService(ctx, candidate, { exit = 0, expectExecution = true, max = 24, environment = 'alpha' } = {}) {
   const { fx, project } = ctx;
   const before = operationsOf(fx.home, project, 'deploy').map((o) => o.id);
   const execsBefore = postDeployExecutions(fx.home, candidate).map((x) => x.id);
-  const request = await requestDeployment(fx.engine, project, candidate, 'alpha');
+  const request = await requestDeployment(fx.engine, project, candidate, environment);
   assert.ok([200, 201].includes(request.status), `the owner's deployment of ${candidate} is accepted (→ ${request.status} ${request.text})`);
   const operation = await tickUntil(fx.engine, project, () => operationsOf(fx.home, project, 'deploy').find((o) => !before.includes(o.id)), { max, what: 'the deploy operation' });
   let execution = null;
   if (expectExecution) {
-    execution = await tickUntil(fx.engine, project, () => postDeployExecutions(fx.home, candidate).find((x) => !execsBefore.includes(x.id)) ?? (ended(fx.home, operation.id) ? null : undefined), { max, what: 'the round\'s post-deploy check or the operation\'s end' });
+    // (null is never a tickUntil answer: the operation's end without a new execution is {none: true}.)
+    const found = await tickUntil(fx.engine, project, () => postDeployExecutions(fx.home, candidate).find((x) => !execsBefore.includes(x.id)) ?? (ended(fx.home, operation.id) ? { none: true } : undefined), { max, what: 'the round\'s post-deploy check or the operation\'s end' });
+    execution = found.none ? null : found;
     if (execution) await recordExit(fx.engine, execution.id, exit);
   }
   await tickUntil(fx.engine, project, () => (ended(fx.home, operation.id) ? true : undefined), { max, what: 'the deploy operation to end' });
   return { request, operation, execution, verification: verificationOf(fx.home, operation.id), detail: outcomeDetail(fx.home, operation.id) };
 }
 
-export async function envRead(ctx) {
-  const res = await ctx.fx.engine.get(`/v1/projects/${ctx.project}/environments/alpha`);
+export async function envRead(ctx, environment = 'alpha') {
+  const res = await ctx.fx.engine.get(`/v1/projects/${ctx.project}/environments/${environment}`);
   assert.equal(res.status, 200, `the environment read (→ ${res.status} ${res.text})`);
   return { env: res.body.environment, text: res.text };
 }
