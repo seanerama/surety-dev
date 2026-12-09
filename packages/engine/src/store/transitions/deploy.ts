@@ -4632,7 +4632,7 @@ function kubernetesRelayRefusal(db: Db, env: EnvRow, content: ConfigContent | nu
   const row = db.prepare('SELECT "cluster_read" FROM "environments" WHERE "id" = ?').get(env.id) as { cluster_read: string | null } | undefined;
   const failure = parseJson<ClusterRead>(row?.cluster_read ?? null)?.failure ?? null;
   if (failure && (RELAY_BLOCKING_FAILURES as readonly string[]).includes(failure.code)) {
-    return refuse(`the cluster's last read failed ${failure.code} (${failure.reason.replace(/\.\s*$/, '')}, at ${failure.at})`, 'Run the connection check (POST …/connection-check {}) and correct what it names, then open the relay.', { class: failure.code });
+    return refuse(`${failure.source === 'connection_check' ? "the owner's connection check" : "the cluster's last read"} failed ${failure.code} (${failure.reason.replace(/\.\s*$/, '')}, at ${failure.at})`, 'Run the connection check (POST …/connection-check {}) and correct what it names, then open the relay.', { class: failure.code });
   }
   return null;
 }
@@ -5031,11 +5031,16 @@ function runningServing(db: Db, environment: string, running: Record<string, unk
 
 // ---- the kubernetes adapter's store side (SHAPES.md (kubernetes)) -----------------------------------
 
+export const CLUSTER_READ_SOURCES = ['connection_check'] as const;
+
 export interface ClusterFailure {
   code: string;
   reason: string;
   at: string;
   operation?: string;
+  // Item 75: who read it — the observer's (or an operation's) read of the
+  // cluster (absent, as before), or the owner's connection check.
+  source?: 'connection_check';
 }
 export interface ClusterRead {
   at: string;
@@ -5082,6 +5087,19 @@ function kubectlOf(v: unknown): { path: string | null; sha256: string | null; ve
 // The adapter's latest read of an environment's cluster, recorded (the
 // rollout and the failure class; deploy/adapters/kubernetes.ts). `status`
 // absent keeps the last rollout read (a read that did not reach it).
+// Item 75 (M655 (e)): the owner's connection check of an environment's
+// written location, as evidence: a failure that establishes the relay
+// cannot open replaces the stored failure (`source: 'connection_check'`);
+// a check answering `failure: null` clears it; anything else (a refused verb
+// the relay does not need) leaves it as it was. The main thread decides
+// which (deploy/commands.ts connectionCheck).
+export function recordConnectionCheck(tx: Tx, args: { project: string; environment: string; failure: { code: string; reason: string } | null }): { recorded: boolean } {
+  const env = environmentByName(tx.db, args.project, args.environment);
+  if (!env || env.adapter !== 'kubernetes') return { recorded: false };
+  recordClusterRead(tx, { environment: env.id, failure: args.failure === null ? null : { code: args.failure.code, reason: args.failure.reason, at: tx.at, source: 'connection_check' } });
+  return { recorded: true };
+}
+
 export function recordClusterRead(tx: Tx, args: { environment: string; status?: Record<string, unknown> | null; failure: ClusterFailure | null }): void {
   const env = getEnv(tx.db, args.environment);
   if (!env || env.adapter !== 'kubernetes') return;
