@@ -58,7 +58,7 @@ import { configure, environmentRead, qualifyByFixture, teardown } from './harnes
 import { foreignConfigMap, freePort, kubeContent, kubeFixture, kubeconfigYaml, registerKubeconfig, verbOf, writeKubeconfig } from './harness/deploy/kubernetes.mjs';
 import { sharedFixture } from './harness/gates.mjs';
 import { eventsOfType } from './harness/journal.mjs';
-import { requestTick, tick } from './harness/runs.mjs';
+import { advanceClock, requestTick, tick } from './harness/runs.mjs';
 import { withStore } from './harness/store.mjs';
 import { CHECK_KINDS, SERVER as APP_SERVER, answerOpen, ownerPolicy, builderScript, defaultScripts, iterationRead, iterationsRead, projectRead, pump, result, statusIs, toBrief, usage, write } from './harness/prototype.mjs';
 
@@ -439,5 +439,161 @@ describe('M655 (d) every served verdict is in the contract\'s enums', () => {
       seen.add(`${s.state}/${s.reason}`);
     }
     t.diagnostic(`served: ${[...seen].sort().join(', ')}`);
+  });
+});
+
+// ---- (e) the owner's connection check is evidence (Sean 2026-12-09, DECISIONS item 75) ----------
+//
+// From the Alpha (openable): the cluster made unreachable on the fake and
+// the owner's check of the written location (no body) answering
+// cluster_unreachable → the reads that follow at once (no tick) serve
+// not_openable relay_unavailable naming the check's failure, the store's
+// cluster read holds it (source 'connection_check', at), POST …/relay 409
+// with the same text; the cluster reachable again and the owner's check
+// answering failure null → openable, POST 201. The same failure cleared by
+// the observer's read (the engine's clock past the cadence, a tick) instead.
+// A check whose only failure is a permission the relay does not need
+// (`create deployments.apps`; a data verb) → the verdict unchanged, the
+// answer's permissions[]/data_verbs[] carrying the explanation. A check
+// sent with {location, kubectl} records nothing. Order by store sequence.
+
+const reasonText = (m) => m.env.preview?.reason_text ?? '';
+const relayReason = (res) => `${res.body?.reason ?? ''} ${res.body?.reason_text ?? ''}`;
+
+describe('M655 (e) the owner\'s connection check is evidence: one verdict for Overview, Preview and the relay route', () => {
+  const shared = sharedFixture();
+  const J = {};
+  before(async () => {
+    const k = await k8sPrototype(shared.context, 'M655 check evidence');
+    Object.assign(J, k);
+    const { fx, kube, p, it, env } = k;
+    J.policy = await ownerPolicy(fx, p, { observation_cadence: 10, identity_observation_every: 1 }, 'the observation cadence');
+    await pump(fx, p, statusIs(fx, p, it, 'alpha_ready'), { answer: CHECK_KINDS, max: 120, what: 'alpha_ready on the Kubernetes location' });
+    J.m0 = await moment(fx, p, it);
+    J.cr0 = clusterRead(fx.home, env.id);
+    const seq = () => withStore(fx.home, (db) => db.prepare('SELECT COALESCE(MAX("seq"), 0) AS n FROM "events"').get().n);
+    const since = (s) => withStore(fx.home, (db) => db.prepare('SELECT "seq", "type", "payload" FROM "events" WHERE "seq" > ? ORDER BY "seq"').all(s));
+    // (1) the owner's check finds the cluster unreachable.
+    J.s0 = seq();
+    kube.setCluster({ reachable: false });
+    J.check1 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.s1 = seq();
+    J.cr1 = clusterRead(fx.home, env.id);
+    J.m1 = await moment(fx, p, it);
+    J.r1 = await relayPost(fx, p);
+    // (2) reachable again; the owner's check answering failure null clears it.
+    kube.setCluster({ reachable: true });
+    J.check2 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.s2 = seq();
+    J.cr2 = clusterRead(fx.home, env.id);
+    J.m2 = await moment(fx, p, it);
+    J.r2 = await relayPost(fx, p);
+    J.d2 = await relayDelete(fx, p);
+    J.ev12 = since(J.s0).filter((e) => e.seq <= J.s2);
+    // (3) unreachable again by the owner's check; cleared by the observer's read (no owner check).
+    kube.setCluster({ reachable: false });
+    J.check3 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.s3 = seq();
+    J.m3 = await moment(fx, p, it);
+    kube.setCluster({ reachable: true });
+    for (let i = 0; i < 20 && J.m4?.env.preview?.state !== 'openable'; i++) {
+      await advanceClock(fx.engine, 12);
+      await tick(fx.engine, p);
+      J.m4 = await moment(fx, p, it);
+    }
+    J.s4 = seq();
+    J.cr4 = clusterRead(fx.home, env.id);
+    J.ev34 = since(J.s3).filter((e) => e.seq <= J.s4);
+    J.r4 = await relayPost(fx, p);
+    J.d4 = await relayDelete(fx, p);
+    // (5) a permission the relay does not need, denied: create deployments.apps.
+    kube.setCluster({ denied: ['create deployments.apps'] });
+    J.check5 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.cr5 = clusterRead(fx.home, env.id);
+    J.m5 = await moment(fx, p, it);
+    J.r5 = await relayPost(fx, p);
+    J.d5 = await relayDelete(fx, p);
+    // (6) a data verb denied.
+    kube.setCluster({ denied: ['create secrets'] });
+    J.check6 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, {});
+    J.m6 = await moment(fx, p, it);
+    J.r6 = await relayPost(fx, p);
+    J.d6 = await relayDelete(fx, p);
+    kube.setCluster({ denied: [] });
+    // (7) a check sent with {location, kubectl} answering unreachable records nothing.
+    const content = withStore(fx.home, (db) => JSON.parse(db.prepare('SELECT "content" FROM "environment_configs" WHERE "environment" = ? ORDER BY "version" DESC LIMIT 1').get(env.id).content));
+    J.cr7before = clusterRead(fx.home, env.id);
+    kube.setCluster({ reachable: false });
+    J.check7 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, { location: content.location, kubectl: content.kubectl });
+    J.cr7 = clusterRead(fx.home, env.id);
+    J.m7 = await moment(fx, p, it);
+    J.r7 = await relayPost(fx, p);
+    kube.setCluster({ reachable: true });
+  });
+  after(() => shared.cleanup());
+
+  test('(e) the fixture: at the Alpha, openable on every form', (t) => {
+    diag(t, J.m0, '(e0)');
+    assertVerdict(J.m0, 'openable', null, '(e0)');
+  });
+
+  test('(e) the owner\'s check (no body) answering cluster_unreachable is stored as the environment\'s cluster read (source connection_check, at), in the check\'s own request', (t) => {
+    t.diagnostic(`check ${J.check1.status} ${show(J.check1.body?.failure)}; cluster_read ${show(J.cr1)}; events ${show(J.ev12.map((e) => [e.seq, e.type]))}`);
+    assert.deepEqual([J.check1.status, J.check1.body?.failure?.code], [200, 'cluster_unreachable'], show(J.check1.body));
+    assert.equal(J.cr1?.failure?.code, 'cluster_unreachable', show(J.cr1));
+    assert.equal(J.cr1?.source, 'connection_check', show(J.cr1));
+    assert.ok(!Number.isNaN(Date.parse(J.cr1?.at)), show(J.cr1));
+  });
+
+  test('(e) the reads that follow at once serve not_openable relay_unavailable naming the check\'s failure on every form; POST …/relay 409 relay_unavailable with the same text', (t) => {
+    diag(t, J.m1, '(e1)');
+    assertVerdict(J.m1, 'not_openable', 'relay_unavailable', '(e1)');
+    assert.match(reasonText(J.m1), /unreachable/i, 'the reason_text names the check\'s failure');
+    assertRelayRefused(J.r1, 'relay_unavailable', '(e1)');
+    assert.ok(relayReason(J.r1).includes(reasonText(J.m1)), `the relay's refusal carries the same text (${J.r1.text})`);
+  });
+
+  test('(e) reachable again, the owner\'s check answering failure null clears it: openable on every form, POST 201; the clearing after the failure by store sequence', (t) => {
+    diag(t, J.m2, '(e2)');
+    assert.deepEqual([J.check2.status, J.check2.body?.failure], [200, null], show(J.check2.body?.failure));
+    assert.equal(J.cr2?.failure ?? null, null, `the stored failure cleared (${show(J.cr2)})`);
+    assertVerdict(J.m2, 'openable', null, '(e2)');
+    assert.equal(J.r2.status, 201, J.r2.text);
+    assert.ok(J.s0 < J.s1 && J.s1 < J.s2, `the failure (events to ${J.s1}) precedes its clearing (to ${J.s2}) by store sequence`);
+    assert.ok(J.ev12.some((e) => e.seq > J.s0 && e.seq <= J.s1 && /connection_check/.test(e.payload ?? '')), `an event of the check's request records the failure (${show(J.ev12.map((e) => [e.seq, e.type]))})`);
+  });
+
+  test('(e) the same failure cleared by the observer\'s read (a tick, no owner check): openable, POST 201', (t) => {
+    diag(t, J.m3, '(e3)');
+    diag(t, J.m4, '(e4)');
+    t.diagnostic(`cluster_read after the observer ${show(J.cr4)}; events ${show(J.ev34.map((e) => [e.seq, e.type]))}`);
+    assertVerdict(J.m3, 'not_openable', 'relay_unavailable', '(e3)');
+    assertVerdict(J.m4, 'openable', null, '(e4)');
+    assert.equal(J.cr4?.failure ?? null, null, show(J.cr4));
+    assert.notEqual(J.cr4?.source, 'connection_check', 'the clearing read is the observer\'s');
+    assert.equal(J.r4.status, 201, J.r4.text);
+  });
+
+  test('(e) a permission failure the relay does not need (create deployments.apps): the explanation in permissions[], the verdict unchanged, POST 201', (t) => {
+    t.diagnostic(`check ${show({ failure: J.check5.body?.failure, denied: J.check5.body?.permissions?.filter((x) => x.allowed !== true) })}; cluster_read ${show(J.cr5)}`);
+    assert.ok(J.check5.body?.permissions?.some((x) => x.verb === 'create' && x.resource === 'deployments.apps' && x.allowed === false), show(J.check5.body?.permissions));
+    diag(t, J.m5, '(e5)');
+    assertVerdict(J.m5, 'openable', null, '(e5)');
+    assert.equal(J.r5.status, 201, J.r5.text);
+  });
+
+  test('(e) a data verb denied (create secrets): the explanation in data_verbs[], the verdict unchanged, POST 201', (t) => {
+    t.diagnostic(`data_verbs ${show(J.check6.body?.data_verbs)}`);
+    assert.ok(J.check6.body?.data_verbs?.some((x) => x.verb === 'create' && x.resource === 'secrets' && x.allowed === false), show(J.check6.body?.data_verbs));
+    assertVerdict(J.m6, 'openable', null, '(e6)');
+    assert.equal(J.r6.status, 201, J.r6.text);
+  });
+
+  test('(e) a check sent with {location, kubectl} answering unreachable records nothing: the stored read and the verdict unchanged', (t) => {
+    t.diagnostic(`check ${J.check7.status} ${show(J.check7.body?.failure)}`);
+    assert.equal(J.check7.body?.failure?.code, 'cluster_unreachable', show(J.check7.body));
+    assert.deepEqual(J.cr7, J.cr7before);
+    assertVerdict(J.m7, 'openable', null, '(e7)');
+    assert.equal(J.r7.status, 201, J.r7.text);
   });
 });

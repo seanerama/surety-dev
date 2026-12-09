@@ -13,7 +13,8 @@
 //     running digests, generation, the behaviour check through the real
 //     check runner); a ticket and one status change (its id and ordered
 //     history); upgrade to v2 (M659 (a)-(c)); v3-bad and the owner's route
-//     (M660 (a)-(c); the superseded case as DECISIONS item 74 rules today);
+//     (M660 (a)-(c); the superseded verified candidate's redeploy accepted
+//     as DECISIONS item 74 rules, Sean 2026-12-09);
 //     restart and clean up (M661, M662);
 // (b) M624 rerun on the same cluster as the static regression control
 //     (harness/deploy/k8s-static-journey.mjs runStaticSiteJourney, after the
@@ -456,11 +457,12 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
   log('after v3-bad', steps.fail_v3);
   assert.equal(er.serving.version, 'v2', 'v2 still serves');
   assert.equal(er.preview.state === 'open' || er.preview.state === 'openable', true);
-  // The owner's route as the read states it: the verified candidate's redeploy, or (it being
-  // superseded by v3) a fixed candidate (objection 246).
-  assert.ok(er.next_action && [er.next_action.candidate, er.next_action.superseded_verified_candidate].includes(v2.id), JSON.stringify(er.next_action));
-  // The owner's documented route (M653 (b)): POST …/deployments of the verified candidate. v2 is
-  // superseded by v3 (a newer candidate was nominated): what the engine does with it is recorded as it is.
+  // The owner's route as the read states it (M660 (b), item 74): the redeploy of the environment's
+  // verified candidate v2, superseded by v3, naming the verified image record.
+  assert.equal(er.next_action?.action, 'redeploy_verified_candidate', JSON.stringify(er.next_action));
+  assert.equal(er.next_action.candidate, v2.id, JSON.stringify(er.next_action));
+  assert.equal(er.next_action.image_record?.image_digest, imgV2.image_digest, JSON.stringify(er.next_action));
+  // The owner's documented route (M653 (b)): POST …/deployments of the verified candidate.
   const beforeR = operationsOf(fx.home, p.id, 'deploy').map((o) => o.id);
   const asked = await requestDeployment(engine, p.id, v2.id, 'alpha');
   log('owner: POST deployments of the verified candidate', asked.status, asked.body?.authorization?.status ?? asked.body?.code ?? asked.body);
@@ -472,24 +474,33 @@ test('a ticket survives an application upgrade on a disposable k3s: v1, a ticket
       if (!recoveryVerification.outcome) recoveryVerification.operation = withStore(fx.home, (db) => db.prepare('SELECT "status", "orchestration_stage", "outcome_detail" FROM "operations" WHERE "id" = ?').get(opR.id));
     } else recoveryVerification = opR;
   }
+  // Observed healthy after the recovery (the observer's cadence, 10 s).
+  let healthyR = null;
+  for (let i = 0; i < 60 && recoveryVerification?.outcome === 'verified'; i++) {
+    await engine.post(`/v1/projects/${p.id}/tick`, {}).catch(() => null);
+    healthyR = (await envRead()).observed;
+    if (healthyR?.condition === 'healthy' && healthyR.deployment_generation === recoveryVerification.deployment_generation) break;
+    await sleep(2000);
+  }
   er = await envRead();
   const rr = await relayOpen();
   const readR = await call(localPort, 'GET', `/tickets/${ticketId}`);
   const writeR = await call(localPort, 'POST', `/tickets/${ticketId}/status`, { status: 'resolved' });
-  steps.recover = { initiated: 'owner', request: { status: asked.status, body: asked.body?.authorization ?? asked.body }, verification: recoveryVerification, recovery: er.recovery, serving: er.serving, last_failure: er.last_failure, relay: rr.status, ticket_read: readR.body, ticket_write: writeR.body, automatic_rollback: false };
+  steps.recover = { initiated: 'owner', request: { status: asked.status, body: asked.body?.authorization ?? asked.body }, verification: recoveryVerification, recovery: er.recovery, serving: er.serving, last_failure: er.last_failure, relay: rr.status, ticket_read: readR.body, ticket_write: writeR.body, observed: healthyR && { condition: healthyR.condition, deployment_generation: healthyR.deployment_generation }, automatic_rollback: false };
   log('after recovery', steps.recover);
-  // item 74: assertion follows the owner's ruling (objection 246).
-  // Until the owner rules on DECISIONS item 74 (objection 246): the superseded verified candidate's
-  // redeploy is refused CANDIDATE_SUPERSEDED, the read offers a fixed candidate, no recovery is recorded.
-  assert.equal(asked.status, 409, asked.text);
-  assert.equal(asked.body?.code, 'authorization_not_issued');
-  assert.ok((asked.body?.subject?.reasons ?? []).some((r) => r.code === 'CANDIDATE_SUPERSEDED'), JSON.stringify(asked.body));
-  assert.equal(steps.fail_v3.next_action?.action, 'deploy_a_fixed_candidate', JSON.stringify(steps.fail_v3.next_action));
-  assert.equal(steps.fail_v3.next_action?.superseded_verified_candidate, v2.id);
-  assert.equal(er.recovery, null, 'no recovery is recorded on a refused request');
-  assert.equal(er.serving.version, 'v2', 'v2 still serves after the refusal');
-  assert.equal(readR.status, 200, 'the ticket is read after the failed release');
+  // M660 (b), (c) as Sean ruled item 74 (2026-12-09): the superseded verified candidate's redeploy
+  // accepted, verified, observed healthy, its verified image deployed, recovery recorded.
+  assert.ok([200, 201].includes(asked.status), asked.text);
+  assert.equal(asked.body?.authorization?.status, 'issued', asked.text);
+  assert.equal(recoveryVerification?.outcome, 'verified', JSON.stringify(recoveryVerification));
+  assert.equal(healthyR?.condition, 'healthy', JSON.stringify(healthyR));
+  assert.equal(er.serving?.image_digest, imgV2.image_digest, 'the verified image record of v2 deployed');
+  assert.equal(er.serving?.version, 'v2');
+  assert.equal(er.recovery?.initiated_by, 'owner', JSON.stringify(er.recovery));
+  assert.equal(er.recovery?.to_generation, er.serving.generation, JSON.stringify(er.recovery));
+  assert.equal(readR.status, 200, 'the ticket is read after the recovery');
   assert.equal(writeR.status, 200, 'and written');
+  assert.equal(readR.body?.id, Number(ticketId));
 
   // Step 5: restart; the reads deploy nothing; the scoped teardown; the data survives.
   const counts = () => withStore(fx.home, (db) => ({ requests: db.prepare('SELECT COUNT(*) AS n FROM "deployment_requests"').get().n, operations: db.prepare('SELECT COUNT(*) AS n FROM "operations"').get().n }));
