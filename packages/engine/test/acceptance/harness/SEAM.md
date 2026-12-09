@@ -8875,3 +8875,25 @@ R-K1 (the driver, on the Builder's objection 245): amend M617 (a), M620 (a) and 
 - The read's `teardown`, `verification` and `next_action` come from the store and the configuration only, never from a cluster read or mutation (M662 (d), M657 (d); R-K2 9b027086, R-K4 da1fcdde); after a teardown nothing is offered as a recovery and `teardown.removes` lists nothing already gone.
 - An interrupted kubectl read is never a cluster failure (M655 (c); 6f687ad3; §595).
 - Objection 246 (the superseded verified candidate's redeploy refused `CANDIDATE_SUPERSEDED`) is the owner's, DECISIONS item 74; the tests assert today's refusal.
+
+## 597. The disposable-cluster rows' prerequisites on a clean gate host (rows M624, M663; Sean's ruling of 2026-12-08; the mini-hp01 full suite on b4b55fd8, where both failed in 1 s on the bootstrap document's workstation path; the Verifier, on `verify/k8s-gate-prerequisites` from main 4f53098b)
+
+**The two owner documents travel with the harness.** `harness/deploy/k8s-prerequisites/` holds byte-identical copies:
+- `QUALIFICATION-BOOTSTRAP.md`: `cfc7146c46542be79f8de03474f3e3af4a2b623b311727561e783025dc93fc16`.
+- `proposed-scoped-credential.yaml`: `95633b4d42ce72e8e8a9f3153459e473d117f59fc6a4a7ea46a9439f5d6f2785`.
+
+The README.md there says these are copies: the owner's documents are the source, and a change to either is copied in by the Verifier, never edited in place.
+
+**`harness/deploy/k8s-prerequisites.mjs` resolves the three prerequisites.** The variable comes first; a variable that is set but names nothing fails rather than falling back.
+- The bootstrap is `SURETY_K8S_BOOTSTRAP`, else the harness copy.
+- The manifest is `SURETY_K8S_MANIFEST`, else the harness copy.
+- kubectl is `SURETY_K8S_KUBECTL`, else the pinned `/home/smahoney/surety-tools/kubectl/v1.36.6/kubectl`, else a `kubectl` on PATH whose `version --client` reports exactly v1.36.6. kubectl is never in the repository and never downloaded.
+
+**`assertK8sPrerequisites(row, prereq)`.**
+- It first prints each resolved path and its source once, so a run's log shows which copies were read.
+- It then fails, if a prerequisite is missing, with a sentence that says what was looked for, where, and that `SURETY_K8S_BOOTSTRAP`, `SURETY_K8S_MANIFEST` and `SURETY_K8S_KUBECTL` override it.
+- For kubectl the sentence also names the pinned version and where the workstation keeps it.
+
+**What changed in M624 and M663.** Neither names `~/surety-evidence` any more: their constants come from the resolver, and their precondition loop is the assertion above.
+
+**Not changed.** `test/unit/kubernetes-ticket.sandbox.mjs` and `kubernetes-k3s-scoped.sandbox.mjs` are the Builder's.

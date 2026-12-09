@@ -27,8 +27,9 @@
 // any ~/.kube/config is read; no Secret's value is read; no kubeconfig,
 // token or certificate is printed.
 //
-// Inputs (defaults are the evidence batch of 2026-10-29 and the pinned
-// kubectl): SURETY_K8S_BOOTSTRAP, SURETY_K8S_MANIFEST, SURETY_K8S_KUBECTL,
+// Inputs (defaults: the harness copies of the owner's documents in
+// harness/deploy/k8s-prerequisites/ and the pinned kubectl, resolved by
+// harness/deploy/k8s-prerequisites.mjs, SEAM.md §597): SURETY_K8S_BOOTSTRAP, SURETY_K8S_MANIFEST, SURETY_K8S_KUBECTL,
 // SURETY_K8S_K3S_IMAGE.
 //
 // The journey itself, (a)'s bootstrap and (b), is
@@ -47,12 +48,14 @@ import { homeHash } from './harness/deploy/kernel.mjs';
 import { REAL_ADAPTER, realAdapterStarts } from './harness/deploy/host.mjs';
 import { applyOwnerBootstrap, runStaticSiteJourney } from './harness/deploy/k8s-static-journey.mjs';
 import { sandboxEngine } from './harness/sandbox/lane.mjs';
+import { assertK8sPrerequisites, resolveK8sPrerequisites } from './harness/deploy/k8s-prerequisites.mjs';
 
 const GATE = 'SURETY_K8S_SANDBOX';
-const EVIDENCE = '/home/smahoney/surety-evidence/batch-2026-10-29/kubernetes';
-const DOC = process.env.SURETY_K8S_BOOTSTRAP ?? join(EVIDENCE, 'QUALIFICATION-BOOTSTRAP.md');
-const MANIFEST = process.env.SURETY_K8S_MANIFEST ?? join(EVIDENCE, 'proposed-scoped-credential.yaml');
-const KUBECTL = process.env.SURETY_K8S_KUBECTL ?? '/home/smahoney/surety-tools/kubectl/v1.36.6/kubectl';
+// The three host prerequisites, the variables first, else the harness's copies and the pinned kubectl (SEAM.md §597).
+const PREREQ = resolveK8sPrerequisites();
+const DOC = PREREQ.bootstrap.path;
+const MANIFEST = PREREQ.manifest.path;
+const KUBECTL = PREREQ.kubectl.path;
 const K3S = process.env.SURETY_K8S_K3S_IMAGE ?? 'rancher/k3s:v1.36.5-k3s1';
 const TAG = process.env.SURETY_K8S_TAG ?? 'k8v';
 const CONTAINER = `surety-k3s-${TAG}`;
@@ -81,7 +84,7 @@ test('M624 (a), (b), (c) a static site on a disposable k3s cluster: bootstrap, c
   assert.equal(process.env[GATE], '1', `M624 runs only with ${GATE}=1 on a host with at least 6 GiB available and no other agent's work beside it (the sandbox row of the static-site Kubernetes preview, slice 52). It was not run: this is a failure, not a pass.`);
   const memKiB = Number(/MemAvailable:\s+(\d+)/.exec(readFileSync('/proc/meminfo', 'utf8'))?.[1] ?? 0);
   assert.ok(memKiB >= 6 * 1048576, `M624 needs at least 6 GiB available beside the cluster; MemAvailable is ${(memKiB / 1048576).toFixed(1)} GiB. Not run.`);
-  for (const [what, p] of [['the bootstrap procedure', DOC], ['the scoped credential manifest', MANIFEST], ['the pinned kubectl', KUBECTL]]) assert.ok(existsSync(p), `${what} is at ${p}`);
+  assertK8sPrerequisites('M624', PREREQ);
   assert.equal(run('docker', ['version', '--format', '{{.Server.Version}}']).status, 0, 'docker answers');
   assert.equal(containerExists(), false, `no container named ${CONTAINER} exists before the test (another run's would not be ours)`);
 
