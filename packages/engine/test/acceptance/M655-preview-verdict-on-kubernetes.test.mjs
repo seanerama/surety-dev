@@ -527,8 +527,9 @@ describe('M655 (e) the owner\'s connection check is evidence: one verdict for Ov
     J.check7 = await fx.engine.post(`/v1/projects/${p}/environments/alpha/connection-check`, { location: content.location, kubectl: content.kubectl });
     J.cr7 = clusterRead(fx.home, env.id);
     J.m7 = await moment(fx, p, it);
-    J.r7 = await relayPost(fx, p);
+    // (The relay itself needs the cluster: it is opened once reachable again; nothing was recorded meanwhile.)
     kube.setCluster({ reachable: true });
+    J.r7 = await relayPost(fx, p);
   });
   after(() => shared.cleanup());
 
