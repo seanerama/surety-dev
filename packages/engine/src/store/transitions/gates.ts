@@ -433,6 +433,10 @@ export interface EvaluateArgs {
   // (request-checks.ts), never from a request body: the evaluation is
   // recorded with no authorization, and issues none.
   checks_environment?: string;
+  // Item 74 (M660 (b)): the owner's recovery of an environment's verified
+  // candidate, established by the caller (deploy.ts recoveryException);
+  // only for that candidate, it lifts CANDIDATE_SUPERSEDED and nothing else.
+  recovery_exception?: { verified_candidate: string } | null;
   // The protected fingerprint of the integration branch's head, under the
   // effective roots, as the main thread read it; null if not read.
   headFingerprint?: string | null;
@@ -584,7 +588,8 @@ export function evaluateGate(tx: Tx, args: EvaluateArgs): { evaluation: Evaluati
   // candidate is made and recorded, and refused naming its successor. It
   // issues, completes and resolves nothing.
   const superseded = candidate.superseded_by ?? null;
-  if (superseded !== null) add('CANDIDATE_SUPERSEDED', [superseded]);
+  const excepted = kind === 'alpha_authorize' && args.recovery_exception?.verified_candidate === candidate.id;
+  if (superseded !== null && !excepted) add('CANDIDATE_SUPERSEDED', [superseded]);
 
   // An evaluation made without these facts (a request from inside the
   // store) cannot establish them: unknown, not a pass (E41 item 2).
